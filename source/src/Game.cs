@@ -3710,9 +3710,14 @@ namespace IdleMafiaBot
             }).OrderBy(l => l.Box.Y).ToList();
 
             var grid = new List<List<OcrLine>>();
+            double column = p.Width / 4.1;
             foreach (var t in titles)
             {
-                var row = grid.FirstOrDefault(r => Math.Abs(r[0].CenterY - t.CenterY) < 4 * t.Box.Height);
+                var row = grid.FirstOrDefault(r =>
+                {
+                    int dy = Math.Abs(r[0].CenterY - t.CenterY);
+                    return dy < 4 * t.Box.Height || (dy < 8 * t.Box.Height && r.All(o => Math.Abs(o.CenterX - t.CenterX) > column / 2));
+                });
                 if (row == null) grid.Add(row = new List<OcrLine>());
                 row.Add(t);
             }
