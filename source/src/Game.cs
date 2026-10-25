@@ -707,7 +707,12 @@ namespace IdleMafiaBot
             if (points != null) h.SkillPoints = Math.Max(0, Parse.FirstInt(points.Text));
             var words = lines.Where(l => l != points && Regex.Matches(l.Text, "[A-Za-z]").Count >= 2 && !Parse.Has(l.Text, "XP")).OrderBy(l => l.Box.Y).ToList();
             var name = words.FirstOrDefault(l => l.CenterY < row);
-            if (name != null) { h.Name = name.Text.Trim(); h.NameBox = name.Box; }
+            if (name != null)
+            {
+                string whole = name.Text.Trim();
+                h.Name = NameOnly(whole);
+                h.NameBox = h.Name.Length == whole.Length ? name.Box : new Rectangle(name.Box.X, name.Box.Y, Math.Max(1, name.Box.Width * h.Name.Length / whole.Length), name.Box.Height);
+            }
             var family = words.FirstOrDefault(l => name == null || l.Box.Y > name.Box.Bottom);
             if (family != null && family.CenterY < 2 * row) h.Family = family.Text.Trim();
 
@@ -772,6 +777,14 @@ namespace IdleMafiaBot
             }
         }
 
+        internal static string NameOnly(string text)
+        {
+            var parts = Regex.Split(text.Trim(), @"\s+");
+            if (parts.Length < 2) return text.Trim();
+            string rest = string.Join(" ", parts.Skip(1));
+            return Regex.IsMatch(rest, @"BUFF|BOOST|\d\s*:\s*\d", RegexOptions.IgnoreCase) ? parts[0] : text.Trim();
+        }
+
         public string NameAgain(Frame f)
         {
             var v = ViewOf(f);
@@ -791,7 +804,7 @@ namespace IdleMafiaBot
             if (name == null) return null;
             int h = Math.Max(8, name.Box.Height);
             var box = Rectangle.Intersect(Rectangle.FromLTRB(name.Box.X - h, name.Box.Y - h / 2, name.Box.Right + h, name.Box.Bottom + h / 2), new Rectangle(0, 0, f.Width, f.Height));
-            string again = Ocr.ReadText(f, box, s + 1, Prep.None).Trim();
+            string again = NameOnly(Ocr.ReadText(f, box, s + 1, Prep.None).Trim());
             return again.Length > 0 ? again : null;
         }
 
