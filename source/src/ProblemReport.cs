@@ -17,10 +17,10 @@ namespace IdleMafiaBot
 
         const long PictureBudget = 8L * 1024 * 1024, LogTail = 2L * 1024 * 1024, OldLogTail = 1L * 1024 * 1024;
 
-        public static string Write(string appDir, string toDir, string roblox)
+        public static string Write(string appDir, string toDir, string roblox, string account)
         {
             Directory.CreateDirectory(toDir);
-            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+            string stamp = (Accounts.Plausible(account) ? Profile.Key(account.Trim()) + "-" : "") + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
             string zip = Path.Combine(toDir, "IdleMafiaBot-report-" + stamp + ".zip");
             for (int n = 2; File.Exists(zip); n++) zip = Path.Combine(toDir, "IdleMafiaBot-report-" + stamp + "-" + n + ".zip");
             var skipped = new List<string>();
@@ -327,11 +327,11 @@ namespace IdleMafiaBot
             catch (Exception e) { return "? (" + e.Message + ")"; }
         }
 
-        public static string RobloxWindowInfo()
+        public static string RobloxWindowInfo(IntPtr pinned = default(IntPtr))
         {
             try
             {
-                var w = new RobloxWindow();
+                var w = new RobloxWindow { Pinned = pinned };
                 if (!w.Find()) return "not found (Roblox isn't open)";
                 if (w.Minimized) return "minimized";
                 return w.Width + "x" + w.Height + " client area, " + MonitorOf(w.Handle)

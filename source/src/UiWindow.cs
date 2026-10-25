@@ -3390,7 +3390,7 @@ namespace IdleMafiaBot
                 int moved = 0;
                 try
                 {
-                    zip = ProblemReport.Write(dir, onDesktop ? desktop : dir, ProblemReport.RobloxWindowInfo());
+                    zip = ProblemReport.Write(dir, onDesktop ? desktop : dir, ProblemReport.RobloxWindowInfo(bot.Pinned), s.Account);
                     moved = ProblemReport.MoveReported(dir, before);
                 }
                 catch (Exception e) { error = e.Message; }
