@@ -208,7 +208,8 @@
             </StackPanel>
           </Border>
           <Button x:Name="BtnStart" Style="{StaticResource PrimaryBtn}" Padding="18,11" Margin="0,4,16,0" MinWidth="132"
-                  VerticalAlignment="Top" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                  VerticalAlignment="Top" shell:WindowChrome.IsHitTestVisibleInChrome="True"
+                  ToolTip="Start or stop the bot. With several accounts open in Roblox it asks: only the picked one, or all of them in turns">
             <StackPanel Orientation="Horizontal">
               <Path x:Name="BtnStartIcon" Data="{StaticResource IcoPlay}" Fill="{StaticResource OnGold}" Width="13" Height="13" Stretch="Uniform" VerticalAlignment="Center"/>
               <TextBlock x:Name="BtnStartText" Text="Start" Margin="9,0,0,0" FontWeight="Bold" FontSize="14.5" Foreground="{StaticResource OnGold}"/>
@@ -493,7 +494,7 @@
                       <TextBlock x:Name="HomeNowTitle" Text="Stopped" FontFamily="{StaticResource Deco}" FontSize="20"/>
                       <TextBlock x:Name="HomeNow" Text="Press Start and the bot plays for you." FontSize="13" Foreground="{StaticResource Text2}" TextWrapping="Wrap" TextTrimming="None" Margin="0,2,0,0"/>
                     </StackPanel>
-                    <Button x:Name="BtnStartBig" Grid.Column="2" Style="{StaticResource PrimaryBtn}" Padding="28,13" MinWidth="170" VerticalAlignment="Center">
+                    <Button x:Name="BtnStartBig" Grid.Column="2" Visibility="Collapsed" Style="{StaticResource PrimaryBtn}" Padding="28,13" MinWidth="170" VerticalAlignment="Center">
                       <Button.Effect><DropShadowEffect Color="#D4AF37" BlurRadius="22" ShadowDepth="0" Opacity="0.45"/></Button.Effect>
                       <StackPanel Orientation="Horizontal">
                         <Path x:Name="BtnStartBigIcon" Data="{StaticResource IcoPlay}" Fill="{StaticResource OnGold}" Width="14" Height="14" Stretch="Uniform" VerticalAlignment="Center"/>

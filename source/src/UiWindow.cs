@@ -923,7 +923,6 @@ namespace IdleMafiaBot
             El<TextBlock>("PageTitle").Text = Titles[page].ToUpperInvariant();
 
             shownPage = page;
-            El<Button>("BtnStart").Visibility = page == 0 ? Visibility.Collapsed : Visibility.Visible;
             El<Border>("StatePill").Visibility = page == 0 ? Visibility.Collapsed : Visibility.Visible;
             FitStrip();
             FitFillsSoon();
