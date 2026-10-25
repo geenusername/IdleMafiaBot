@@ -65,6 +65,15 @@ namespace IdleMafiaBot
                     if (CompositionTrouble(e.Exception)) return;
                     MessageBox.Show(DrawingFailed(e.Exception) ? DrawingText : e.Exception.Message, "Idle Mafia Bot");
                 };
+
+                AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+                {
+                    if (bot == null) return;
+                    var ex = e.ExceptionObject as Exception;
+                    bot.LogDetails(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  Idle Mafia Bot stopped because of an error"
+                                   + (Thread.CurrentThread.Name != null ? " (" + Thread.CurrentThread.Name + " thread)" : "") + ": " + (ex != null ? ex.Message : "" + e.ExceptionObject));
+                    if (ex != null) bot.LogDetails(ex.ToString());
+                };
                 try
                 {
                     string dir = AppDomain.CurrentDomain.BaseDirectory;
