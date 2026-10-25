@@ -675,11 +675,12 @@
             </Grid>
             <HeaderedContentControl Style="{StaticResource TaskGroup}" Header="Rewards">
               <HeaderedContentControl.Resources><SolidColorBrush x:Key="TileAccent" Color="#B08AE6"/></HeaderedContentControl.Resources>
-              <UniformGrid Columns="7" Rows="1">
+              <UniformGrid Columns="8" Rows="1">
                 <CheckBox x:Name="sw_Playtime" Style="{StaticResource TaskTile}" Tag="{StaticResource IcoClock}" Content="Playtime rewards" ToolTip="At 5, 15, 30, 60 and 120 minutes a day."/>
                 <CheckBox x:Name="sw_Contracts" Style="{StaticResource TaskTile}" Tag="{StaticResource IcoLog}" Content="Contract tasks" ToolTip="Daily and weekly."/>
                 <CheckBox x:Name="sw_Operations" Style="{StaticResource TaskTile}" Tag="{StaticResource IcoHourglass}" Uid="1" Content="Operations" ToolTip="The most XP per hour in every free slot."/>
                 <CheckBox x:Name="sw_Briefcases" Style="{StaticResource TaskTile}" Tag="{StaticResource IcoGift}" Content="Lucky Briefcases" ToolTip="Free picks only, never keys."/>
+                <CheckBox x:Name="sw_GlobalBoss" Style="{StaticResource TaskTile}" Tag="{StaticResource IcoCrown}" Content="Global Boss watch" ToolTip="Looks every 5 minutes and tells you when one is up. Doesn't attack it yet."/>
                 <CheckBox x:Name="sw_Events" Style="{StaticResource TaskTile}" Tag="{StaticResource IcoCalendar}" Content="Use events" ToolTip="Plans around the game's events."/>
                 <CheckBox x:Name="sw_EquipBest" Style="{StaticResource TaskTile}" Tag="{StaticResource IcoGear}" Content="Equip the best gear" ToolTip="Then the spare items go into the collection."/>
                 <CheckBox x:Name="sw_Crates" Style="{StaticResource TaskTile}" Tag="{StaticResource IcoDownload}" Content="Open crates" ToolTip="All of the same crate at once, then the best gear on again."/>
@@ -788,6 +789,17 @@
                 </Grid>
                 <TextBlock x:Name="DiscordStatus" Style="{StaticResource Hint}" Margin="0,8,0,0" Text=""/>
 
+                <Border Background="{StaticResource Field}" BorderBrush="{StaticResource Line}" BorderThickness="1.5" CornerRadius="10" Height="40" Margin="0,12,0,0">
+                  <Grid>
+                    <TextBox x:Name="DiscordUserIdBox" Background="Transparent" BorderThickness="0" Foreground="{StaticResource Text}"
+                             CaretBrush="{StaticResource Gold}" FontSize="14" VerticalContentAlignment="Center" Padding="10,0" MaxLength="20"/>
+                    <TextBlock x:Name="DiscordUserIdHint" Text="Your Discord user ID, to be @mentioned (optional)" Foreground="{StaticResource Text3}"
+                               VerticalAlignment="Center" Margin="14,0" IsHitTestVisible="False"/>
+                  </Grid>
+                </Border>
+                <TextBlock x:Name="DiscordUserIdStatus" Style="{StaticResource Hint}" Margin="0,8,0,0" TextWrapping="Wrap"
+                           Text="Pinged only when you must do something in the game yourself, like a bot check. In Discord: Settings, Advanced, Developer Mode on, then right-click your name and Copy User ID."/>
+
                 <Border Height="1" Background="{StaticResource LineSoft}" Margin="0,14,0,12"/>
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -803,6 +815,7 @@
                     <CheckBox x:Name="sw_DiscordSummary" Style="{StaticResource OptTile}" Content="Update every 3 hours" ToolTip="Your level, cash and what the bot did."/>
                     <CheckBox x:Name="sw_DiscordLevel" Style="{StaticResource OptTile}" Content="Level up" ToolTip="Often on a new account: one message per 10 minutes."/>
                     <CheckBox x:Name="sw_DiscordBoss" Style="{StaticResource OptTile}" Content="Boss beaten" ToolTip="Often: one message per 10 minutes."/>
+                    <CheckBox x:Name="sw_DiscordGlobalBoss" Style="{StaticResource OptTile}" Content="Global Boss is up" ToolTip="Once per boss, with an @mention when your user ID is set."/>
                   </UniformGrid>
                 </Border>
               </StackPanel>

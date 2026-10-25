@@ -19,6 +19,8 @@ namespace IdleMafiaBot
                 if (t.Length == 0) continue;
                 if (View.Distance(t, k) <= 2) return true;
                 if (t.Length >= 7 && t.Length * 10 >= k.Length * 7 && k.Contains(t)) return true;
+
+                if (t.Length >= 5 && t.Length * 2 >= k.Length && k.EndsWith(t)) return true;
             }
             return false;
         }
@@ -224,16 +226,32 @@ namespace IdleMafiaBot
 
         bool MyFamilyOn()
         {
-            for (int tries = 0; tries < 2; tries++)
+            for (int tries = 0; tries < 3; tries++)
             {
-                List<OcrLine> lines;
-                using (var f = Capture()) lines = Ocr.Read(f, PageArea(f), PageScale(f), Prep.None);
-                if (lines.Any(l => Parse.Has(l.Text, "MATCHING"))) return true;
-                var mine = lines.FirstOrDefault(l => Parse.Key(l.Text) == "MYFAMIIY");
-                if (mine == null) break;
+                OcrLine mine;
+                using (var f = Capture())
+                {
+                    var lines = Ocr.Read(f, PageArea(f), PageScale(f), Prep.None);
+                    if (lines.Any(l => Parse.Has(l.Text, "MATCHING"))) return true;
+                    mine = lines.FirstOrDefault(l => Parse.Key(l.Text) == "MYFAMIIY");
+                    if (mine == null) break;
+                    if (MatchingUnder(f, mine)) return true;
+                }
+                if (tries == 2) break;
                 Click(mine.CenterX, mine.CenterY, 1500);
             }
             log("Territory: the MY FAMILY filter didn't turn on - no district opened");
+            return false;
+        }
+
+        bool MatchingUnder(Frame f, OcrLine mine)
+        {
+            int h = Math.Max(8, mine.Box.Height);
+            var area = PageArea(f);
+            var band = Rectangle.Intersect(Rectangle.FromLTRB(area.Left, mine.Box.Bottom, mine.Box.Right, mine.Box.Bottom + 6 * h), area);
+            if (band.Width < 10 || band.Height < 5) return false;
+            foreach (var p in new[] { Prep.None, Prep.Contrast })
+                if (Ocr.Read(f, band, PageScale(f) + 1, p).Any(l => Parse.Has(l.Text, "MATCHING") || Parse.Key(l.Text).Contains("CIEARFIITERS"))) return true;
             return false;
         }
 
@@ -269,19 +287,6 @@ namespace IdleMafiaBot
             return gold * 3 >= h * h;
         }
 
-        List<string> FlaggedCities(OcrLine cityBox)
-        {
-            Click(cityBox.CenterX, cityBox.CenterY, 900);
-            List<string> got;
-            using (var f = Capture()) got = FlaggedCities(f);
-            Click(cityBox.CenterX, cityBox.CenterY, 600);
-
-            bool open;
-            using (var f = Capture()) open = Ocr.Read(f, PageArea(f), PageScale(f), Prep.None).Count(l => Parse.Has(l.Text, "TIER") && Districts.Cities.Any(c => Parse.Key(l.Text).StartsWith(Parse.Key(c)))) >= 3;
-            if (open) Click(cityBox.CenterX, cityBox.CenterY, 600);
-            return got;
-        }
-
         internal static List<Tuple<int, OcrLine, string>> ListColumn(List<Tuple<int, OcrLine, string>> rows)
         {
             if (rows.Count == 0) return rows;
@@ -297,97 +302,6 @@ namespace IdleMafiaBot
                 kept.Add(t);
             }
             return kept;
-        }
-
-        static readonly Regex HoldsRx = new Regex(@"HOLDS\s*([0-9OoIl]{1,3})\s*OF\s*([0-9OoIl]{1,3})", RegexOptions.IgnoreCase);
-
-        public List<Tuple<string, int, string>> ReadFamilyDistricts()
-        {
-            if (!OpenTab(Tab.Territory)) return null;
-            var held = new List<Tuple<string, int, string>>();
-            List<OcrLine> lines;
-            using (var f = Capture()) lines = Ocr.Read(f, PageArea(f), PageScale(f), Prep.None);
-            if (!MyFamilyOn()) return null;
-
-            var cities = Districts.Cities.ToList();
-            OcrLine bar, barDistrict;
-            bool barRead;
-            using (var f = Capture()) barRead = TerritoryBar(f, out bar, out barDistrict);
-            if (barRead)
-            {
-                var flagged = FlaggedCities(bar);
-                log("Territory: the city list's flag " + (flagged.Count > 0 ? "on " + string.Join(", ", flagged) : "not seen - every city looked at"));
-                if (flagged.Count > 0) cities = flagged;
-            }
-
-            for (int pass = 0; pass < 2; pass++)
-            {
-                if (pass == 1)
-                {
-                    if (held.Count > 0 || cities.Count == Districts.Cities.Count()) break;
-                    log("Territory: no district read in " + string.Join(", ", cities) + " - every city looked at");
-                    cities = Districts.Cities.ToList();
-                }
-            foreach (var city in cities)
-            {
-                OcrLine cityBox, districtBox;
-                if (!SelectCity(city, out cityBox, out districtBox)) continue;
-
-                if (!MyFamilyOn()) continue;
-                int holds = -1;
-                using (var f = Capture())
-                    foreach (var l in Ocr.Read(f, PageArea(f), PageScale(f), Prep.None))
-                    {
-                        var m = HoldsRx.Match(l.Text);
-                        int n;
-                        if (m.Success && int.TryParse(Parse.Digits(m.Groups[1].Value), out n)) holds = n;
-                    }
-                if (holds == 0) continue;
-                Click(districtBox.CenterX, districtBox.CenterY, 900);
-
-                Scroll(districtBox.CenterX, districtBox.Box.Bottom + 6 * Math.Max(8, districtBox.Box.Height), 10);
-                Wait(300);
-
-                var seen = new Dictionary<int, string>();
-                int still = 0;
-                for (int look = 0; look < 15; look++)
-                {
-                    int before = seen.Count;
-                    OcrLine any = null;
-                    using (var f = Capture())
-                        foreach (var scale in new[] { PageScale(f) + 1, PageScale(f) + 2 })
-                        {
-
-                            var rows = new List<Tuple<int, OcrLine, string>>();
-                            foreach (var l in Ocr.Read(f, PageArea(f), scale, Prep.None).Where(l => l.Box.Y > districtBox.Box.Bottom && l.Box.X < districtBox.Box.X + 8 * Math.Max(8, districtBox.Box.Height)))
-                            {
-                                int no;
-                                string nm;
-                                if (ListedDistrict(l.Text, city, out no, out nm)) rows.Add(Tuple.Create(no, l, nm));
-                            }
-
-                            rows = ListColumn(rows);
-                            foreach (var t in rows) seen[t.Item1] = t.Item3;
-                            if (rows.Count > 0) any = rows.OrderBy(t => t.Item2.Box.Y).ElementAt(rows.Count / 2).Item2;
-                        }
-                    if (any == null || (holds > 0 && seen.Count >= holds)) break;
-
-                    if (look > 0 && seen.Count == before && ++still >= 2) break;
-                    if (seen.Count > before) still = 0;
-                    Scroll(any.CenterX, any.CenterY, -3);
-                    Wait(500);
-                }
-                if (holds > 0 && seen.Count > 0 && seen.Count < holds)
-                {
-                    log("Territory: " + city + "'s district list gave " + seen.Count + " of the " + holds + " the page counts");
-                    Snapshot("district list short", 180);
-                }
-                Click(districtBox.CenterX, districtBox.CenterY, 700);
-                if (seen.Count == 0) log("Territory: " + city + "'s district list read nothing (the page says " + (holds < 0 ? "no count" : "it holds " + holds) + ")");
-                foreach (var kv in seen.OrderBy(kv => kv.Key)) held.Add(Tuple.Create(city, kv.Key, kv.Value));
-            }
-            }
-            return held;
         }
 
         public bool OpenDistrict(string city, int number, string name)
@@ -424,11 +338,11 @@ namespace IdleMafiaBot
             if (pick == null)
             {
 
+                Click(districtBox.CenterX, districtBox.CenterY, 600);
                 bool filtered;
                 using (var f = Capture()) filtered = Ocr.Read(f, PageArea(f), PageScale(f), Prep.None).Any(l => Parse.Has(l.Text, "MATCHING"));
                 LastDistrictGone = filtered;
                 log("Territory: " + name + " not found in " + city + "'s district list" + (filtered ? " of your family's districts" : ""));
-                Click(districtBox.CenterX, districtBox.CenterY, 600);
                 return false;
             }
             Click(pick.CenterX, pick.CenterY, 2500);
@@ -447,10 +361,15 @@ namespace IdleMafiaBot
             for (int look = 0; look < 3 && label == null; look++)
             {
                 if (look > 0) Wait(700);
+
                 using (var f = Capture())
-                    label = Ocr.Read(f, PageArea(f), PageScale(f), Prep.None)
-                               .Where(l => l.Box.Y > districtBox.Box.Bottom + 2 * h && View.Distance(Parse.Key(NoNumber(l.Text)), Parse.Key(name)) <= 2)
-                               .OrderBy(l => View.Distance(Parse.Key(NoNumber(l.Text)), Parse.Key(name))).FirstOrDefault();
+                    foreach (var prep in new[] { Prep.None, Prep.WhiteText })
+                    {
+                        label = Ocr.Read(f, PageArea(f), PageScale(f), prep)
+                                   .Where(l => l.Box.Y > districtBox.Box.Bottom + 2 * h && View.Distance(Parse.Key(NoNumber(l.Text)), Parse.Key(name)) <= 2)
+                                   .OrderBy(l => View.Distance(Parse.Key(NoNumber(l.Text)), Parse.Key(name))).FirstOrDefault();
+                        if (label != null) break;
+                    }
             }
             if (label == null) { log("Territory: " + name + " not seen on the map"); CloseStrayDistrict(); return false; }
             Click(label.CenterX, label.CenterY + 2 * label.Box.Height, 2000);
@@ -549,14 +468,29 @@ namespace IdleMafiaBot
         public int StationAllHere()
         {
             DistrictWindow w;
-            using (var f = Capture()) w = ReadDistrictWindow(f);
+
+            w = null;
+            for (int look = 0; look < 3 && (w == null || w.StationAll == null && w.StationCrew == null); look++)
+            {
+                if (look > 0) Wait(600);
+                using (var f = Capture()) w = ReadDistrictWindow(f) ?? w;
+            }
             if (w == null) return -1;
             if (w.StationAll == null)
             {
                 if (w.StationCrew == null) return -1;
                 Click(w.StationCrew.CenterX, w.StationCrew.CenterY, 1200);
-                using (var f = Capture()) w = ReadDistrictWindow(f);
-                if (w == null) return -1;
+
+                for (int look = 0; look < 4; look++)
+                {
+                    if (look > 0) Wait(700);
+                    DistrictWindow again;
+                    using (var f = Capture()) again = ReadDistrictWindow(f);
+                    if (again != null) w = again;
+                    if (w.StationAll != null || w.Available >= 0) break;
+                }
+
+                if (w.StationAll == null && w.Available < 0 && w.StationCrew != null) return -2;
             }
             if (w.Available == 0) return 0;
             if (w.StationAll == null) return w.Available > 0 ? -1 : 0;

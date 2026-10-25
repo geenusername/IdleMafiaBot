@@ -6,7 +6,7 @@ namespace IdleMafiaBot
     sealed class Rejoiner
     {
 
-        public enum Step { Wait, Reconnect, Leave, Launch, Dismiss }
+        public enum Step { Wait, Reconnect, Leave, Launch, Dismiss, MenuLeave }
 
         enum Phase { None, Pending, Reconnected, Left, Launched, Retry, HandsOff, Dismissed }
 
@@ -18,12 +18,16 @@ namespace IdleMafiaBot
         public static readonly TimeSpan Pause = TimeSpan.FromMinutes(30);
         static readonly int[] BackoffMinutes = { 1, 3, 10 };
         public const int MaxTries = 4, ReconnectTries = 2;
+        public static readonly TimeSpan DeadWithin = TimeSpan.FromMinutes(30);
+        public const int DeadTabFails = 3;
 
         public const int KeepAliveMinutes = 15;
 
         Phase phase;
         DateTime at, next = DateTime.MinValue, since = DateTime.MinValue, lastGood = DateTime.MinValue;
         DateTime otherSince = DateTime.MinValue;
+        DateTime teleportOkAt = DateTime.MinValue;
+        bool deadSaid;
         int tries;
         bool windowUp;
         bool mayRelaunch;
@@ -55,10 +59,20 @@ namespace IdleMafiaBot
             Status = null;
             held = null;
             if (phase == Phase.None) return;
-            if (phase == Phase.Dismissed) Note = "Roblox's window is closed - the game plays on";
+            if (phase == Phase.Dismissed) { Note = "Roblox's window is closed - the game plays on"; teleportOkAt = now; deadSaid = false; }
             else if (phase != Phase.HandsOff)
                 Note = "Back in the game" + (since != DateTime.MinValue ? " after " + Minutes(now - since) : "");
             Reset();
+        }
+
+        public Step DeadAfterTeleport(DateTime now, int tabFails, DateTime failsSince, bool rejoinOn)
+        {
+            if (teleportOkAt == DateTime.MinValue || phase != Phase.None || !rejoinOn) return Step.Wait;
+            if (now - teleportOkAt > DeadWithin) { teleportOkAt = DateTime.MinValue; return Step.Wait; }
+            if (tabFails < DeadTabFails || failsSince < teleportOkAt) return Step.Wait;
+            if (!deadSaid) Note = "Nothing opened since Roblox's Teleport Failed window (" + tabFails + " tabs in a row) - the game lost its server: leaving it through Roblox's menu, to start it again";
+            deadSaid = true;
+            return Step.MenuLeave;
         }
 
         public Step OnDialog(DateTime now, Game.Disconnect d, bool rejoinOn, bool robloxUsed = false, TimeSpan otherWait = default(TimeSpan))
@@ -198,7 +212,8 @@ namespace IdleMafiaBot
         {
             if (step == Step.Wait) return;
             if (step != Step.Launch || phase != Phase.Left) tries++;
-            phase = step == Step.Reconnect ? Phase.Reconnected : step == Step.Leave ? Phase.Left : step == Step.Dismiss ? Phase.Dismissed : Phase.Launched;
+            if (step == Step.MenuLeave) teleportOkAt = DateTime.MinValue;
+            phase = step == Step.Reconnect ? Phase.Reconnected : step == Step.Leave || step == Step.MenuLeave ? Phase.Left : step == Step.Dismiss ? Phase.Dismissed : Phase.Launched;
             at = now;
             held = null;
             if (since == DateTime.MinValue) since = now;

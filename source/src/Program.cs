@@ -16,7 +16,7 @@ namespace IdleMafiaBot
     static class Program
     {
 
-        public const string Version = "1.8.4";
+        public const string Version = "1.8.5";
 
         [STAThread]
         static void Main(string[] args)
@@ -40,7 +40,12 @@ namespace IdleMafiaBot
                 CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
                 Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
 
+                System.Text.RegularExpressions.Regex.CacheSize = 512;
+
                 RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+
+                System.Windows.Media.Animation.Timeline.DesiredFrameRateProperty.OverrideMetadata(typeof(System.Windows.Media.Animation.Timeline),
+                    new FrameworkPropertyMetadata { DefaultValue = 30 });
                 var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
                 Bot bot = null;
                 UiWindow ui = null;

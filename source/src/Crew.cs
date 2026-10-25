@@ -1775,6 +1775,24 @@ namespace IdleMafiaBot
                     var v = Ocr.Read(f, box, tryRead.Item2, tryRead.Item1, true).Where(l => l.Text.Contains("$")).Select(l => money(l.Text)).FirstOrDefault(x => x > 0);
                     if (v > 0) { w.Price = v; break; }
                 }
+
+                for (int div = 2; div <= 3 && w.Price <= 0 && hc >= 14 && box.Width >= 8 * div && box.Height >= 8 * div; div++)
+                    try
+                    {
+                        var small = new Bitmap(box.Width / div, box.Height / div);
+                        using (var g = Graphics.FromImage(small))
+                        {
+                            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                            g.DrawImage(f.Bitmap, new Rectangle(0, 0, small.Width, small.Height), box, GraphicsUnit.Pixel);
+                        }
+                        using (var sf = new Frame(small))
+                            foreach (int zoom in new[] { 1, 2 })
+                            {
+                                var v = Ocr.Read(sf, new Rectangle(0, 0, sf.Width, sf.Height), zoom, Prep.Contrast, true).Where(l => l.Text.Contains("$")).Select(l => money(l.Text)).FirstOrDefault(x => x > 0);
+                                if (v > 0) { w.Price = v; break; }
+                            }
+                    }
+                    catch (Exception) { }
             }
             var t = under(time);
             var tm = t != null ? TrainTimeRx.Match(t.Text) : Match.Empty;

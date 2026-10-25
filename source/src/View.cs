@@ -505,8 +505,14 @@ namespace IdleMafiaBot
                     if (!f.Near(x, l.CenterY, Game.HEADER_BG, 4)) run = 0;
                     else if (++run == 3) { edge = Math.Min(edge, x + 2); break; }
             }
-            if (edge == int.MaxValue) return v.Energy.Box.X - (int)Math.Round(22 * v.HeaderScale);
-            return edge - (int)Math.Round(8 * v.HeaderScale);
+            if (edge != int.MaxValue) return edge - (int)Math.Round(8 * v.HeaderScale);
+
+            foreach (int dx in new[] { 40, 32, 48, 26 })
+            {
+                int x = v.Energy.Box.X - (int)Math.Round(dx * v.HeaderScale);
+                if (new[] { v.Energy, v.Stamina, v.Health }.All(l => f.Near(x, l.CenterY, Game.HEADER_BG, 14))) return x;
+            }
+            return v.Energy.Box.X - (int)Math.Round(40 * v.HeaderScale);
         }
 
         static OcrLine Beside(OcrLine l, double dy)

@@ -132,7 +132,7 @@ namespace IdleMafiaBot
                     return lines.Any(l => { string k = Parse.Key(l.Text); return k.StartsWith("FOUNDED") || k == "IEAVEFAMIIY" || k == "ACTIVEPERKS"; });
 
                 case "PERKS": return has("STAMINA PERKS") || has("CASH PERKS") || has("GOLD PERKS")
-                                     || (lines.Any(l => Parse.Key(l.Text) == "GIVES") && lines.Any(l => Parse.Key(l.Text) == "GIVEI"));
+                                     || (lines.Any(l => IsGive(l.Text, "S")) && lines.Any(l => IsGive(l.Text, "I")));
                 case "TAKEDOWN": return has("FREE ATTACKS") && (has("TAKEDOWN TICKETS") || has("WEEKLY DAMAGE"));
             }
             return false;
@@ -572,10 +572,11 @@ namespace IdleMafiaBot
             int s = PageScale(f);
             var lines = Ocr.Read(f, p, s, Prep.None);
             var rows = new List<PerkRow>();
-            foreach (var g in lines.Where(l => Parse.Key(l.Text) == "GIVES").OrderBy(l => l.Box.Y))
+            foreach (var g in lines.Where(l => IsGive(l.Text, "S")).OrderBy(l => l.Box.Y))
             {
                 int h = Math.Max(6, g.Box.Height);
-                var g1 = lines.FirstOrDefault(l => Parse.Key(l.Text) == "GIVEI" && l.Box.Right <= g.Box.X && Math.Abs(l.CenterY - g.CenterY) < h);
+
+                var g1 = lines.FirstOrDefault(l => (IsGive(l.Text, "I") || IsGive(l.Text, "")) && l.Box.Right <= g.Box.X && Math.Abs(l.CenterY - g.CenterY) < h);
                 int buttons = (g1 ?? g).Box.X;
 
                 var desc = lines.Where(l => Parse.Key(l.Text).StartsWith("EVERYMEMBER") && l.Box.X < buttons && l.CenterY < g.Box.Y && l.CenterY > g.CenterY - 8 * h)
@@ -689,6 +690,12 @@ namespace IdleMafiaBot
         }
 
         static bool Blue(Color c) { return c.B >= 130 && c.B - c.R >= 50 && c.G >= c.R; }
+
+        static bool IsGive(string text, string end)
+        {
+            string k = Parse.Key(text);
+            return k == "GIVE" + end || k == "CIVE" + end;
+        }
 
         static string PerkName(Frame f, OcrLine l, int s)
         {

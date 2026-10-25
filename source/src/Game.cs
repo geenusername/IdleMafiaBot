@@ -185,7 +185,8 @@ namespace IdleMafiaBot
             {
                 string d = System.IO.Path.Combine(ProblemsDir, sub);
 
-                if (System.IO.Directory.Exists(d) && System.IO.Directory.GetFiles(d, "????????-??????-" + slug + ".png").Length > 0) return true;
+                if (System.IO.Directory.Exists(d) && (System.IO.Directory.GetFiles(d, "????????-??????-" + slug + ".png").Length > 0
+                                                      || System.IO.Directory.GetFiles(d, "????????-??????-" + slug + Covered + ".png").Length > 0)) return true;
             }
             return false;
         }
@@ -1173,6 +1174,7 @@ namespace IdleMafiaBot
                 finally { openRetrying = false; }
             }
             log("Could not open " + t + " - is something covering the game?");
+            if (TabFails++ == 0) TabFailsSince = DateTime.UtcNow;
             Snapshot("could not open " + t, 60);
             return false;
         }
@@ -1209,7 +1211,10 @@ namespace IdleMafiaBot
             Check(); NoteLateFrame(); Win.SlowClick(x, y); Wait(waitMs + (FrameLag() > 0 ? 800 : 0));
         }
 
-        bool TabOpen() { tabOpenedAt = DateTime.UtcNow; return true; }
+        bool TabOpen() { tabOpenedAt = DateTime.UtcNow; TabFails = 0; return true; }
+
+        public int TabFails { get; private set; }
+        public DateTime TabFailsSince { get; private set; }
 
         readonly Dictionary<Tab, DateTime> notInMenu = new Dictionary<Tab, DateTime>();
         readonly HashSet<Tab> saidNotInMenu = new HashSet<Tab>();
@@ -2505,6 +2510,9 @@ namespace IdleMafiaBot
         {
             Rectangle box;
             using (var f = Capture()) box = FightRefreshIn(f);
+
+            if (box.IsEmpty && CloseTerritoryToasts())
+                using (var f = Capture()) box = FightRefreshIn(f);
             if (box.IsEmpty) return false;
             Press(RefreshArrow, box.X + box.Width / 2, box.Y + box.Height / 2, 900);
             return true;
@@ -2884,11 +2892,13 @@ namespace IdleMafiaBot
         {
             Header h;
             using (var f = Capture()) h = ReadHeader(f);
-            if (h == null || string.IsNullOrEmpty(h.Name) || h.NameBox.IsEmpty || NeverPress.Why(h.Name) != null) return null;
+
+            if (h == null || string.IsNullOrEmpty(h.Name) || h.NameBox.IsEmpty || NeverPress.Why(h.Name) != null) { Snapshot("own name not read for the profile", 60); return null; }
             Press(h.Name, h.NameBox.X + h.NameBox.Width / 2, h.NameBox.Y + h.NameBox.Height / 2, 600);
             var p = LookAtProfile(8, x => x.Read);
             if (p == null) { Snapshot("own profile not opened", 60); return null; }
             bool ok = p.Read && ProfileNames(p.Name, h.Name);
+            if (!ok) Snapshot("own profile not ours", 60);
             if (!CloseProfile()) Snapshot("fight profile not closed", 60);
             return ok ? p : null;
         }
@@ -3185,13 +3195,6 @@ namespace IdleMafiaBot
                         if (outcome == "VICTORY") LastFightCash = WinCash(f, lines, done);
                         ReadFightWindow(f, done);
                         if (CollectFights) KeepFightPicture(f, outcome);
-
-                        if (LastFightShot != null) { LastFightShot.Dispose(); LastFightShot = null; }
-                        if (outcome == "VICTORY" && ShotsWanted())
-                        {
-                            var box = FrameAround(f, done.Box);
-                            if (!box.IsEmpty) LastFightShot = Crop(f, box);
-                        }
                         Press(done, 700);
                         string spoils = string.Join(" ", rewards).Trim();
                         return spoils.Length > 0 ? outcome + " (" + spoils + ")" : outcome;
@@ -4035,6 +4038,7 @@ namespace IdleMafiaBot
             int tabBottom = tab != null ? tab.Box.Bottom + tab.Box.Height : 0;
             int opened = 0, menuTries = 0;
             bool openRetried = false;
+            bool menuWaited = false;
             string chosen = "", chosenTag = "";
             for (int round = 0; round < 60; round++)
             {
@@ -4062,6 +4066,9 @@ namespace IdleMafiaBot
                     var at = NextCrate(lines, cards, onlyCrates, Math.Max(tabBottom, area.Top + area.Height / 4), out chosen, out chosenTag);
 
                     if (at == null) { done = onlyCrates || opened > 0; break; }
+
+                    if (menuTries > 0 && !menuWaited) { menuWaited = true; Wait(1200); continue; }
+                    menuWaited = false;
                     if (++menuTries > 3)
                     {
 
@@ -4481,6 +4488,17 @@ namespace IdleMafiaBot
             if (guard != null) guard(d.Ok.Text);
             click(d.Ok.CenterX, d.Ok.CenterY);
             return true;
+        }
+
+        public void LeaveByMenu()
+        {
+            Check();
+            Win.PressKey(0x1B);
+            Wait(1500);
+            Win.PressKey(0x4C);
+            Wait(1500);
+            Win.PressKey(0x0D);
+            Wait(1000);
         }
 
         public bool KeepAlive()
@@ -5181,7 +5199,6 @@ namespace IdleMafiaBot
             public int Rarity = -1;
             public OcrLine Buy;
             public bool BuyGold;
-            public Bitmap Shot;
             public override string ToString() { return (Name ?? "an item") + " (" + (Gold ? Price + " gold" : SafehouseInfo.Money(Price)) + ")"; }
         }
 
@@ -5310,13 +5327,6 @@ namespace IdleMafiaBot
                     if (v2 >= 1000) { it.Price = v2; it.PriceText = again; }
                     else it.Price = -1;
                 }
-
-                if (it.Rarity >= 5 && it.Price >= 0 && !string.IsNullOrEmpty(it.Name) && ShopSeen != null && ShotsWanted())
-                {
-                    var box = FrameAround(f, b.Box);
-                    if (!box.IsEmpty) it.Shot = Crop(f, box);
-                    try { ShopSeen(it, page.StockSeconds); } catch (Exception) { }
-                }
                 page.Items.Add(it);
             }
             return page;
@@ -5329,7 +5339,9 @@ namespace IdleMafiaBot
             var band = Rectangle.Intersect(Rectangle.FromLTRB(buy.Box.X - 3 * bh, buy.Box.Y - 3 * bh, buy.Box.Right + 3 * bh, buy.Box.Y - bh / 4), cash);
             if (band.Width < 10 || band.Height < 5) return -1;
             int s = PageScale(f);
-            foreach (var t in new[] { Tuple.Create(s + 1, Prep.None), Tuple.Create(s + 1, Prep.Contrast), Tuple.Create(s + 2, Prep.None) })
+
+            var tries = new[] { s + 1, s, s + 2, s + 3 }.SelectMany(z => new[] { Tuple.Create(z, Prep.None), Tuple.Create(z, Prep.Contrast) }).ToList();
+            foreach (var t in tries)
                 foreach (var l in Ocr.Read(f, band, t.Item1, t.Item2).OrderByDescending(l => l.Box.Right))
                 {
                     double v;
@@ -5340,7 +5352,7 @@ namespace IdleMafiaBot
 
             var g = GreenBox(f, band);
             if (g.Width >= 6 && g.Height >= 4)
-                foreach (var t in new[] { Tuple.Create(s + 1, Prep.None), Tuple.Create(s + 2, Prep.None), Tuple.Create(s + 1, Prep.Contrast) })
+                foreach (var t in tries)
                     foreach (var l in Ocr.Read(f, g, t.Item1, t.Item2))
                     {
                         double v;
@@ -5519,6 +5531,8 @@ namespace IdleMafiaBot
                     {
                         foreach (var i in unsure.Where(i => i.Name == null || !seenFine.Contains(i.Name))) doubt[i.Name ?? "an item"] = doubtOf(i, cash);
                         if (doubt.Count > 0) Snapshot("shop card not acted on", 0, true);
+
+                        if (unsure.Any(i => i.Price < 0)) Snapshot("shop price not read", 60, failure: false);
                     }
                     foreach (var i in page.Items) tried.Add(ItemKey(i));
                     if (scrolls++ >= 12) break;

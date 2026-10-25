@@ -50,7 +50,7 @@ namespace IdleMafiaBot
         const int TextMax = 64 * 1024;
 
         public static readonly string[] Remembered = { "HeistsToday", "CratesOpenedAt", "MarketPending", "StatsMessage", "Focus", "Account",
-            "LastLevel", "LastPrestige", "CratesLeft", "BossesDoneUntil", "Totals", "LastAttackPower", "LastDefensePower", "BarMax", "CheckOffered", "CheckHintLevel", "JobsReadAt", "FamilyDistrictsAt", "CrewGearOff", "RobloxUsers" };
+            "LastLevel", "LastPrestige", "CratesLeft", "BossesDoneUntil", "Totals", "LastAttackPower", "LastDefensePower", "BarMax", "CheckOffered", "CheckHintLevel", "JobsReadAt", "FamilyDistrictsAt", "CrewGearOff", "RobloxUsers", "PresetInUse" };
 
         public static IEnumerable<FieldInfo> Fields()
         {

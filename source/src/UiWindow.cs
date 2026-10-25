@@ -418,13 +418,28 @@ namespace IdleMafiaBot
         {
             try
             {
-                if (s.ThemeShown == ThemeChoice.Halloween) { StopOpacity(Window.FindName("SkyWinBack") as UIElement); return; }
+                if (s.ThemeShown == ThemeChoice.Halloween) { StopOpacity(Window.FindName("SkyWinBack") as UIElement); FogInSteps(); return; }
                 StopOpacity(Window.FindName("MoonGlow") as UIElement);
                 StopOpacity(Window.FindName("HauntedLabel") as UIElement);
                 foreach (var n in new[] { "ImgFog", "GhostBack", "GhostHero", "Spider" })
                     StopTransformAnim(Window.FindName(n) as FrameworkElement);
             }
             catch (Exception) { }
+        }
+
+        System.Windows.Threading.DispatcherTimer fogTimer;
+
+        void FogInSteps()
+        {
+            var fog = Window.FindName("ImgFog") as FrameworkElement;
+            var move = fog == null ? null : fog.RenderTransform as TranslateTransform;
+            if (move == null) return;
+            StopTransformAnim(fog);
+            var from = DateTime.UtcNow;
+            fogTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+            fogTimer.Tick += (a, b) => move.X = Math.Round(-60 * Math.Cos(Math.PI * (DateTime.UtcNow - from).TotalSeconds / 23));
+            fogTimer.Start();
+            Window.Closed += (a, b) => { try { fogTimer.Stop(); } catch (Exception) { } };
         }
 
         static void StopOpacity(UIElement el)
@@ -555,10 +570,35 @@ namespace IdleMafiaBot
                 Storyboard.SetTargetProperty(an, new PropertyPath("(Canvas.Top)"));
                 var sb = new Storyboard();
                 sb.Children.Add(an);
-                if (done != null) sb.Completed += (a, b) => done();
+                sb.Completed += (a, b) => { WebFollows(false); if (done != null) done(); };
+                WebFollows(true);
                 sb.Begin();
             }
-            catch (Exception) { if (done != null) done(); }
+            catch (Exception) { WebFollows(false); if (done != null) done(); }
+        }
+
+        bool webFollowing;
+
+        void WebFollows(bool on)
+        {
+            if (on == webFollowing) return;
+            webFollowing = on;
+            if (on) System.Windows.Media.CompositionTarget.Rendering += FollowSpider;
+            else { System.Windows.Media.CompositionTarget.Rendering -= FollowSpider; WebToSpider(); }
+        }
+
+        void FollowSpider(object sender, EventArgs e) { WebToSpider(); }
+
+        void WebToSpider()
+        {
+            try
+            {
+                if (spiderEl == null || webLine == null || spiderDrag == null) return;
+                double top = (double)spiderEl.GetValue(Canvas.TopProperty);
+                webLine.X2 = 60 + spiderDrag.X * 0.9;
+                webLine.Y2 = top + spiderDrag.Y + 4;
+            }
+            catch (Exception) { }
         }
 
         double CashSpiderTop()
@@ -586,18 +626,8 @@ namespace IdleMafiaBot
                 spiderStretch = (ScaleTransform)Window.FindName("SpiderStretch");
             }
             catch (Exception) { return; }
+            WebToSpider();
             StartSpiderCycle();
-            System.Windows.Media.CompositionTarget.Rendering += (a, b) =>
-            {
-                try
-                {
-                    if (spiderEl == null || webLine == null || spiderDrag == null) return;
-                    double top = (double)spiderEl.GetValue(Canvas.TopProperty);
-                    webLine.X2 = 60 + spiderDrag.X * 0.9;
-                    webLine.Y2 = top + spiderDrag.Y + 4;
-                }
-                catch (Exception) { }
-            };
 
         }
 
@@ -966,7 +996,7 @@ namespace IdleMafiaBot
             string head = Regex.Replace(title ?? "", @"^[^\p{L}\p{N}]+", "").Trim();
             string rarity = new[] { "Forbidden", "Secret", "Mythic", "Legendary", "Epic", "Rare" }.FirstOrDefault(r => head.Contains(r));
             Brush accent = k == Ping.Rarity && rarity != null ? Res("Rarity" + rarity) : k == Ping.Level ? Res("Xp") : Res("Gold");
-            string icon = k == Ping.Boss ? "IcoCrown" : k == Ping.Property ? "IcoHome" : k == Ping.Level ? "IcoStar" : "IcoCrew";
+            string icon = k == Ping.Boss || k == Ping.GlobalBoss ? "IcoCrown" : k == Ping.Property ? "IcoHome" : k == Ping.Level ? "IcoStar" : "IcoCrew";
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1068,7 +1098,7 @@ namespace IdleMafiaBot
             { "family", new[] { "sw_FamilyWatch" } }, { "game stats", new[] { "sw_GameStats" } }, { "takedown", new[] { "sw_Takedown" } }, { "give stamina", new[] { "sw_GiveStamina" } },
             { "properties", new[] { "sw_Properties" } }, { "bank", new[] { "sw_Bank" } }, { "safehouse upgrade", new[] { "sw_SafehouseUpgrade" } },
             { "skill points", new[] { "sw_SpendPoints" } }, { "playtime rewards", new[] { "sw_Playtime" } }, { "contracts", new[] { "sw_Contracts" } },
-            { "operations", new[] { "sw_Operations" } }, { "briefcases", new[] { "sw_Briefcases" } }, { "events", new[] { "sw_Events" } },
+            { "operations", new[] { "sw_Operations" } }, { "briefcases", new[] { "sw_Briefcases" } }, { "global boss", new[] { "sw_GlobalBoss" } }, { "events", new[] { "sw_Events" } },
             { "gear", new[] { "sw_EquipBest", "sw_Crates", "sw_ShopBuy" } }, { "gear back", new[] { "sw_EquipBest" } },
         };
 
@@ -1163,13 +1193,15 @@ namespace IdleMafiaBot
             {
                 var preset = p;
                 bool on = p.Matches(s);
+
+                bool changed = !on && Preset.SameName(p.Name, s.PresetInUse);
                 var row = new Grid();
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 var words = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
                 words.Children.Add(new TextBlock { Text = p.Name, FontSize = 14.5, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
-                words.Children.Add(new TextBlock { Text = on ? "On now" : PresetTasks(p, true).Count + " tasks on", FontSize = 12.5,
-                                                   Foreground = on ? Res("Gold") : Res("Text3"), Margin = new Thickness(0, 2, 0, 0) });
+                words.Children.Add(new TextBlock { Text = on ? "On now" : changed ? "Changed since you used it" : PresetTasks(p, true).Count + " tasks on", FontSize = 12.5,
+                                                   Foreground = on || changed ? Res("Gold") : Res("Text3"), Margin = new Thickness(0, 2, 0, 0) });
                 row.Children.Add(words);
                 var buttons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
                 Grid.SetColumn(buttons, 1);
@@ -1197,6 +1229,14 @@ namespace IdleMafiaBot
                     if (SavePresets()) PresetSays("\"" + preset.Name + "\" deleted.");
                     ShowPresets();
                 };
+                if (changed)
+                {
+                    var update = new Button { Style = (Style)Window.FindResource("PrimaryBtn"), Content = "Update", Padding = new Thickness(16, 8, 16, 8), Margin = new Thickness(0, 0, 8, 0),
+                                              ToolTip = "Saves what's on now into this preset" };
+                    update.Click += (a, b) => SavePresetAs(preset.Name);
+                    buttons.Children.Add(update);
+                    use.Style = (Style)Window.FindResource("Btn");
+                }
                 buttons.Children.Add(use);
                 buttons.Children.Add(share);
                 buttons.Children.Add(copy);
@@ -1226,20 +1266,34 @@ namespace IdleMafiaBot
             var box = El<TextBox>("PresetNameBox");
             string name = Preset.CleanName(box.Text);
             if (name.Length == 0) { PresetSays("Type a name first."); box.Focus(); return; }
+            if (SavePresetAs(name)) box.Text = "";
+        }
+
+        bool SavePresetAs(string name)
+        {
             var p = Preset.From(name, s);
             int old = presets.FindIndex(o => Preset.SameName(o.Name, name));
             if (old >= 0) presets[old] = p; else presets.Add(p);
             deleteAsked = null;
-            if (!SavePresets()) return;
-            box.Text = "";
-            PresetSays(old >= 0 ? "\"" + name + "\" now holds what's on." : "Saved \"" + name + "\".");
-            bot.Log("Preset saved: " + name);
+            if (!SavePresets()) return false;
+            InUse(p.Name);
+            PresetSays(old >= 0 ? "\"" + p.Name + "\" now holds what's on." : "Saved \"" + p.Name + "\".");
+            bot.Log("Preset saved: " + p.Name);
             ShowPresets();
+            return true;
+        }
+
+        void InUse(string name)
+        {
+            if (s.PresetInUse == name) return;
+            s.PresetInUse = name;
+            Save();
         }
 
         void UsePreset(Preset p)
         {
             int skipped = p.ApplyTo(s);
+            s.PresetInUse = p.Name;
             Save();
             RefreshControls();
             deleteAsked = null;
@@ -1374,7 +1428,7 @@ namespace IdleMafiaBot
 
             El<HeaderedContentControl>("MarketCard").Visibility = Settings.MarketRelistShown ? Visibility.Visible : Visibility.Collapsed;
 
-            var whens = new[] { "Problems", "Rarity", "Property", "Summary", "Level", "Boss" }.Select(n => El<CheckBox>("sw_Discord" + n)).ToList();
+            var whens = new[] { "Problems", "Rarity", "Property", "Summary", "Level", "Boss", "GlobalBoss" }.Select(n => El<CheckBox>("sw_Discord" + n)).ToList();
             Action count = () => El<TextBlock>("DiscordWhenCount").Text = whens.Count(c => c.IsChecked == true) + " of " + whens.Count + " on";
             foreach (var c in whens) { c.Checked += (a, b) => count(); c.Unchecked += (a, b) => count(); }
             count();
@@ -1946,6 +2000,26 @@ namespace IdleMafiaBot
                 }));
             };
             El<Button>("BtnDiscordClear").Click += (a, b) => box.Password = "";
+
+            var idBox = El<TextBox>("DiscordUserIdBox");
+            var idSays = El<TextBlock>("DiscordUserIdStatus");
+            string idPlain = idSays.Text;
+            idBox.Text = s.DiscordUserId ?? "";
+            Action showId = () =>
+            {
+                string t = idBox.Text.Trim();
+                El<TextBlock>("DiscordUserIdHint").Visibility = idBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+                if (t.Length > 0 && !Discord.IsUserId(t)) { idSays.Text = "That isn't a user ID: it's 17 to 20 digits (Copy User ID in Discord)."; idSays.Foreground = Res("Red"); }
+                else if (t.Length > 0) { idSays.Text = "You're @mentioned when you must do something in the game yourself, like a bot check. Send a test to check it."; idSays.Foreground = Res("Green"); }
+                else { idSays.Text = idPlain; idSays.Foreground = Res("Text2"); }
+            };
+            showId();
+            idBox.TextChanged += (a, b) =>
+            {
+                string t = idBox.Text.Trim();
+                if ((t.Length == 0 || Discord.IsUserId(t)) && t != (s.DiscordUserId ?? "")) { s.DiscordUserId = t; Save(); }
+                showId();
+            };
         }
 
         void DiscordSays(string text, string brush)
@@ -1959,15 +2033,9 @@ namespace IdleMafiaBot
         {
             var box = El<PasswordBox>("StatsLinkBox");
             box.Password = s.StatsLink ?? "";
-            var hint = El<TextBlock>("StatsHint");
-            string plain = hint.Text;
             Action show = () =>
             {
                 string t = box.Password.Trim(), saved = (s.StatsLink ?? "").Trim();
-
-                hint.Text = t == saved && bot.Stats.Family
-                    ? "This is your family's link. Your level, cash and crew go to your family's Discord, with your Roblox name, the heists you start (and a last call when one is short of helps near its end), big wins, territory shipments, game events (2X EXP and the like) and Mythic or better shop items, the wins and items with a picture of just that window, cut from the game. Never your screen or other windows."
-                    : plain;
                 El<TextBlock>("StatsLinkHint").Visibility = box.Password.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
                 if (t.Length == 0) StatsSays("Off. Nothing is sent without a link.", null);
                 else if (t == (s.DiscordLink ?? "").Trim()) StatsSays("That's the link of your own Discord messages (above). Type /link in our Discord and paste the link it gives you here.", "Red");
@@ -2800,7 +2868,7 @@ namespace IdleMafiaBot
 
             if (u.StartsWith("lucky briefcases: a free pick")) return Collector;
             if (u.StartsWith("discord")) return Don;
-            if (u.StartsWith("lucky briefcases") || u.StartsWith("events:")) return Don;
+            if (u.StartsWith("lucky briefcases") || u.StartsWith("events:") || u.StartsWith("global boss")) return Don;
             if (u.StartsWith("check") || u.StartsWith("--- check") || u.Contains("game check") || u.StartsWith("set up from") || u.Contains("the game's menu")) return Don;
 
             if (u.StartsWith("properties") || u.StartsWith("safehouse: upgrade") || u.StartsWith("safehouse: saving")) return Landlord;

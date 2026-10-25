@@ -49,6 +49,7 @@ namespace IdleMafiaBot
         static readonly Regex MarketLeftRx = new Regex(@"([0-9][0-9,]*)\s*of\s*([0-9][0-9,]*)\s*l[eo]ft", RegexOptions.IgnoreCase);
         static readonly Regex ItemRx = new Regex(@"^(.*?[A-Za-z]{2}.*?)\s+[xX×]\s*([0-9][0-9,]*)\s*$");
         static readonly Regex PayRx = new Regex(@"receive\s+([0-9][0-9,]*)\s+Gold\s+Bars?\s+per\s+item\s+sold\W*([0-9][0-9,]*)\s+Gold\s+Bars?\s+for\s+all\s+([0-9][0-9,]*)", RegexOptions.IgnoreCase);
+        static readonly Regex PayOneRx = new Regex(@"receive\s+([0-9][0-9,]*)\s+Gold\s+Bars?\s+per\s+item\s+sold(?!\W*[0-9][0-9,]*\s+Gold\s+Bars?\s+for\s+all)", RegexOptions.IgnoreCase);
         static readonly Regex SlotsRx = new Regex(@"([0-9]+)\s*of\s*([0-9]+)\s*shop\s*slots", RegexOptions.IgnoreCase);
 
         internal static Action<string> Trace = null;
@@ -128,7 +129,7 @@ namespace IdleMafiaBot
                                             && TidyItem(l.Text).Count(char.IsLetter) >= 3)
                                 .OrderBy(l => r.CenterY - l.CenterY).FirstOrDefault();
                 if (name != null) row.Name = TidyItem(name.Text);
-                var forSale = lines.FirstOrDefault(l => Parse.Key(l.Text) == "FORSAIE" && l.CenterY <= r.CenterY + h / 3 && l.CenterY > r.CenterY - 2.6 * h);
+                var forSale = lines.FirstOrDefault(l => ForSaleWord(l.Text) && l.CenterY <= r.CenterY + h / 3 && l.CenterY > r.CenterY - 2.6 * h);
                 row.ForSale = forSale != null;
                 var left = lines.Where(l => l.CenterY > r.CenterY - h / 3 && l.CenterY < r.CenterY + 2.6 * h && l.Box.Right < each.Box.Left).Select(l => MarketLeftRx.Match(l.Text)).FirstOrDefault(m => m.Success);
                 if (left == null)
@@ -155,6 +156,12 @@ namespace IdleMafiaBot
                 if (prices == Prices.All || (prices == Prices.Top && i == 0) || (prices == Prices.Last && i == p.Rows.Count - 1))
                     p.Rows[i].Price = MarketPrice(f, p.Rows[i].Each, Math.Max(8, p.Rows[i].Remove.Box.Height));
             return p;
+        }
+
+        internal static bool ForSaleWord(string text)
+        {
+            string k = Parse.Key(text);
+            return k == "FORSAIE" || (k.Length >= 6 && k.Length <= 8 && (k.EndsWith("SAIE") || k.StartsWith("FORSA")));
         }
 
         internal static int MarketPrice(Frame f, OcrLine each, int h)
@@ -323,7 +330,8 @@ namespace IdleMafiaBot
             int firstItem = p.Items.Count > 0 ? p.Items.Min(i => i.Line.Box.Top) : int.MaxValue;
             var search = left.FirstOrDefault(l => Parse.Key(l.Text).Contains("SEARCHYOURITEMS"));
             if (search == null)
-                search = left.FirstOrDefault(l => l.CenterY < p.Title.CenterY + 5 * h && l.Box.Bottom < firstItem && !ItemRx.IsMatch(l.Text) && Parse.Key(l.Text) != "SEII");
+
+                search = left.FirstOrDefault(l => l.CenterY < p.Title.CenterY + 7 * h && l.Box.Bottom < firstItem && !ItemRx.IsMatch(l.Text) && Parse.Key(l.Text) != "SEII");
             else p.SearchText = "";
             if (search != null)
             {
@@ -351,9 +359,16 @@ namespace IdleMafiaBot
             string pay = string.Join(" ", right.Where(l => l.CenterY > payTop && l.CenterY < payBottom).Select(l => l.Text));
             var pm = PayRx.Match(pay);
             if (pm.Success) { p.PayEach = Num(pm.Groups[1].Value); p.PayAll = Num(pm.Groups[2].Value); p.PayFor = Num(pm.Groups[3].Value); }
+            else
+            {
+
+                var one = PayOneRx.Match(pay);
+                if (one.Success) { p.PayEach = Num(one.Groups[1].Value); p.PayAll = p.PayEach; p.PayFor = 1; }
+            }
             if (view != null)
             {
-                p.Button = right.FirstOrDefault(l => l.Box.Top > view.Box.Bottom && l.CenterY < view.CenterY + 6 * h);
+
+                p.Button = right.FirstOrDefault(l => l.Box.Top > view.Box.Bottom && l.CenterY < view.CenterY + 10 * h);
                 if (p.Button != null) p.ButtonText = p.Button.Text.Trim();
             }
             var slots = right.Select(l => SlotsRx.Match(l.Text)).FirstOrDefault(m => m.Success);
@@ -493,7 +508,7 @@ namespace IdleMafiaBot
             SellRow row = null;
             foreach (var word in SearchWords(name))
             {
-                if (p.SearchAt.IsEmpty) return "its search box wasn't found";
+                if (p.SearchAt.IsEmpty) { Snapshot("market search box not found", 60); return "its search box wasn't found"; }
                 Click(p.SearchAt.X, p.SearchAt.Y, 300);
                 Type(new string('\b', (p.SearchText ?? "").Length + 8) + word);
                 for (int look = 0; look < 3 && row == null; look++)
@@ -557,7 +572,10 @@ namespace IdleMafiaBot
                 }
             }
 
-            Snapshot("market listing not seen", 60);
+            bool check;
+            using (var f = Capture()) check = Ocr.Read(f, PopupArea(f), PopupScale(f), Prep.None).Any(l => Parse.Key(l.Text).StartsWith("BOTCHECK"));
+            if (check) Snapshot("market bot check", 0, true, false);
+            else Snapshot("market listing not seen", 60);
             listed = want;
             return NotSeenAfterPut;
         }

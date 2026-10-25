@@ -88,6 +88,7 @@ namespace IdleMafiaBot
 
         public bool Briefcases = true;
         public bool Events = true;
+        public bool GlobalBoss = true;
         public string CratesOpenedAt = "";
 
         public bool ShopBuy = true;
@@ -166,8 +167,6 @@ namespace IdleMafiaBot
 
         public static int PerfectFor(int rarity) { return rarity >= (int)Rarity.Forbidden ? PerfectForbidden : Perfect; }
 
-        public static string StatsGoalText(int n) { return n >= Perfect ? Perfect + " attack and defense" : n + "+ attack and defense"; }
-
         public bool FamilyWatch = true;
         public bool GameStats = false;
         public bool Takedown = true;
@@ -193,6 +192,8 @@ namespace IdleMafiaBot
         public bool DiscordSummary = true;
         public bool DiscordLevel = false;
         public bool DiscordBoss = false;
+        public bool DiscordGlobalBoss = true;
+        public string DiscordUserId = "";
 
         public string StatsLink = "";
         public string StatsMessage = "";
@@ -216,6 +217,7 @@ namespace IdleMafiaBot
         public int CheckHintLevel = 0;
         public string FamilyDistrictsAt = "";
         public string RobloxUsers = "";
+        public string PresetInUse = "";
         public string JobsReadAt = "";
         public bool CrewGearOff = false;
         public bool ScreenFirst = false;
@@ -227,7 +229,7 @@ namespace IdleMafiaBot
         }
 
         public static readonly string[] PcFields = { "WelcomeSeen", "WaitWhileBusy", "GiveFocusBack", "Rejoin", "OtherDeviceRejoin", "KeepAlive",
-            "DiscordLink", "DiscordProblems", "DiscordRarity", "DiscordProperty", "DiscordSummary", "DiscordLevel", "DiscordBoss", "StatsLink", "RemoteControl", "RemoteMessage", "ScreenFirst", "Theme" };
+            "DiscordLink", "DiscordProblems", "DiscordRarity", "DiscordProperty", "DiscordSummary", "DiscordLevel", "DiscordBoss", "DiscordGlobalBoss", "DiscordUserId", "StatsLink", "RemoteControl", "RemoteMessage", "ScreenFirst", "Theme" };
 
         public static readonly string[] LinkFields = { "DiscordLink", "StatsLink" };
 

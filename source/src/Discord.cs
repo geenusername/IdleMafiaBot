@@ -14,7 +14,7 @@ using System.Threading;
 namespace IdleMafiaBot
 {
 
-    enum Ping { Test, Problem, Rarity, Property, Summary, Level, Boss }
+    enum Ping { Test, Problem, Rarity, Property, Summary, Level, Boss, GlobalBoss }
 
     sealed class Discord
     {
@@ -25,6 +25,7 @@ namespace IdleMafiaBot
             public byte[] Jpg;
             public Func<byte[]> Shot;
             public int Color;
+            public bool Mention;
         }
 
         sealed class Batch
@@ -88,6 +89,10 @@ namespace IdleMafiaBot
 
         string Link { get { return (s.DiscordLink ?? "").Trim(); } }
 
+        public static bool IsUserId(string id) { return id != null && Regex.IsMatch(id.Trim(), @"^\d{17,20}$"); }
+
+        string UserId { get { string id = (s.DiscordUserId ?? "").Trim(); return IsUserId(id) ? id : null; } }
+
         public bool On(Ping k)
         {
             string link = Link;
@@ -100,16 +105,17 @@ namespace IdleMafiaBot
                 case Ping.Summary: return s.DiscordSummary;
                 case Ping.Level: return s.DiscordLevel;
                 case Ping.Boss: return s.DiscordBoss;
+                case Ping.GlobalBoss: return s.DiscordGlobalBoss;
                 default: return true;
             }
         }
 
         public event Action<Ping, string, string> Moment;
 
-        public void Post(Ping k, string title, string text, Func<byte[]> shot, int color = Gold)
+        public void Post(Ping k, string title, string text, Func<byte[]> shot, int color = Gold, bool mention = false)
         {
 
-            if (k == Ping.Rarity || k == Ping.Property || k == Ping.Level || k == Ping.Boss)
+            if (k == Ping.Rarity || k == Ping.Property || k == Ping.Level || k == Ping.Boss || k == Ping.GlobalBoss)
             {
                 var m = Moment;
                 if (m != null) try { m(k, title, text); } catch (Exception) { }
@@ -131,10 +137,10 @@ namespace IdleMafiaBot
                 }
             }
             byte[] jpg = Take(shot);
-            lock (gate) Enqueue(new Msg { Kind = k, Title = title, Text = text, Jpg = jpg, Color = color });
+            lock (gate) Enqueue(new Msg { Kind = k, Title = title, Text = text, Jpg = jpg, Color = color, Mention = mention });
         }
 
-        public void Problem(string key, string title, string text, Func<byte[]> shot, bool small = false, int minutes = 60, int color = Red)
+        public void Problem(string key, string title, string text, Func<byte[]> shot, bool small = false, int minutes = 60, int color = Red, bool mention = false)
         {
             if (!On(Ping.Problem)) return;
             var now = DateTime.UtcNow;
@@ -147,7 +153,7 @@ namespace IdleMafiaBot
                 problemAt[key] = now;
                 if (small) problemTimes.Add(now);
             }
-            Post(Ping.Problem, title, text, shot, color);
+            Post(Ping.Problem, title, text, shot, color, mention);
         }
 
         public const string StatsLinkHere = "That's your stats link (Stats in our Discord, below). Paste a webhook link of your own channel here.";
@@ -161,7 +167,7 @@ namespace IdleMafiaBot
             {
                 var m = new Msg
                 {
-                    Kind = Ping.Test, Link = link, Color = Gold, Jpg = Take(shot),
+                    Kind = Ping.Test, Link = link, Color = Gold, Jpg = Take(shot), Mention = true,
                     Title = "✅ Idle Mafia Bot is connected",
                     Text = "Its messages will show up here. It sends them only to this channel.",
                 };
@@ -353,7 +359,9 @@ namespace IdleMafiaBot
         string Payload(Msg m)
         {
             var sb = new StringBuilder();
-            sb.Append("{\"username\":\"Idle Mafia Bot\",\"allowed_mentions\":{\"parse\":[]},\"embeds\":[{");
+            string id = m.Mention ? UserId : null;
+            if (id != null) sb.Append("{\"username\":\"Idle Mafia Bot\",\"content\":\"<@").Append(id).Append(">\",\"allowed_mentions\":{\"users\":[\"").Append(id).Append("\"]},\"embeds\":[{");
+            else sb.Append("{\"username\":\"Idle Mafia Bot\",\"allowed_mentions\":{\"parse\":[]},\"embeds\":[{");
             sb.Append("\"title\":").Append(Json(Cut(m.Title, 250)));
             if (!string.IsNullOrEmpty(m.Text)) sb.Append(",\"description\":").Append(Json(Cut(m.Text, 3500)));
             sb.Append(",\"color\":").Append(m.Color.ToString(CultureInfo.InvariantCulture));

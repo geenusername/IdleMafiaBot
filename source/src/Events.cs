@@ -302,13 +302,18 @@ namespace IdleMafiaBot
             return page;
         }
 
-        OcrLine BriefcasesEntry(Frame f, View v)
+        OcrLine EventEntry(Frame f, View v, Func<string, bool> isEntry)
         {
             var lines = Ocr.Read(f, v.Menu, View.ScaleFor(f, 11, 11.0 * f.Height / 1009), Prep.None);
-            return lines.FirstOrDefault(l => Parse.Key(l.Text).Contains("BRIEFCASES") || Parse.Key(l.Text).Contains("BRIEFCASE"));
+            return lines.FirstOrDefault(l => isEntry(Parse.Key(l.Text)));
         }
 
         public bool OpenBriefcases()
+        {
+            return OpenEventPage(k => k.Contains("BRIEFCASE"), f => ReadBriefcases(f).Page);
+        }
+
+        bool OpenEventPage(Func<string, bool> isEntry, Func<Frame, bool> isPage)
         {
             bool rolled = false, unfolded = false;
             for (int attempt = 0; attempt < 4; attempt++)
@@ -319,8 +324,8 @@ namespace IdleMafiaBot
                 {
                     v = ViewOf(f);
                     if (v.Problem != null) { bool cleared = ClearPopupIfAny(f); ForgetView(); if (!cleared) Wait(1000); continue; }
-                    if (ReadBriefcases(f).Page) return true;
-                    entry = BriefcasesEntry(f, v);
+                    if (isPage(f)) return true;
+                    entry = EventEntry(f, v, isEntry);
 
                     if (entry == null && !unfolded && !v.ReadMenu(f)) { ForgetView(); Wait(1000); continue; }
                 }
@@ -345,7 +350,7 @@ namespace IdleMafiaBot
                 Press(entry.Text, entry.CenterX, entry.CenterY, 900);
                 for (int look = 0; look < 3; look++)
                 {
-                    using (var f = Capture()) if (ReadBriefcases(f).Page) return true;
+                    using (var f = Capture()) if (isPage(f)) return true;
                     Wait(600);
                 }
                 ForgetView();
@@ -396,6 +401,65 @@ namespace IdleMafiaBot
             if (before == null || after == null || !after.Page) return false;
             return (after.Paid != null && after.Paid != before.Paid) || after.Cases.Count < before.Cases.Count
                    || (after.Free >= 0 && before.Free >= 0 && after.Free < before.Free) || (after.Left >= 0 && before.Left >= 0 && after.Left < before.Left);
+        }
+
+        public enum BossState { Unknown, Settled, Upcoming, Live }
+
+        public sealed class GlobalBossPage
+        {
+            public bool Page;
+            public BossState State;
+            public int Seconds = -1;
+            public string Status = "";
+            public string Boss;
+        }
+
+        static readonly Regex BossTimerRx = new Regex(@"(CLOSES|ENDS|STARTS|BEGINS|OPENS|SPAWNS|ARRIVES|NEXT)\s*[I1l]N\s*:?\s*([^)]+)", RegexOptions.IgnoreCase);
+        static readonly Regex BossNameRx = new Regex(@"(?:DID\s*NOT\s*HIT|YOU\s*HIT)\s+([A-Z][A-Z' .-]{2,30}?)\s*$");
+
+        static bool IsGlobalBossEntry(string key)
+        {
+            string k = key.Replace('I', 'L').Replace('1', 'L').Replace('|', 'L').Replace('0', 'O');
+            return k.Contains("GLOBALBOSS") || k.Contains("LOBALBOSS") || k.Contains("GLOBALBO");
+        }
+
+        public GlobalBossPage ReadGlobalBoss(Frame f)
+        {
+            var page = new GlobalBossPage();
+            var area = PageArea(f);
+            var lines = Ocr.Read(f, area, PageScale(f), Prep.None);
+            var title = lines.Where(l => IsGlobalBossEntry(Parse.Key(l.Text)) && l.Box.Y < area.Y + area.Height / 5).OrderBy(l => l.Box.Y).FirstOrDefault();
+            if (title == null) return page;
+            page.Page = true;
+            int th = Math.Max(10, title.Box.Height);
+
+            var status = lines.Where(l => l != title && Math.Abs(l.CenterY - title.CenterY) < th && l.Box.X > title.Box.X).OrderBy(l => l.Box.X);
+            string rest = Regex.Replace(title.Text, @"^.*?B\s*[O0]\s*S\s*S", "", RegexOptions.IgnoreCase).Trim();
+            page.Status = (rest + " " + string.Join(" ", status.Select(l => l.Text))).Trim();
+            string all = Parse.Key(string.Join(" ", lines.Select(l => l.Text)));
+            string st = Parse.Key(page.Status);
+            var m = BossTimerRx.Match(page.Status);
+            if (m.Success) page.Seconds = Parse.Countdown(m.Groups[2].Value);
+            string word = m.Success ? m.Groups[1].Value.ToUpperInvariant() : "";
+            if (st.Contains("SETTLED") || all.Contains("TAKENDOWN") || all.Contains("NOMEDALSTHISTIME") || all.Contains("YOUDIDNOTHIT") || word == "CLOSES")
+                page.State = BossState.Settled;
+            else if (word == "STARTS" || word == "BEGINS" || word == "OPENS" || word == "SPAWNS" || word == "ARRIVES" || word == "NEXT"
+                     || st.Contains("UPCOMING") || st.Contains("SOON"))
+                page.State = BossState.Upcoming;
+            else
+                page.State = BossState.Live;
+            if (page.State != BossState.Upcoming) page.Seconds = page.State == BossState.Settled ? page.Seconds : -1;
+            foreach (var l in lines)
+            {
+                var n = BossNameRx.Match(l.Text.Trim());
+                if (n.Success) { page.Boss = n.Groups[1].Value.Trim(); break; }
+            }
+            return page;
+        }
+
+        public bool OpenGlobalBoss()
+        {
+            return OpenEventPage(IsGlobalBossEntry, f => ReadGlobalBoss(f).Page);
         }
     }
 }
