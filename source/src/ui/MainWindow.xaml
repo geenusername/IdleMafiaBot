@@ -1851,6 +1851,28 @@
       </ScrollViewer>
     </Grid>
 
+    <Grid x:Name="PlayWhich" Grid.ColumnSpan="2" Background="#E6070708" Visibility="Collapsed">
+      <Border Style="{StaticResource Card}" Width="560" Margin="30" Padding="32,26" HorizontalAlignment="Center" VerticalAlignment="Center"
+              BorderBrush="{StaticResource Line}">
+        <StackPanel>
+          <TextBlock Text="Play which accounts?" Style="{StaticResource PageTitle}" FontSize="26"/>
+          <TextBlock x:Name="PlayWhichText" Style="{StaticResource Hint}" FontSize="14" Margin="0,12,0,0"/>
+          <Grid Margin="0,24,0,0">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <Button x:Name="BtnPlayCancel" Style="{StaticResource Btn}" Padding="16,11">
+              <TextBlock Text="Cancel" FontWeight="SemiBold"/>
+            </Button>
+            <Button x:Name="BtnPlayOne" Grid.Column="2" Style="{StaticResource Btn}" Padding="18,11" Margin="0,0,10,0">
+              <TextBlock x:Name="PlayOneText" FontWeight="SemiBold" FontSize="14.5"/>
+            </Button>
+            <Button x:Name="BtnPlayAll" Grid.Column="3" Style="{StaticResource PrimaryBtn}" Padding="20,11">
+              <TextBlock x:Name="PlayAllText" FontWeight="Bold" FontSize="14.5" Foreground="{StaticResource OnGold}"/>
+            </Button>
+          </Grid>
+        </StackPanel>
+      </Border>
+    </Grid>
+
     <Grid x:Name="Rules" Grid.ColumnSpan="2" Background="#F0070708" Visibility="Collapsed">
       <ScrollViewer VerticalScrollBarVisibility="Auto">
         <Border Style="{StaticResource Card}" Width="760" Margin="30" Padding="36,30" HorizontalAlignment="Center" VerticalAlignment="Center"

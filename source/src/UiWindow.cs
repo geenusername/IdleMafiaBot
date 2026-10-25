@@ -203,6 +203,7 @@ namespace IdleMafiaBot
             WireButtons();
             WireTiles();
             WirePresets();
+            WirePlayWhich();
             El<ItemsControl>("Feed").ItemsSource = feed;
             WireFeedFilter();
             WireHome();
@@ -2271,8 +2272,36 @@ namespace IdleMafiaBot
         void Toggle()
         {
             if (!bot.Running && Covered) return;
-            if (bot.Running) { bot.Stop(); ShowState("Stopping"); }
-            else { bot.Start(); ShowState("Starting"); }
+            if (bot.Running) { bot.Stop(); ShowState("Stopping"); return; }
+            var named = (bot.InstancesSeen ?? new List<Instance>()).Where(i => i.Name != null).ToList();
+            if (named.Count > 1 && named.Any(i => i.Handle == bot.Pinned))
+            {
+                El<TextBlock>("PlayWhichText").Text = named.Count + " accounts are open in Roblox: " + string.Join(", ", named.Select(i => i.Name)) + ". "
+                    + "All of them plays them in turns - a whole round for one account, then the next, each with its own settings. Rejoining is off while it does.";
+                El<TextBlock>("PlayOneText").Text = "Only " + s.Account;
+                El<TextBlock>("PlayAllText").Text = "All " + named.Count + " accounts";
+                ShowPlayWhich(true);
+                return;
+            }
+            bot.Start(); ShowState("Starting");
+        }
+
+        void ShowPlayWhich(bool show) { El<Grid>("PlayWhich").Visibility = show ? Visibility.Visible : Visibility.Collapsed; }
+
+        bool PlayWhichShowing { get { return El<Grid>("PlayWhich").Visibility == Visibility.Visible; } }
+
+        void WirePlayWhich()
+        {
+            El<Button>("BtnPlayCancel").Click += (a, b) => ShowPlayWhich(false);
+            El<Button>("BtnPlayOne").Click += (a, b) => { ShowPlayWhich(false); if (!bot.Running) { bot.Start(); ShowState("Starting"); } };
+            El<Button>("BtnPlayAll").Click += (a, b) =>
+            {
+                ShowPlayWhich(false);
+                if (bot.Running) return;
+                Save();
+                bot.StartAll(bot.InstancesSeen ?? new List<Instance>());
+                ShowState("Starting");
+            };
         }
 
         internal static bool ClosedMessage(bool wasRunning, string closedBy)
@@ -3378,7 +3407,7 @@ namespace IdleMafiaBot
 
         bool RulesShowing { get { return El<Grid>("Rules").Visibility == Visibility.Visible; } }
 
-        bool Covered { get { return RulesShowing || WelcomeShowing; } }
+        bool Covered { get { return RulesShowing || WelcomeShowing || PlayWhichShowing; } }
 
         void ShowOcr(string problem)
         {
