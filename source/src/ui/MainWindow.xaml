@@ -226,42 +226,49 @@
         </StackPanel>
       </Grid>
 
-      <Border x:Name="NowStrip" Grid.Row="1" Margin="30,0,30,14" CornerRadius="12" Background="{StaticResource Panel}"
-              BorderBrush="{StaticResource LineSoft}" BorderThickness="1" Padding="14,10" Visibility="Collapsed">
-        <StackPanel>
-          <StackPanel Orientation="Horizontal">
-            <Grid Width="16" Height="16" VerticalAlignment="Center">
-              <Ellipse x:Name="NowGlow" Width="16" Height="16" Fill="{StaticResource Gold}" Opacity="0.25"/>
-              <Ellipse Width="8" Height="8" Fill="{StaticResource Gold}"/>
-            </Grid>
-            <TextBlock x:Name="NowText" Margin="10,0,0,0" FontSize="13.5" Foreground="{StaticResource Text2}" VerticalAlignment="Center"/>
-          </StackPanel>
+      <StackPanel Grid.Row="1">
+        <Border x:Name="AccountBar" Style="{StaticResource SegmentBar}" Margin="30,0,30,14" Visibility="Collapsed"
+                ToolTip="The accounts open in Roblox: pick one to see and change its own settings">
+          <StackPanel x:Name="AccountTabs" Orientation="Horizontal"/>
+        </Border>
 
-          <TextBlock x:Name="StuckText" Margin="26,6,0,0" FontSize="13" Foreground="{StaticResource Red}" TextWrapping="Wrap" Visibility="Collapsed"/>
-          <TextBlock x:Name="FullBarsText" Margin="26,6,0,0" FontSize="12.5" Foreground="{StaticResource Text3}" TextWrapping="Wrap" Visibility="Collapsed"/>
-        </StackPanel>
-      </Border>
+        <Border x:Name="NowStrip" Margin="30,0,30,14" CornerRadius="12" Background="{StaticResource Panel}"
+                BorderBrush="{StaticResource LineSoft}" BorderThickness="1" Padding="14,10" Visibility="Collapsed">
+          <StackPanel>
+            <StackPanel Orientation="Horizontal">
+              <Grid Width="16" Height="16" VerticalAlignment="Center">
+                <Ellipse x:Name="NowGlow" Width="16" Height="16" Fill="{StaticResource Gold}" Opacity="0.25"/>
+                <Ellipse Width="8" Height="8" Fill="{StaticResource Gold}"/>
+              </Grid>
+              <TextBlock x:Name="NowText" Margin="10,0,0,0" FontSize="13.5" Foreground="{StaticResource Text2}" VerticalAlignment="Center"/>
+            </StackPanel>
 
-      <Border x:Name="OcrBanner" Grid.Row="1" Margin="30,0,30,14" CornerRadius="12" Background="#2B1917" BorderBrush="#66C84B3F"
-              BorderThickness="1" Padding="16,13" Visibility="Collapsed">
-        <Grid>
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="Auto"/>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="Auto"/>
-          </Grid.ColumnDefinitions>
-          <Path Style="{StaticResource Icon}" Data="{StaticResource IcoWarn}" Stroke="{StaticResource Red}" VerticalAlignment="Top" Margin="0,0,14,0"/>
-          <StackPanel Grid.Column="1">
-            <TextBlock x:Name="OcrTitle" Text="The bot can't read the game yet" FontWeight="Bold" FontSize="15"/>
-            <TextBox x:Name="OcrText" IsReadOnly="True" TextWrapping="Wrap" Background="Transparent" BorderThickness="0" Padding="0"
-                     Margin="-2,4,0,0" FontSize="13" Foreground="{StaticResource Text2}" CaretBrush="{StaticResource Text}"
-                     SelectionBrush="{StaticResource Gold}"/>
+            <TextBlock x:Name="StuckText" Margin="26,6,0,0" FontSize="13" Foreground="{StaticResource Red}" TextWrapping="Wrap" Visibility="Collapsed"/>
+            <TextBlock x:Name="FullBarsText" Margin="26,6,0,0" FontSize="12.5" Foreground="{StaticResource Text3}" TextWrapping="Wrap" Visibility="Collapsed"/>
           </StackPanel>
-          <Button x:Name="BtnOcrSettings" Grid.Column="2" Style="{StaticResource Btn}" VerticalAlignment="Top" Margin="16,0,0,0">
-            <TextBlock Text="Open language settings" FontWeight="SemiBold"/>
-          </Button>
-        </Grid>
-      </Border>
+        </Border>
+
+        <Border x:Name="OcrBanner" Margin="30,0,30,14" CornerRadius="12" Background="#2B1917" BorderBrush="#66C84B3F"
+                BorderThickness="1" Padding="16,13" Visibility="Collapsed">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <Path Style="{StaticResource Icon}" Data="{StaticResource IcoWarn}" Stroke="{StaticResource Red}" VerticalAlignment="Top" Margin="0,0,14,0"/>
+            <StackPanel Grid.Column="1">
+              <TextBlock x:Name="OcrTitle" Text="The bot can't read the game yet" FontWeight="Bold" FontSize="15"/>
+              <TextBox x:Name="OcrText" IsReadOnly="True" TextWrapping="Wrap" Background="Transparent" BorderThickness="0" Padding="0"
+                       Margin="-2,4,0,0" FontSize="13" Foreground="{StaticResource Text2}" CaretBrush="{StaticResource Text}"
+                       SelectionBrush="{StaticResource Gold}"/>
+            </StackPanel>
+            <Button x:Name="BtnOcrSettings" Grid.Column="2" Style="{StaticResource Btn}" VerticalAlignment="Top" Margin="16,0,0,0">
+              <TextBlock Text="Open language settings" FontWeight="SemiBold"/>
+            </Button>
+          </Grid>
+        </Border>
+      </StackPanel>
 
       <Grid Grid.Row="2">
 

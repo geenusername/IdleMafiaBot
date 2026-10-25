@@ -236,6 +236,7 @@ namespace IdleMafiaBot
                 UsePayers(bot.Memory);
                 RefreshControls(); UpdateDerived(); jobsDirty = true; RefreshJobs(); AccountSeen(name); ShowCrew(null);
             });
+            bot.InstancesChanged += list => Ui(() => ShowInstances(list));
             bot.InfoChanged += (k, v) => { if (k == "ocr") Ui(() => ShowOcr(v)); };
             bot.FamilyRead += fi => Ui(() => ShowFamily(fi));
             bot.CrewRead += ci => Ui(() => ShowCrew(ci));
@@ -1728,6 +1729,33 @@ namespace IdleMafiaBot
             StartAgain("close it and start it again to see the new look");
         }
 
+        void ShowInstances(List<Instance> list)
+        {
+            var tabs = El<StackPanel>("AccountTabs");
+            tabs.Children.Clear();
+            El<Border>("AccountBar").Visibility = list != null && list.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+            if (list == null || list.Count <= 1) return;
+            foreach (var i in list)
+            {
+                var tab = new RadioButton
+                {
+                    Style = (Style)Window.FindResource("Segment"), GroupName = "account", Content = i.Label, Tag = i,
+                    IsEnabled = i.Name != null, IsChecked = i.Handle == bot.Pinned,
+                    ToolTip = i.Name != null ? "Show " + i.Name + "'s settings - Start plays this account" : "The bot can't read this window's account yet (minimized, loading or covered)",
+                };
+                tab.Checked += (a, b) => PickAccount((Instance)tab.Tag);
+                tabs.Children.Add(tab);
+            }
+        }
+
+        void PickAccount(Instance which)
+        {
+            if (which.Handle == bot.Pinned) return;
+            if (bot.Running) { Ui(() => ShowInstances(bot.InstancesSeen)); return; }
+            Save();
+            if (!bot.PlayOn(which)) Ui(() => ShowInstances(bot.InstancesSeen));
+        }
+
         void Save()
         {
             try { s.Save(System.IO.Path.Combine(dir, "IdleMafiaBot.ini")); } catch (Exception e) { SaveFailed(e); }
@@ -2422,6 +2450,7 @@ namespace IdleMafiaBot
             big.Background = running ? Res("Red") : Res("Gold");
             El<Path>("BtnStartBigIcon").Data = (Geometry)Window.FindResource(running ? "IcoStop" : "IcoPlay");
             El<TextBlock>("BtnStartBigText").Text = running ? "Stop" : "Start";
+            El<StackPanel>("AccountTabs").IsEnabled = !running;
             El<TextBlock>("HomeNowTitle").Text = running ? shortText : "Stopped";
             El<TextBlock>("HomeNow").Text = running ? Friendly(st) : "Press Start and the bot plays for you.";
             El<Ellipse>("HomeNowDot").Fill = dot;
