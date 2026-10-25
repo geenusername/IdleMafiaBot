@@ -9,6 +9,7 @@ namespace IdleMafiaBot
     {
         public IntPtr Handle;
         public string Name;
+        public Header Head;
         public DateTime LookedAt;
 
         public string Label { get { return Name ?? "Roblox (reading...)"; } }
@@ -25,7 +26,8 @@ namespace IdleMafiaBot
             {
                 var had = known == null ? null : known.FirstOrDefault(i => i.Handle == h);
                 if (had != null && (had.Name != null || now - had.LookedAt < TimeSpan.FromSeconds(30))) { list.Add(had); continue; }
-                list.Add(new Instance { Handle = h, Name = NameIn(h, s), LookedAt = now });
+                var head = HeaderIn(h, s);
+                list.Add(new Instance { Handle = h, Head = head, Name = head == null || !Accounts.Plausible(head.Name) ? null : Accounts.Tidy(head.Name.Trim()), LookedAt = now });
             }
             return list;
         }
@@ -38,7 +40,7 @@ namespace IdleMafiaBot
             return true;
         }
 
-        static string NameIn(IntPtr h, Settings s)
+        static Header HeaderIn(IntPtr h, Settings s)
         {
             try
             {
@@ -50,9 +52,7 @@ namespace IdleMafiaBot
                     var v = g.ViewOf(f);
                     if (v.Problem != null) return null;
                     g.SeedMax(s.BarMax);
-                    var head = g.ReadHeader(f, v);
-                    if (head == null || !Accounts.Plausible(head.Name)) return null;
-                    return Accounts.Tidy(head.Name.Trim());
+                    return g.ReadHeader(f, v);
                 }
             }
             catch (Exception) { return null; }

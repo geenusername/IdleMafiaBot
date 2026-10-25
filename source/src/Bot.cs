@@ -192,7 +192,31 @@ namespace IdleMafiaBot
                 if (S.Account.Length == 0) Adopt(which.Name);
                 else if (!Accounts.Same(which.Name, S.Account) && !string.Equals(Profile.Key(which.Name), Profile.Key(S.Account), StringComparison.OrdinalIgnoreCase)) SwitchAccount(which.Name);
             }
+
+            var kept = KeptHeader(which.Name);
+            if (kept != null)
+            {
+                last = kept;
+                var hr = HeaderRead;
+                if (hr != null) hr(kept);
+            }
+            lookNow.Set();
             return true;
+        }
+
+        readonly Dictionary<string, Header> headers = new Dictionary<string, Header>(StringComparer.OrdinalIgnoreCase);
+        readonly AutoResetEvent lookNow = new AutoResetEvent(false);
+
+        void KeepHeader(Header h)
+        {
+            if (h == null || !Accounts.Plausible(h.Name)) return;
+            lock (headers) headers[Profile.Key(h.Name.Trim())] = h;
+        }
+
+        Header KeptHeader(string name)
+        {
+            Header h;
+            lock (headers) return headers.TryGetValue(Profile.Key(name.Trim()), out h) ? h : null;
         }
 
         void LookForInstances(Game reader)
@@ -203,7 +227,7 @@ namespace IdleMafiaBot
             InstancesSeen = now;
             if (now.Count > 1)
             {
-                foreach (var i in now.Where(i => i.Name != null)) KeepProfile(i.Name);
+                foreach (var i in now.Where(i => i.Name != null)) { KeepProfile(i.Name); KeepHeader(i.Head); }
 
                 if (pinned == IntPtr.Zero || !now.Any(i => i.Handle == pinned))
                 {
@@ -268,6 +292,7 @@ namespace IdleMafiaBot
                             }
                             if (h != null)
                             {
+                                KeepHeader(h);
 
                                 bool other = !string.IsNullOrWhiteSpace(h.Name) && OtherAccount(h.Name);
 
@@ -286,7 +311,7 @@ namespace IdleMafiaBot
 
                         if (MemoryShort(e)) { SayMemory(); Thread.Sleep(60000); }
                     }
-                    Thread.Sleep(Running ? 5000 : 3000);
+                    lookNow.WaitOne(Running ? 5000 : 3000);
                 }
             }) { IsBackground = true, Name = "watch" };
             watcher.Start();
