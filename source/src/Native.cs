@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -157,17 +158,35 @@ namespace IdleMafiaBot
         uint lastBotInput;
         IntPtr returnTo = IntPtr.Zero;
 
+        public IntPtr Pinned;
+
+        public static volatile IntPtr[] Taken = new IntPtr[0];
+
+        public static List<IntPtr> All()
+        {
+            var all = new List<IntPtr>();
+            foreach (var p in Process.GetProcessesByName("RobloxPlayerBeta").Concat(Process.GetProcessesByName("Windows10Universal")))
+            {
+                if (p.MainWindowHandle == IntPtr.Zero) continue;
+                if (p.ProcessName == "Windows10Universal" && p.MainWindowTitle != "Roblox") continue;
+                all.Add(p.MainWindowHandle);
+            }
+            return all;
+        }
+
         public bool Find()
         {
+            var pin = Pinned;
+            if (pin != IntPtr.Zero && Handle != pin && Native.IsWindow(pin)) Handle = pin;
             if (Handle == IntPtr.Zero || !Native.IsWindow(Handle))
             {
                 Handle = IntPtr.Zero;
 
-                foreach (var p in Process.GetProcessesByName("RobloxPlayerBeta").Concat(Process.GetProcessesByName("Windows10Universal")))
+                var taken = Taken;
+                foreach (var h in All())
                 {
-                    if (p.MainWindowHandle == IntPtr.Zero) continue;
-                    if (p.ProcessName == "Windows10Universal" && p.MainWindowTitle != "Roblox") continue;
-                    Handle = p.MainWindowHandle;
+                    if (Array.IndexOf(taken, h) >= 0) continue;
+                    Handle = h;
                     break;
                 }
                 if (Handle == IntPtr.Zero) return false;

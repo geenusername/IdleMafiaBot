@@ -175,6 +175,62 @@ namespace IdleMafiaBot
 
         public void Stop() { stop = true; stopWhy = null; }
 
+        public event Action<List<Instance>> InstancesChanged;
+        public List<Instance> InstancesSeen { get; private set; }
+        volatile IntPtr pinned;
+
+        public IntPtr Pinned { get { return pinned; } }
+
+        public bool PlayOn(Instance which)
+        {
+            if (Running || which == null || which.Name == null) return false;
+            pinned = which.Handle;
+            var seen = InstancesSeen;
+            RobloxWindow.Taken = seen == null ? new IntPtr[0] : seen.Where(i => i.Handle != which.Handle).Select(i => i.Handle).ToArray();
+            lock (accountLock)
+            {
+                if (S.Account.Length == 0) Adopt(which.Name);
+                else if (!Accounts.Same(which.Name, S.Account) && !string.Equals(Profile.Key(which.Name), Profile.Key(S.Account), StringComparison.OrdinalIgnoreCase)) SwitchAccount(which.Name);
+            }
+            return true;
+        }
+
+        void LookForInstances(Game reader)
+        {
+            var before = InstancesSeen;
+            var now = Instances.Read(before, S);
+            if (Instances.SameWindows(before, now)) return;
+            InstancesSeen = now;
+            if (now.Count > 1)
+            {
+                foreach (var i in now.Where(i => i.Name != null)) KeepProfile(i.Name);
+
+                if (pinned == IntPtr.Zero || !now.Any(i => i.Handle == pinned))
+                {
+                    var own = now.FirstOrDefault(i => i.Name != null && Accounts.Same(i.Name, S.Account));
+                    if (own != null) PlayOn(own);
+                }
+                else RobloxWindow.Taken = now.Where(i => i.Handle != pinned).Select(i => i.Handle).ToArray();
+            }
+            else { pinned = IntPtr.Zero; RobloxWindow.Taken = new IntPtr[0]; }
+            reader.Win.Pinned = pinned;
+            var h = InstancesChanged;
+            if (h != null) h(now);
+        }
+
+        void KeepProfile(string name)
+        {
+            if (Directory.Exists(Accounts.Folder(dir, name))) return;
+            try
+            {
+                var theirs = new Settings { Account = name };
+                Directory.CreateDirectory(Accounts.Folder(dir, name));
+                theirs.Save(Accounts.Ini(dir, name), true);
+                Log("Account: " + name + " is open in another Roblox window - it gets its own profile with a new player's settings (accounts\\" + Profile.Key(name) + ")");
+            }
+            catch (Exception e) { Log("Couldn't make " + name + "'s profile: " + e.Message); }
+        }
+
         public void StartWatching()
         {
             var watcher = new Thread(() =>
@@ -190,6 +246,9 @@ namespace IdleMafiaBot
                     {
                         if (!Running)
                         {
+
+                            LookForInstances(reader);
+                            win.Pinned = pinned;
 
                             string state = !win.Find() ? "not running" : win.Minimized ? "minimized"
                                          : RobloxWindow.ScreenFirst && !win.InSight() ? "covered" : null;
@@ -273,6 +332,7 @@ namespace IdleMafiaBot
         {
             Native.RealPixels();
             game = new Game(Log, () => stop) { ProblemsDir = Path.Combine(dir, "problems"), CollectFights = CollectFights };
+            game.Win.Pinned = pinned;
             game.SeedMax(S.BarMax);
             game.UserBack = () => acting && S.WaitWhileBusy && game.Win.UserInputSinceBot();
 
