@@ -1066,6 +1066,9 @@ namespace IdleMafiaBot
             bool chatTried = false, lookedAgain = false, foldTried = false;
             int pressedNoChange = 0;
             OcrLine fold = null;
+            int scan = 0;
+            Dictionary<Tab, int> scanFrom = null;
+            bool topSeen = false, bottomSeen = false;
             for (int attempt = 0; attempt < 4; attempt++)
             {
                 View v, cached = view;
@@ -1101,6 +1104,14 @@ namespace IdleMafiaBot
                         if (rolled == dir && View.SameMenu(before, now)) place = v.AtEnd(f, t, dir);
                         else { roll = true; before = now; rolled = dir; }
                     }
+
+                    if (place.Spot == View.Spot.Absent)
+                    {
+                        var now = v.MenuSignature();
+                        if (scan != 0 && View.SameMenu(scanFrom, now)) { if (scan < 0) topSeen = true; else bottomSeen = true; }
+                        int dir = !topSeen ? -1 : !bottomSeen ? 1 : 0;
+                        if (dir != 0) { roll = true; scan = dir; scanFrom = now; rolled = dir; before = null; }
+                    }
                 }
                 if (fold != null)
                 {
@@ -1120,7 +1131,7 @@ namespace IdleMafiaBot
                         using (var f = Capture()) if (HideChat(f)) { ForgetView(); rolled = 0; before = null; attempt--; continue; }
                     }
 
-                    if (rolls++ >= 8) break;
+                    if (rolls++ >= 12) break;
                     Scroll(v.Menu.X + v.Menu.Width / 2, v.Menu.Y + v.Menu.Height / 2, rolled > 0 ? -5 : 5);
                     ForgetView();
                     attempt--;
@@ -1135,7 +1146,7 @@ namespace IdleMafiaBot
                         using (var f = Capture()) if (HideChat(f)) { ForgetView(); continue; }
                     }
                     if (!lookedAgain) { lookedAgain = true; Wait(700); ForgetView(); continue; }
-                    if (place.Spot == View.Spot.Absent) { MarkNotInMenu(t, place.Why); return false; }
+                    if (place.Spot == View.Spot.Absent) { MarkNotInMenu(t, topSeen && bottomSeen ? "not found from the top of the menu to its bottom" : place.Why); return false; }
                     log("Can't read " + View.TabLabels[t] + " in the game's menu (" + place.Why + ") - not pressing anything there");
                     Snapshot("menu entry unreadable " + t, 60);
                     return false;
