@@ -232,7 +232,7 @@ namespace IdleMafiaBot
 
             bot.AccountChanged += name => Ui(() =>
             {
-                if (accountShown != null && !string.Equals(Profile.Key(accountShown), Profile.Key(name), StringComparison.OrdinalIgnoreCase)) ForgetAccount();
+                if (accountShown != null && !string.Equals(Profile.Key(accountShown), Profile.Key(name), StringComparison.OrdinalIgnoreCase)) { ForgetAccount(); ClearHeader(name); }
                 accountShown = name;
                 UsePayers(bot.Memory);
                 RefreshControls(); UpdateDerived(); jobsDirty = true; RefreshJobs(); AccountSeen(name); ShowCrew(null);
@@ -3188,6 +3188,24 @@ namespace IdleMafiaBot
         }
 
         string accountShown;
+
+        void ClearHeader(string name)
+        {
+            last = null;
+            El<TextBlock>("LevelText").Text = "?";
+            El<TextBlock>("PlayerName").Text = playerName = name;
+            Bar("Xp", 0);
+            El<TextBlock>("XpText").Text = "";
+            El<TextBlock>("CashText").Text = "-";
+            El<TextBlock>("BankText").Text = "";
+            foreach (var bar in new[] { "Energy", "Stamina", "Health" })
+            {
+                Bar(bar, 0);
+                El<TextBlock>(bar + "Text").Text = "-";
+                var tick = Window.FindName(bar + "Tick") as TextBlock;
+                if (tick != null) tick.Text = "";
+            }
+        }
 
         void ForgetAccount()
         {
