@@ -4870,8 +4870,7 @@ namespace IdleMafiaBot
                 return null;
             }
             var b = ButtonBox(f, button.Box);
-            int h = Math.Max(8, button.Box.Height);
-            if (b.IsEmpty || !b.Contains(button.Box) || b.Width > 2 * button.Box.Width + 4 * h || b.Height > 5 * h)
+            if (!HeaderFrameFits(f, b, button.Box))
             {
                 why = "its button's frame wasn't found around it";
                 return null;
@@ -4886,6 +4885,13 @@ namespace IdleMafiaBot
             box = b;
             why = null;
             return button;
+        }
+
+        internal bool HeaderFrameFits(Frame f, Rectangle b, Rectangle text)
+        {
+            int h = Math.Max(8, text.Height);
+            int wide = Math.Max(2 * text.Width + 4 * h, PageArea(f).Width / 3);
+            return !b.IsEmpty && b.Contains(text) && b.Width <= wide && b.Height <= 5 * h;
         }
 
         static List<OcrLine> SplitHeaderLine(Frame f, List<OcrLine> lines, string key)
@@ -4996,8 +5002,7 @@ namespace IdleMafiaBot
                 return null;
             }
             var b = ButtonBox(f, button.Box);
-            int h = Math.Max(8, button.Box.Height);
-            if (b.IsEmpty || !b.Contains(button.Box) || b.Width > 2 * button.Box.Width + 4 * h || b.Height > 5 * h)
+            if (!HeaderFrameFits(f, b, button.Box))
             {
                 why = "its button's frame wasn't found around it";
                 return null;

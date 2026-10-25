@@ -1919,8 +1919,7 @@ namespace IdleMafiaBot
                 return null;
             }
             var b = ButtonBox(f, button.Box);
-            int h = Math.Max(8, button.Box.Height);
-            if (b.IsEmpty || !b.Contains(button.Box) || b.Width > 2 * button.Box.Width + 4 * h || b.Height > 5 * h) { why = "its button's frame wasn't found around it"; return null; }
+            if (!HeaderFrameFits(f, b, button.Box)) { why = "its button's frame wasn't found around it"; return null; }
             var other = lines.FirstOrDefault(l => l != button && b.Contains(l.CenterX, l.CenterY));
             if (other != null) { why = "\"" + other.Text + "\" is inside its frame too"; return null; }
             foreach (var u in lines.Where(l => l != button && HeaderKeys.Any(k => k != key && Parse.Key(l.Text).Contains(k))))
