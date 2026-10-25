@@ -103,8 +103,9 @@ namespace IdleMafiaBot
         public List<JobInfo> Catalog;
 
         public volatile List<JobInfo> CatalogView;
-        readonly string dir, catalogFile, logFile;
-        readonly object logLock = new object();
+        readonly string dir, logFile;
+        string catalogFile;
+        static readonly object logLock = new object();
         Game game;
         Thread thread;
         volatile bool stop;
@@ -173,7 +174,92 @@ namespace IdleMafiaBot
             thread.Start();
         }
 
-        public void Stop() { stop = true; stopWhy = null; }
+        public void Stop()
+        {
+            stop = true; stopWhy = null;
+            List<Bot> others;
+            lock (partners) others = partners.ToList();
+            foreach (var p in others) p.Stop();
+        }
+
+        volatile Turns turns;
+        readonly List<Bot> partners = new List<Bot>();
+        Bot lead;
+        volatile string who;
+        DateTime idleUntil;
+
+        bool Rejoins { get { return S.Rejoin && turns == null; } }
+
+        public bool InTurns { get { return turns != null; } }
+
+        public void StartAll(List<Instance> others)
+        {
+            if (Running) return;
+            List<Bot> made;
+            lock (partners)
+            {
+                partners.Clear();
+                foreach (var i in others.Where(i => i.Name != null && i.Handle != pinned)) partners.Add(Partner(i));
+                made = partners.ToList();
+            }
+            if (made.Count == 0) { Start(); return; }
+            who = S.Account;
+            var t = new Turns(new[] { this }.Concat(made));
+            foreach (var p in made) p.turns = t;
+            turns = t;
+            Log("Playing " + (made.Count + 1) + " accounts in turns: " + string.Join(", ", new[] { S.Account }.Concat(made.Select(p => p.S.Account)))
+                + " - one round each, one after another. Rejoining is off while it does.");
+            foreach (var p in made) p.Begin(false);
+            Begin(false);
+        }
+
+        Bot Partner(Instance i)
+        {
+            var theirs = new Settings();
+            theirs.TakeAccountFields(Settings.Load(Accounts.Ini(dir, i.Name)));
+            theirs.TakePcFields(S);
+            theirs.DiscordLink = theirs.StatsLink = "";
+            theirs.RemoteControl = false;
+            theirs.Account = i.Name;
+            var p = new Bot(theirs, dir) { lead = this, who = i.Name, pinned = i.Handle };
+            p.UseAccountFiles();
+            p.Logged += line => { var h = Logged; if (h != null) h(line); };
+            return p;
+        }
+
+        void UseAccountFiles()
+        {
+            catalogFile = Accounts.Jobs(dir, S.Account);
+            catalogBuiltIn = !File.Exists(catalogFile);
+            Catalog = GameData.LoadCatalog(catalogFile);
+            CatalogView = Catalog.Select(j => j.Copy()).ToList();
+            level = S.LastLevel;
+        }
+
+        void Turn()
+        {
+            var t = turns;
+            if (t == null) { Tick(); return; }
+            if (DateTime.UtcNow < idleUntil) { Sleep(500); return; }
+            if (S.WaitWhileBusy && game.Win.UserActiveWithin(S.IdleSeconds * 1000))
+            {
+                State("Waiting until you stop using the mouse/keyboard (several accounts in turns)");
+                Sleep(1500);
+                return;
+            }
+            t.Take(this, () => stop);
+            try
+            {
+                if (game.Win.Find() && !game.Win.Minimized && !game.Win.IsForeground)
+                {
+                    State("Bringing " + S.Account + "'s Roblox window to the front for its turn");
+                    game.Win.Front();
+                    Sleep(400);
+                }
+                Tick();
+            }
+            finally { t.Pass(this); }
+        }
 
         public event Action<List<Instance>> InstancesChanged;
         public List<Instance> InstancesSeen { get; private set; }
@@ -319,7 +405,8 @@ namespace IdleMafiaBot
 
         public void Log(string msg)
         {
-            string line = DateTime.Now.ToString("HH:mm:ss") + "  " + msg, problem = null;
+            var w = who;
+            string line = DateTime.Now.ToString("HH:mm:ss") + "  " + (w != null ? "[" + w + "] " : "") + msg, problem = null;
             lock (logLock)
             {
 
@@ -358,6 +445,9 @@ namespace IdleMafiaBot
             Native.RealPixels();
             game = new Game(Log, () => stop) { ProblemsDir = Path.Combine(dir, "problems"), CollectFights = CollectFights };
             game.Win.Pinned = pinned;
+            game.Win.NoFallback = turns != null;
+            game.Tag = turns != null ? who : null;
+            idleUntil = DateTime.MinValue;
             game.SeedMax(S.BarMax);
             game.UserBack = () => acting && S.WaitWhileBusy && game.Win.UserInputSinceBot();
 
@@ -403,7 +493,7 @@ namespace IdleMafiaBot
                 if (ocr != null) { Log("Problem: " + ocr); Info("ocr", ocr); stopWhy = ocr; return; }
                 while (!stop)
                 {
-                    try { Tick(); lastError = null; }
+                    try { Turn(); lastError = null; }
                     catch (StopException) { break; }
                     catch (NeedUserException e) { Log(e.Message); stop = true; stopWhy = e.Message; }
                     catch (UserBusyException)
@@ -465,7 +555,20 @@ namespace IdleMafiaBot
                 RerollOnly = false;
                 FightOnly = false;
                 try { FoldTotals(); } catch (Exception) { }
+                var t = turns;
+                if (t != null)
+                {
+                    t.Leave(this);
+                    if (lead == null)
+                    {
+                        List<Bot> others;
+                        lock (partners) { others = partners.ToList(); partners.Clear(); }
+                        foreach (var p in others) p.Stop();
+                    }
+                    turns = null;
+                }
                 Log("Bot stopped");
+                if (lead == null) who = null;
 
                 if (stopWhy != null) Discord.Problem("stopped", "\U0001F6D1 The bot stopped", stopWhy + "\nPress Start in the bot's window to go on.", Shot, false, 0);
                 stopWhy = null;
@@ -555,8 +658,8 @@ namespace IdleMafiaBot
 
                 dialogUp = false;
                 bool touched = rejoiner.Active ? Native.LastInputTick() != stepInput : game.Win.UserInputSinceBot();
-                var step = rejoiner.OnClosed(DateTime.UtcNow, touched, S.Rejoin, robloxUsed);
-                Away("closed", "⚠️ Roblox isn't open", S.Rejoin && (step != Rejoiner.Step.Wait || rejoiner.Active) ? "The bot starts the game again." : "The bot waits until Roblox is open again.");
+                var step = rejoiner.OnClosed(DateTime.UtcNow, touched, Rejoins, robloxUsed);
+                Away("closed", "⚠️ Roblox isn't open", Rejoins && (step != Rejoiner.Step.Wait || rejoiner.Active) ? "The bot starts the game again." : "The bot waits until Roblox is open again.");
                 if (TakeRejoinStep(step)) return;
                 State(rejoiner.Status ?? "Waiting for Roblox to be opened...");
                 Sleep(4000);
@@ -760,6 +863,7 @@ namespace IdleMafiaBot
                     return;
                 }
                 State("Running - nothing to do right now");
+                if (turns != null) { idleUntil = DateTime.UtcNow.AddSeconds(60); return; }
                 Sleep(2500);
                 return;
             }
@@ -3150,7 +3254,7 @@ namespace IdleMafiaBot
             {
                 Directory.CreateDirectory(Accounts.Folder(dir, S.Account));
                 S.Save(Accounts.Ini(dir, S.Account), true);
-                S.Save(Path.Combine(dir, "IdleMafiaBot.ini"));
+                if (lead == null) S.Save(Path.Combine(dir, "IdleMafiaBot.ini"));
                 GameData.SaveCatalog(Accounts.Jobs(dir, S.Account), Catalog);
                 GameData.SaveCatalog(catalogFile, Catalog);
             }
@@ -3998,7 +4102,7 @@ namespace IdleMafiaBot
         {
             try
             {
-                S.Save(Path.Combine(dir, "IdleMafiaBot.ini"));
+                if (lead == null) S.Save(Path.Combine(dir, "IdleMafiaBot.ini"));
                 if (S.Account.Length > 0) { Directory.CreateDirectory(Accounts.Folder(dir, S.Account)); S.Save(Accounts.Ini(dir, S.Account), true); }
             }
             catch (Exception e) { if (firstSeen.Add("settings not saved")) Log("Couldn't save the settings: " + e.Message); }
@@ -6356,7 +6460,7 @@ namespace IdleMafiaBot
 
         bool LeaveDeadGame()
         {
-            var step = rejoiner.DeadAfterTeleport(DateTime.UtcNow, game.TabFails, game.TabFailsSince, S.Rejoin);
+            var step = rejoiner.DeadAfterTeleport(DateTime.UtcNow, game.TabFails, game.TabFailsSince, Rejoins);
             if (step == Rejoiner.Step.Wait) return false;
             game.Snapshot("game dead after teleport failed", 60);
             return TakeRejoinStep(step);
@@ -6420,7 +6524,7 @@ namespace IdleMafiaBot
                     SnapshotOnce((d.Teleport ? "teleport failed " : "disconnected ") + (d.Code >= 0 ? d.Code.ToString() : "no code"));
                     dialogSeen = text;
                 }
-                step = rejoiner.OnDialog(now, d, S.Rejoin, robloxUsed, TimeSpan.FromMinutes((int)S.OtherDeviceRejoin));
+                step = rejoiner.OnDialog(now, d, Rejoins, robloxUsed, TimeSpan.FromMinutes((int)S.OtherDeviceRejoin));
 
                 if (!disconnectSaid && !robloxUsed && !(d.Teleport && (step == Rejoiner.Step.Dismiss || rejoiner.Busy)))
                 {
@@ -6431,7 +6535,7 @@ namespace IdleMafiaBot
             else
             {
                 dialogSeen = null;
-                step = rejoiner.OnUnreadable(now, S.Rejoin, robloxUsed);
+                step = rejoiner.OnUnreadable(now, Rejoins, robloxUsed);
             }
             return TakeRejoinStep(step);
         }
@@ -6490,7 +6594,7 @@ namespace IdleMafiaBot
             }
             bool reconnect = step == Rejoiner.Step.Reconnect, dismiss = step == Rejoiner.Step.Dismiss, pressed = false;
             State(dismiss ? "Roblox's Teleport Failed window - pressing Ok" : reconnect ? "Roblox disconnected the game - pressing Reconnect" : "Roblox disconnected the game - pressing Leave");
-            Act(delegate { pressed = dismiss ? game.PressTeleportOk() : game.PressDisconnect(reconnect, S.Rejoin && S.OtherDeviceRejoin != OtherDeviceWait.Off); });
+            Act(delegate { pressed = dismiss ? game.PressTeleportOk() : game.PressDisconnect(reconnect, Rejoins && S.OtherDeviceRejoin != OtherDeviceWait.Off); });
             if (pressed)
             {
                 rejoiner.Took(step, now);
@@ -6526,11 +6630,11 @@ namespace IdleMafiaBot
         string DisconnectPlan(Game.Disconnect d)
         {
             if (!rejoiner.Active) return "It was up before the bot started (or in another game), so the bot leaves it to you.";
-            if (d.OtherDevice && S.Rejoin && S.OtherDeviceRejoin != OtherDeviceWait.Off)
+            if (d.OtherDevice && Rejoins && S.OtherDeviceRejoin != OtherDeviceWait.Off)
                 return "Your account joined the game on another device. The bot waits " + (int)S.OtherDeviceRejoin + " minutes, then gets back in (that throws the other device out).";
             if (d.OtherDevice) return "Your account joined the game on another device, so the bot leaves Roblox alone.";
             if (d.Kicked) return "Roblox says you were kicked. The bot doesn't rejoin after a kick, so start the game yourself.";
-            if (!S.Rejoin) return "Rejoining is off in the bot's settings, so it waits.";
+            if (!Rejoins) return turns != null ? "Rejoining is off while the bot plays several accounts in turns, so it waits." : "Rejoining is off in the bot's settings, so it waits.";
             if (d.Foreign) return "Roblox's window isn't in English, so the bot can't rejoin by itself. Set Roblox to English.";
             if (d.Teleport) return "The bot closes it with its Ok and plays on.";
             return "The bot gets back in by itself.";

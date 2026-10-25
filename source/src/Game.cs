@@ -89,6 +89,8 @@ namespace IdleMafiaBot
 
         public const string Covered = "-covered";
 
+        public volatile string Tag;
+
         public void Snapshot(string reason, int minMinutes = 0, bool keep = false, bool failure = true, Bitmap picture = null)
         {
             var failed = Failed;
@@ -98,6 +100,8 @@ namespace IdleMafiaBot
             {
                 string slug = Regex.Replace(reason ?? "problem", @"[^A-Za-z0-9]+", "-").Trim('-');
                 if (slug.Length > 60) slug = slug.Substring(0, 60);
+                var tag = Tag;
+                if (!string.IsNullOrEmpty(tag)) slug += "-" + Regex.Replace(tag, @"[^A-Za-z0-9]+", "");
                 DateTime shot;
                 if (minMinutes > 0 && lastShot.TryGetValue(slug, out shot) && DateTime.UtcNow < shot.AddMinutes(minMinutes)) return;
                 string active = System.IO.Path.Combine(ProblemsDir, "active");

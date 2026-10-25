@@ -239,6 +239,12 @@ namespace IdleMafiaBot
                 if (Array.IndexOf(PcFields, f.Name) < 0) f.SetValue(this, f.GetValue(o));
         }
 
+        public void TakePcFields(Settings o)
+        {
+            foreach (var f in typeof(Settings).GetFields(BindingFlags.Public | BindingFlags.Instance))
+                if (Array.IndexOf(PcFields, f.Name) >= 0) f.SetValue(this, f.GetValue(o));
+        }
+
         public string Unreadable { get; set; }
 
         public static Settings Load(string file)

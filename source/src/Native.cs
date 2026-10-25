@@ -155,10 +155,12 @@ namespace IdleMafiaBot
         public int Width { get; private set; }
         public int Height { get; private set; }
 
-        uint lastBotInput;
+        static uint lastBotInput;
         IntPtr returnTo = IntPtr.Zero;
 
         public IntPtr Pinned;
+
+        public bool NoFallback;
 
         public static volatile IntPtr[] Taken = new IntPtr[0];
 
@@ -181,6 +183,7 @@ namespace IdleMafiaBot
             if (Handle == IntPtr.Zero || !Native.IsWindow(Handle))
             {
                 Handle = IntPtr.Zero;
+                if (NoFallback && pin != IntPtr.Zero) return false;
 
                 var taken = Taken;
                 foreach (var h in All())
@@ -367,6 +370,17 @@ namespace IdleMafiaBot
             if (!ok) return false;
             Thread.Sleep(250);
             return true;
+        }
+
+        public bool Front()
+        {
+            if (Handle == IntPtr.Zero || Minimized) return false;
+            if (IsForeground) return true;
+            lastBotInput = Native.Now;
+            returnTo = Native.GetForegroundWindow();
+            bool ok = Activate(Handle);
+            lastBotInput = Native.Now;
+            return ok;
         }
 
         public void EndAct(bool giveFocusBack, bool park = true)
