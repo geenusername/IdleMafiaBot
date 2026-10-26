@@ -5,7 +5,7 @@
 
 A free AFK macro for Windows that plays the Roblox game **Idle Mafia Game** for you while you're away: jobs, properties,
 fights, heists, bosses, the bank, operations, daily rewards, the shop, crates, your crew, the safehouse and your family.
-Every part has its own switch. Website: [geenusername.github.io/IdleMafiaBot](https://geenusername.github.io/IdleMafiaBot/)
+Every part has its own switch.
 
 ![The bot's Home page](screenshots/home.png)
 
