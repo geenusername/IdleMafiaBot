@@ -2926,7 +2926,11 @@ namespace IdleMafiaBot
             var p = LookAtProfile(8, x => x.Read);
             if (p == null) { Snapshot("own profile not opened", 60); return null; }
             bool ok = p.Read && ProfileNames(p.Name, h.Name);
-            if (!ok) Snapshot("own profile not ours", 60);
+            if (!ok)
+            {
+                log("Own profile: the window says \"" + p.Name + "\"" + (p.Read ? "" : " (its numbers didn't read)") + ", the top bar \"" + h.Name + "\" - not taken as yours");
+                Snapshot("own profile not ours", 60);
+            }
             if (!CloseProfile()) Snapshot("fight profile not closed", 60);
             return ok ? p : null;
         }
