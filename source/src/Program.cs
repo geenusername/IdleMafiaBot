@@ -16,7 +16,7 @@ namespace IdleMafiaBot
     static class Program
     {
 
-        public const string Version = "1.8.5";
+        public const string Version = "1.8.6";
 
         [STAThread]
         static void Main(string[] args)

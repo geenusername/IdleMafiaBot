@@ -65,21 +65,23 @@ namespace IdleMafiaBot
         {
             text = null; box = Rectangle.Empty;
             int right = -1;
-            for (int x = f.Width - 1; x > probeX; x--) if (IsToastGold(f.Pixel(x, y))) { right = x; break; }
+            for (int x = f.Width - 1; x > probeX; x--) if (IsToastFrame(f.Pixel(x, y))) { right = x; break; }
 
             if (right < 0 || f.Width - right > 2 * row) return Point.Empty;
 
             int inX = right - (int)row, top = y, bottom = y;
             if (IsToastGold(f.Pixel(inX, y))) return FilledToastAt(f, y, row, inX, right, out text, out box, accept, tried);
-            while (top > 0 && y - top < 4 * row && !IsToastGold(f.Pixel(inX, top))) top--;
-            while (bottom < f.Height - 1 && bottom - y < 4 * row && !IsToastGold(f.Pixel(inX, bottom))) bottom++;
+
+            Func<int, bool> edge = yy => IsToastFrame(f.Pixel(inX, yy)) && IsToastFrame(f.Pixel(inX - 6, yy)) && IsToastFrame(f.Pixel(Math.Min(f.Width - 1, inX + 6), yy));
+            while (top > 0 && y - top < 4 * row && !edge(top)) top--;
+            while (bottom < f.Height - 1 && bottom - y < 4 * row && !edge(bottom)) bottom++;
             if (bottom - top < 0.8 * row || bottom - top >= 4 * row) return Point.Empty;
 
             int left = right;
             for (int dy = 0; dy <= 2; dy++)
             {
                 int x = inX, miss = 0, end = x;
-                for (; x > 0 && miss <= 2; x--) if (IsToastGold(f.Pixel(x, top + dy))) { end = x; miss = 0; } else miss++;
+                for (; x > 0 && miss <= 2; x--) if (IsToastFrame(f.Pixel(x, top + dy))) { end = x; miss = 0; } else miss++;
                 left = Math.Min(left, end);
             }
             if (right - left < 6 * row) return Point.Empty;
@@ -88,18 +90,45 @@ namespace IdleMafiaBot
             string words = Ocr.ReadText(f, inside, View.ScaleFor(20 * row / 34.5), Prep.None), k = Parse.Key(words);
             if (!accept(k)) { if (tried != null) tried.Add(inside); return Point.Empty; }
 
-            int x0 = int.MaxValue, x1 = -1, y0 = int.MaxValue, y1 = -1;
-            for (int yy = top + 3; yy < Math.Min(bottom - 2, top + (int)(1.2 * row)); yy++)
-                for (int x = Math.Max(left, right - (int)(1.2 * row)); x < right - 2; x++)
-                {
-                    var c = f.Pixel(x, yy);
-                    if (Math.Min(c.R, Math.Min(c.G, c.B)) < 180) continue;
-                    x0 = Math.Min(x0, x); x1 = Math.Max(x1, x); y0 = Math.Min(y0, yy); y1 = Math.Max(y1, yy);
-                }
-            if (x1 < 0 || x1 - x0 > row || y1 - y0 > row) return Point.Empty;
+            var mark = CloseMarkAt(f, left, right - 2, top + 3, Math.Min(bottom - 2, top + (int)(1.2 * row)), row,
+                                   c => Math.Min(c.R, Math.Min(c.G, c.B)) >= 180
+                                        || Math.Min(c.R, Math.Min(c.G, c.B)) >= 140 && Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B)) <= 40);
+            if (mark.IsEmpty) return Point.Empty;
             text = words;
             box = Rectangle.FromLTRB(left, top, right, bottom);
+            return mark;
+        }
+
+        static Point CloseMarkAt(Frame f, int left, int right, int top, int bottom, double row, Func<Color, bool> ink)
+        {
+            int from = Math.Max(Math.Max(0, left), right - (int)(2.3 * row));
+            right = Math.Min(right, f.Width);
+            bottom = Math.Min(bottom, f.Height);
+            if (from >= right || top >= bottom) return Point.Empty;
+            Func<int, bool> inked = x => { for (int yy = top; yy < bottom; yy++) if (ink(f.Pixel(x, yy))) return true; return false; };
+            int x1 = -1;
+            for (int x = right - 1; x >= from; x--) if (inked(x)) { x1 = x; break; }
+            if (x1 < 0) return Point.Empty;
+
+            int x0 = x1, gap = 0;
+            for (int x = x1 - 1; x >= from && gap <= 1; x--) if (inked(x)) { x0 = x; gap = 0; } else gap++;
+            int y0 = int.MaxValue, y1 = -1;
+            for (int yy = top; yy < bottom; yy++)
+                for (int x = x0; x <= x1; x++)
+                    if (ink(f.Pixel(x, yy))) { y0 = Math.Min(y0, yy); y1 = Math.Max(y1, yy); }
+            if (y1 < 0 || x1 - x0 > row || y1 - y0 > row) return Point.Empty;
             return new Point((x0 + x1) / 2, (y0 + y1) / 2);
+        }
+
+        static bool IsToastFrame(Color c)
+        {
+            int max = Math.Max(c.R, Math.Max(c.G, c.B)), min = Math.Min(c.R, Math.Min(c.G, c.B));
+
+            return IsToastGold(c)
+                   || c.R >= 180 && c.G >= 70 && c.G <= 120 && c.B >= 60 && c.B <= 110 && c.R - c.G >= 80
+                   || c.R >= 120 && c.G >= 90 && c.B <= 95 && c.R - c.B >= 50 && c.R - c.G >= 15 && c.R - c.G <= 60
+                   || c.G >= 85 && c.R <= 170 && c.G - c.R >= 10 && c.G - c.B >= 15
+                   || min >= 100 && max <= 175 && max - min <= 16;
         }
 
         Point FilledToastAt(Frame f, int y, double row, int inX, int right, out string text, out Rectangle box, Func<string, bool> accept, List<Rectangle> tried)
@@ -120,18 +149,12 @@ namespace IdleMafiaBot
             string words = Ocr.ReadText(f, inside, View.ScaleFor(20 * row / 34.5), Prep.None), k = Parse.Key(words);
             if (!accept(k)) { if (tried != null) tried.Add(inside); return Point.Empty; }
 
-            int x0 = int.MaxValue, x1 = -1, y0 = int.MaxValue, y1 = -1;
-            for (int yy = top + 2; yy < Math.Min(bottom - 1, top + (int)(1.2 * row)); yy++)
-                for (int x = Math.Max(left, right - (int)(1.2 * row)); x < right - 1; x++)
-                {
-                    var c = f.Pixel(x, yy);
-                    if (Math.Max(c.R, Math.Max(c.G, c.B)) > 80) continue;
-                    x0 = Math.Min(x0, x); x1 = Math.Max(x1, x); y0 = Math.Min(y0, yy); y1 = Math.Max(y1, yy);
-                }
-            if (x1 < 0 || x1 - x0 > row || y1 - y0 > row) return Point.Empty;
+            var mark = CloseMarkAt(f, left, right - 1, top + 2, Math.Min(bottom - 1, top + (int)(1.2 * row)), row,
+                                   c => Math.Max(c.R, Math.Max(c.G, c.B)) <= 80);
+            if (mark.IsEmpty) return Point.Empty;
             text = words;
             box = Rectangle.FromLTRB(left, top, right, bottom);
-            return new Point((x0 + x1) / 2, (y0 + y1) / 2);
+            return mark;
         }
 
         public bool OpenDistrictFromToast(string name)
@@ -216,7 +239,11 @@ namespace IdleMafiaBot
 
         internal Point AnyToastX(Frame f, out string text) { Rectangle box; return TerritoryToastX(f, out text, out box, k => k.Length > 0); }
 
-        internal static Point GreenToastX(Frame f)
+        internal static Point GreenToastX(Frame f) { return FilledToastX(f, IsToastGreen); }
+
+        internal static Point RedToastX(Frame f) { return FilledToastX(f, IsToastRed); }
+
+        static Point FilledToastX(Frame f, Func<Color, bool> fill)
         {
             double hs = Math.Max(0.6, f.Height / 1009.0), row = 34.5 * hs;
             int xs = Math.Max(0, f.Width - (int)(2.5 * row)), yEnd = Math.Min(f.Height - 1, (int)(260 * hs));
@@ -224,20 +251,22 @@ namespace IdleMafiaBot
             for (int y = 1; y < yEnd; y++)
                 for (int x = xs; x < f.Width - right - 1; x++)
                 {
-                    if (!IsToastWhite(f.Pixel(x, y)) || !IsToastGreen(f.Pixel(x - left, y)) || !IsToastGreen(f.Pixel(x + right, y))) continue;
+                    if (!IsToastWhite(f.Pixel(x, y)) || !fill(f.Pixel(x - left, y)) || !fill(f.Pixel(x + right, y))) continue;
 
                     int x0 = x, x1 = x, y0 = y, y1 = y;
                     for (int yy = y; yy < Math.Min(f.Height, y + (int)row); yy++)
                         for (int xx = Math.Max(0, x - (int)(row / 2)); xx < Math.Min(f.Width, x + (int)(row / 2)); xx++)
                             if (IsToastWhite(f.Pixel(xx, yy))) { x0 = Math.Min(x0, xx); x1 = Math.Max(x1, xx); y1 = Math.Max(y1, yy); }
                     if (x1 - x0 < 3 || y1 - y0 < 3 || x1 - x0 > row / 2 || y1 - y0 > row / 2) continue;
-                    if (!IsToastGreen(f.Pixel(Math.Max(0, x0 - 3), (y0 + y1) / 2)) || !IsToastGreen(f.Pixel(Math.Min(f.Width - 1, x1 + 3), (y0 + y1) / 2))) continue;
+                    if (!fill(f.Pixel(Math.Max(0, x0 - 3), (y0 + y1) / 2)) || !fill(f.Pixel(Math.Min(f.Width - 1, x1 + 3), (y0 + y1) / 2))) continue;
                     return new Point((x0 + x1) / 2, (y0 + y1) / 2);
                 }
             return Point.Empty;
         }
 
         static bool IsToastGreen(Color c) { return c.G >= 75 && c.G <= 140 && c.G - c.R >= 30 && c.G - c.B >= 30 && c.R < 80; }
+
+        static bool IsToastRed(Color c) { return c.R >= 150 && c.R <= 220 && c.G >= 50 && c.G <= 100 && c.B >= 40 && c.B <= 95 && c.R - c.G >= 80; }
 
         static bool IsToastWhite(Color c) { return Math.Min(c.R, Math.Min(c.G, c.B)) >= 200; }
 
@@ -253,6 +282,7 @@ namespace IdleMafiaBot
             var x = AnyToastX(f, out text);
 
             if (x.IsEmpty) { x = GreenToastX(f); text = "a green one"; }
+            if (x.IsEmpty) { x = RedToastX(f); text = "a red one"; }
             if (x.IsEmpty) return false;
             log("Closing the game's notification (\"" + Short(text) + "\") with its x - it covered the bars");
             Click(x.X, x.Y, 500);

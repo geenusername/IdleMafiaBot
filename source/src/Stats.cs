@@ -35,7 +35,8 @@ namespace IdleMafiaBot
         readonly AutoResetEvent wake = new AutoResetEvent(false);
         Thread thread;
 
-        int level, levelRead = -1;
+        int level, levelRead = -1, levelSame;
+        DateTime jumpSince = DateTime.MinValue;
         readonly List<double> cashReads = new List<double>(), bankReads = new List<double>();
         SafehouseInfo safehouse;
         CrewInfo crew;
@@ -70,7 +71,7 @@ namespace IdleMafiaBot
 
             bot.AccountChanged += a =>
             {
-                lock (gate) { level = Math.Max(0, s.LastLevel); levelRead = -1; cashReads.Clear(); bankReads.Clear(); safehouse = null; crew = null; }
+                lock (gate) { level = Math.Max(0, s.LastLevel); levelRead = -1; levelSame = 0; jumpSince = DateTime.MinValue; cashReads.Clear(); bankReads.Clear(); safehouse = null; crew = null; }
                 accountChanged = true;
                 sentState = null;
                 wake.Set();
@@ -156,10 +157,21 @@ namespace IdleMafiaBot
         {
             lock (gate)
             {
-                if (h.Level > 0) { if (h.Level == levelRead) level = h.Level; levelRead = h.Level; }
+                if (h.Level > 0) NoteLevel(h.Level, DateTime.UtcNow);
                 if (h.Cash >= 0) Keep(cashReads, h.Cash);
                 if (h.Banked >= 0) Keep(bankReads, h.Banked);
             }
+        }
+
+        internal void NoteLevel(int read, DateTime now)
+        {
+            levelSame = read == levelRead ? levelSame + 1 : 1;
+            levelRead = read;
+            if (level <= 0 || read == level) { if (levelSame >= 2) level = read; jumpSince = DateTime.MinValue; return; }
+            if (read < level) { jumpSince = DateTime.MinValue; if (levelSame >= 3) level = read; return; }
+            if (read <= level + 10) { jumpSince = DateTime.MinValue; if (levelSame >= 2) level = read; return; }
+            if (jumpSince == DateTime.MinValue) jumpSince = now;
+            if (levelSame >= 2 && read <= level + Math.Ceiling(15 * (now - jumpSince).TotalHours)) { level = read; jumpSince = DateTime.MinValue; }
         }
 
         static void Keep(List<double> reads, double v) { reads.Add(v); if (reads.Count > 3) reads.RemoveAt(0); }
@@ -233,6 +245,10 @@ namespace IdleMafiaBot
                 add("session", "{ " + Q("minutes") + ": " + N(Math.Floor((DateTime.UtcNow - openedAt).TotalMinutes)) + ", " + Q("jobs") + ": " + N(k.Jobs)
                     + ", " + Q("fights") + ": " + N(k.Fights) + ", " + Q("bosses") + ": " + N(k.BossesBeaten) + ", " + Q("properties") + ": " + N(k.Properties)
                     + ", " + Q("rerolls") + ": " + N(k.Rerolls) + " }");
+
+                var t = bot.AllTime;
+                add("alltime", "{ " + Q("jobs") + ": " + N(t.Jobs) + ", " + Q("fights") + ": " + N(t.Fights) + ", " + Q("bosses") + ": " + N(t.BossesBeaten)
+                    + ", " + Q("properties") + ": " + N(t.Properties) + ", " + Q("rerolls") + ": " + N(t.Rerolls) + " }");
             }
             return "{\n" + string.Join(",\n", lines) + "\n}";
         }
