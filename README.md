@@ -3,8 +3,9 @@
 [![Download](https://img.shields.io/github/v/release/geenusername/IdleMafiaBot?label=download&color=d4af37)](https://github.com/geenusername/IdleMafiaBot/releases/latest)
 [![Discord](https://img.shields.io/badge/Discord-support-5865F2?logo=discord&logoColor=white)](https://discord.gg/xw56YcDFyg)
 
-Plays the Roblox game **Idle Mafia Game** for you while you're away: jobs, properties, heists, bosses, the bank,
-operations, daily rewards, the shop, crates, your crew, the safehouse and your family. Every part has its own switch.
+A free AFK macro for Windows that plays the Roblox game **Idle Mafia Game** for you while you're away: jobs, properties,
+fights, heists, bosses, the bank, operations, daily rewards, the shop, crates, your crew, the safehouse and your family.
+Every part has its own switch. Website: [geenusername.github.io/IdleMafiaBot](https://geenusername.github.io/IdleMafiaBot/)
 
 ![The bot's Home page](screenshots/home.png)
 
@@ -40,6 +41,18 @@ zip it puts on your Desktop in the Discord or in an [issue](https://github.com/g
 zip shows your Roblox name.
 
 Like the bot? Give it a star at the top of this page: it helps other players find it.
+
+## Questions
+
+**Is it free?** Yes, there is nothing to buy.
+
+**Does it change Roblox or inject anything?** No. It only reads the screen and moves the mouse. The code is below.
+
+**Does it need my password or spend Robux?** No, never.
+
+**Does it work on Mac?** No, Windows 10 and 11 only.
+
+**Can I use my PC while it plays?** It only clicks while you leave the PC alone, and waits while you use it.
 
 ## Source code
 
