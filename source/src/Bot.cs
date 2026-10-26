@@ -190,6 +190,20 @@ namespace IdleMafiaBot
 
         bool Rejoins { get { return S.Rejoin && turns == null; } }
 
+        static readonly TimeSpan TurnLength = TimeSpan.FromMinutes(5);
+        DateTime turnStarted = DateTime.MaxValue;
+
+        bool TurnUp(string task)
+        {
+            return turns != null && task != "bank" && DateTime.UtcNow - turnStarted >= TurnLength;
+        }
+
+        void SayTurnUp(List<string> left)
+        {
+            if (left.Count == 0) return;
+            Log("Turn: its " + TurnLength.TotalMinutes + " minutes are up - " + string.Join(", ", left) + " wait for " + S.Account + "'s next turn");
+        }
+
         public bool InTurns { get { return turns != null; } }
 
         public void StartAll(List<Instance> others)
@@ -248,6 +262,7 @@ namespace IdleMafiaBot
                 return;
             }
             t.Take(this, () => stop);
+            turnStarted = DateTime.UtcNow;
             try
             {
                 if (game.Win.Find() && !game.Win.Minimized && !game.Win.IsForeground)
@@ -884,8 +899,10 @@ namespace IdleMafiaBot
                 Log(string.Format("Doing: {0}   (energy {1}/{2}, stamina {3}/{4}, health {5}/{6})",
                     string.Join(", ", due), h.Energy, h.EnergyMax, h.Stamina, h.StaminaMax, h.Health, h.HealthMax));
                 CloseEventWindow();
+                var left = new List<string>();
                 for (int i = 0; i < due.Count && !RerollOnly && !FightOnly; i++)
                 {
+                    if (TurnUp(due[i])) { left.Add(due[i]); continue; }
                     State("Working: " + Doing(due, i));
                     game.Check();
 
@@ -894,6 +911,7 @@ namespace IdleMafiaBot
                     BossesAfter(due, i);
                     BankNext(due, i);
                 }
+                SayTurnUp(left);
                 if (!due.Contains("learn jobs") || RerollOnly || FightOnly) return;
 
                 Header h2;
@@ -904,14 +922,17 @@ namespace IdleMafiaBot
                 more.Remove("learn jobs");
                 if (more.Count == 0) return;
                 Log(string.Format("Doing: {0}   (energy {1}/{2}, stamina {3}/{4})", string.Join(", ", more), h2.Energy, h2.EnergyMax, h2.Stamina, h2.StaminaMax));
+                left.Clear();
                 for (int i = 0; i < more.Count; i++)
                 {
+                    if (TurnUp(more[i])) { left.Add(more[i]); continue; }
                     State("Working: " + Doing(more, i));
                     game.Check();
                     RunTask(more[i], h2);
                     BossesAfter(more, i);
                     BankNext(more, i);
                 }
+                SayTurnUp(left);
             });
             if (acted) waitingForUser = false;
             if (Once && acted) { Log("Test round finished: " + Count); stop = true; }
