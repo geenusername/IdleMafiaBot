@@ -64,9 +64,12 @@ namespace IdleMafiaBot
                 var loose = new Dictionary<int, OcrLine>();
                 var seen = new List<int>();
                 OcrLine title = null;
-                foreach (int z in new[] { s + 1, Math.Min(4, s + 2), Math.Max(1, s) }.Distinct())
+
+                var tries = new[] { s + 1, Math.Min(4, s + 2), Math.Max(1, s) }.Distinct()
+                            .SelectMany(z => new[] { Tuple.Create(z, Prep.RedText), Tuple.Create(z, Prep.None) }).ToList();
+                foreach (var t in tries)
                 {
-                    var red = Ocr.Read(f, spot, z, Prep.RedText);
+                    var red = Ocr.Read(f, spot, t.Item1, t.Item2);
                     title = red.Where(l => StageTitleRx.IsMatch(l.Text)).OrderByDescending(l => l.Box.Height).FirstOrDefault();
                     int n;
                     if (title != null && int.TryParse(Parse.Digits(StageTitleRx.Match(title.Text).Groups[1].Value), out n)) break;

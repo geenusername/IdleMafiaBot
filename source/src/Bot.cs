@@ -299,7 +299,7 @@ namespace IdleMafiaBot
             nextBriefcases = nextEvents = nextGlobalBoss = now; globalBossSaid = null; badgeSig = eventsSig = null; eventsOn.Clear(); briefcasesSaid = null;
             rerollCrew = null; rerollSaid = null;
             lastBank = DateTime.MinValue;
-            learnedThisRun = false;
+            learnedThisRun = false; foldDue = true;
             lastError = null;
             frontFails = 0;
             rejoiner = new Rejoiner();
@@ -1490,9 +1490,11 @@ namespace IdleMafiaBot
             if (!game.OpenTab(Tab.Jobs)) { nextLearn = DateTime.UtcNow.AddMinutes(5); return; }
             Log("Reading every job and its mastery (takes a moment)...");
             int before = Catalog.Count;
-            int seen = game.LearnJobs(Catalog, level, true);
+            var fold = FoldCities();
+            int seen = game.LearnJobs(Catalog, level, true, fold);
             GameData.Renumber(Catalog);
             SaveCatalog();
+            if (FoldCities().Any(c => !fold.Contains(c))) foldDue = true;
             learnedThisRun = true;
 
             if (seen > 0) { S.JobsReadAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture); catalogBuiltIn = false; }
@@ -1535,6 +1537,16 @@ namespace IdleMafiaBot
 
             }
             return open.OrderByDescending(j => j.XpPerEnergy).ThenByDescending(j => j.Xp).FirstOrDefault();
+        }
+
+        bool foldDue = true;
+
+        HashSet<int> FoldCities()
+        {
+            var picked = PickJob(last);
+            int keep = picked == null ? -1 : GameData.CityIndex(picked.City);
+            return new HashSet<int>(Catalog.GroupBy(j => GameData.CityIndex(j.City))
+                .Where(g => g.Key >= 0 && g.Key != keep && g.All(j => j.MasteryRank >= MasteryGold)).Select(g => g.Key));
         }
 
         public bool MasteryDone(JobInfo picked) { return S.JobMode == JobMode.Mastery && picked != null && picked.MasteryRank >= MasteryGold; }
@@ -1648,6 +1660,12 @@ namespace IdleMafiaBot
             if (MasteryDone(job) && firstSeen.Add("mastery done " + job.Name))
                 Log("Jobs: every job open has Gold mastery - doing the best XP job, \"" + job.Name + "\", until a new one opens");
             if (!game.OpenTab(Tab.Jobs)) { nextJobs = DateTime.UtcNow.AddMinutes(2); return; }
+            if (foldDue)
+            {
+                foldDue = false;
+                var fold = FoldCities();
+                if (fold.Count > 0) game.SetCities(new int[0], fold);
+            }
             var card = game.FindJob(job, Catalog);
             if (card == null)
             {
@@ -2743,6 +2761,7 @@ namespace IdleMafiaBot
         string pointsSaid;
 
         bool feeSaid;
+        int bankUnconfirmed;
         bool bankHiddenSaid;
         int bankFee = -1;
         string feeLookedUp;
@@ -2895,9 +2914,12 @@ namespace IdleMafiaBot
             {
 
                 Log("Bank: DEPOSIT ALL pressed " + msg);
-                game.Snapshot("bank deposit unconfirmed", 60);
+
+                if (++bankUnconfirmed >= 2) game.Snapshot("bank deposit unconfirmed", 60);
+                else nextBank = DateTime.UtcNow;
                 return;
             }
+            bankUnconfirmed = 0;
             cashOut = false;
 
             if (NothingToDeposit(msg)) { Log("Bank: nothing to deposit"); return; }
@@ -3127,7 +3149,7 @@ namespace IdleMafiaBot
             nextHeistStart = now; heistEnergy = 0;
             ResetFamily(now);
             lastBank = DateTime.MinValue;
-            learnedThisRun = false;
+            learnedThisRun = false; foldDue = true;
             last = null;
             propPrice = 0; propLotsOpen = -1; propReplace = false; replaceSaid = null;
             upgradePrice = -1; nextUpgrade = now; upgradeSaid = ""; upgradeNeedsLevel = -1;
@@ -3699,7 +3721,8 @@ namespace IdleMafiaBot
             if (changed && S.EquipBest) DoEquip();
 
             bool sorted = true;
-            if (rolling) SayOnce("crew sort auto roll " + DateTime.UtcNow.ToString("yyyyMMddHH"), "Crew: the order waits while a slot is auto-rolling in the game");
+            if (!S.CrewFill && !S.CrewReroll && !S.TrainCrew) { }
+            else if (rolling) SayOnce("crew sort auto roll " + DateTime.UtcNow.ToString("yyyyMMddHH"), "Crew: the order waits while a slot is auto-rolling in the game");
             else SortCrew(40, out sorted);
             if (!sorted) more = true;
             if (more) nextCrew = DateTime.UtcNow.AddMinutes(1);
@@ -4081,11 +4104,17 @@ namespace IdleMafiaBot
             {
 
                 int step = 4 - (listShortFails * 2 + look) % 3;
-                var rows = ReadCrewForRerolls(info, step);
-                if (rows == null) { why = "couldn't read the crew page"; return null; }
+
+                string pages = look == 2 && listShortFails == 0 && !string.IsNullOrEmpty(game.ProblemsDir)
+                    ? Path.Combine(game.ProblemsDir, "active", "crew list short pages " + DateTime.Now.ToString("yyyyMMdd-HHmmss")) : null;
+                game.CrewPagesDir = pages;
+                List<Game.CrewRow> rows;
+                try { rows = ReadCrewForRerolls(info, step); }
+                finally { game.CrewPagesDir = null; }
+                if (rows == null) { DropPages(pages); why = "couldn't read the crew page"; return null; }
 
                 int want = info.Henchmen - 1;
-                if (info.Henchmen > 0 && rows.Count == want) { ListReadWhole(); return rows; }
+                if (info.Henchmen > 0 && rows.Count == want) { DropPages(pages); ListReadWhole(); return rows; }
                 if (info.Henchmen > 0 && rows.Count > want)
                 {
 
@@ -4094,6 +4123,7 @@ namespace IdleMafiaBot
                     {
                         Log("Crew: read " + rows.Count + " of " + want + " henchmen - " + (rows.Count - want == 1 ? "one was" : (rows.Count - want) + " were")
                             + " read twice where two pages meet (the same rarity, attack and defense), taken once");
+                        DropPages(pages);
                         ListReadWhole();
                         return merged;
                     }
@@ -4101,11 +4131,17 @@ namespace IdleMafiaBot
                 why = info.Henchmen <= 0 ? "couldn't read how many henchmen there are" : "read " + rows.Count + " of " + want + " henchmen";
 
                 if (look == 2 && listShortFails == 0) Log("Crew: the list read as " + string.Join(", ", rows.Select(r => r.ToString())));
+                if (pages != null && Directory.Exists(pages)) Log("Crew: the pages of that read are in problems\\active\\" + Path.GetFileName(pages));
             }
             if (listShortFails++ == 0) listShortSince = DateTime.UtcNow;
             game.Snapshot("crew list short", 60);
             game.NoteFailure(why);
             return null;
+        }
+
+        static void DropPages(string dir)
+        {
+            if (dir != null) try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch (Exception) { }
         }
 
         int listShortFails;
@@ -5741,13 +5777,21 @@ namespace IdleMafiaBot
                 if (st == null || st.Stage < 0) { nextBosses = DateTime.UtcNow.AddMinutes(1); return; }
             }
             int hits = 0, waits = 0, nexts = 0, stamina = -1, sinceBars = 99, stageHits = 0, stageAt = st.Stage, seeks = 0, lastBeaten = -1, idle = 0;
-            bool sought = !S.BossWeakestFirst, noneReady = false, rescued = false;
+            bool sought = !S.BossWeakestFirst, noneReady = false, rescued = false, reopened = false;
             string stageBoss = st.Boss, stop = null;
             var done = new List<string>();
             for (int look = 0; look < 400 && stop == null; look++)
             {
                 if (st == null || st.Stage < 0)
                 {
+
+                    if (waits == 8 && !reopened)
+                    {
+                        reopened = true;
+                        SnapshotOnce("boss page left");
+                        Log("Bosses: the stages page went away under the fights - opening Bosses again");
+                        if (game.OpenTab(Tab.Bosses)) { waits = 0; st = ReadStage(); continue; }
+                    }
                     if (++waits > 8) { stop = "the page stopped reading"; game.Snapshot("boss stage page not read", 60); break; }
                     game.Wait(500);
                     st = ReadStage();

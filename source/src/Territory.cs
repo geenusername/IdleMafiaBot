@@ -104,6 +104,23 @@ namespace IdleMafiaBot
             city = name = null; number = -1;
 
             read = Regex.Replace(read ?? "", @"^\W*\d{1,3}[.):]?\s+(?=[A-Za-z])", "");
+
+            read = Regex.Replace(read, @"^[xX×]\s+(?=[A-Za-z])", "");
+            if (MatchDistrictWhole(read, out city, out number, out name)) return true;
+            var words = read.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int n = words.Length - 1; n >= 2; n--)
+                if (MatchDistrictWhole(string.Join(" ", words.Take(n)), out city, out number, out name)) return true;
+
+            words = words.Where(w => !Regex.IsMatch(w, @"^[xX×]$")).ToArray();
+            for (int start = 1; start <= 2 && words.Length - start >= 2; start++)
+                for (int n = words.Length - start; n >= 2; n--)
+                    if (MatchDistrictWhole(string.Join(" ", words.Skip(start).Take(n)), out city, out number, out name)) return true;
+            return false;
+        }
+
+        static bool MatchDistrictWhole(string read, out string city, out int number, out string name)
+        {
+            city = name = null; number = -1;
             string k = Parse.Key((read ?? "").Replace("æ", "as").Replace("Æ", "As"));
             if (k.Length < 4) return false;
             var hits = new List<Tuple<int, string, int, string>>();
@@ -363,13 +380,22 @@ namespace IdleMafiaBot
                 if (look > 0) Wait(700);
 
                 using (var f = Capture())
-                    foreach (var prep in new[] { Prep.None, Prep.WhiteText })
+                {
+                    var area = PageArea(f);
+                    int s = PageScale(f);
+
+                    var middle = Rectangle.Intersect(Rectangle.FromLTRB(area.Left + area.Width / 4, districtBox.Box.Bottom + 2 * h, area.Right - area.Width / 4, area.Bottom - area.Height / 6), area);
+                    var tries = new[] { Tuple.Create(area, s, Prep.None), Tuple.Create(area, s, Prep.WhiteText) }.ToList();
+                    if (middle.Width > 20 && middle.Height > 10)
+                        tries.AddRange(new[] { Tuple.Create(middle, s + 1, Prep.WhiteText), Tuple.Create(middle, s + 1, Prep.WhiteBright), Tuple.Create(middle, s + 2, Prep.None), Tuple.Create(middle, s + 2, Prep.WhiteBright) });
+                    foreach (var t in tries)
                     {
-                        label = Ocr.Read(f, PageArea(f), PageScale(f), prep)
+                        label = Ocr.Read(f, t.Item1, t.Item2, t.Item3)
                                    .Where(l => l.Box.Y > districtBox.Box.Bottom + 2 * h && View.Distance(Parse.Key(NoNumber(l.Text)), Parse.Key(name)) <= 2)
                                    .OrderBy(l => View.Distance(Parse.Key(NoNumber(l.Text)), Parse.Key(name))).FirstOrDefault();
                         if (label != null) break;
                     }
+                }
             }
             if (label == null) { log("Territory: " + name + " not seen on the map"); CloseStrayDistrict(); return false; }
             Click(label.CenterX, label.CenterY + 2 * label.Box.Height, 2000);
@@ -446,7 +472,8 @@ namespace IdleMafiaBot
 
         static Point CloseMark(Frame f, OcrLine title)
         {
-            int th = Math.Max(8, title.Box.Height), x0 = title.Box.Right + 4 * th, y0 = Math.Max(0, title.Box.Y - th), y1 = Math.Min(f.Height, title.Box.Bottom + th);
+
+            int th = Math.Max(8, title.Box.Height), x0 = title.Box.Right + 4 * th, y0 = Math.Max(0, title.CenterY - th * 3 / 4), y1 = Math.Min(f.Height, title.CenterY + th * 3 / 4);
             Func<Color, bool> light = c => c.R >= 150 && c.G >= 150 && c.B >= 150 && Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B)) <= 25;
 
             int minX = -1, maxX = -1;
@@ -505,9 +532,16 @@ namespace IdleMafiaBot
 
         public void CloseDistrict(DistrictWindow w = null)
         {
-            if (w == null) using (var f = Capture()) w = ReadDistrictWindow(f);
-            if (w == null || w.Close.IsEmpty) return;
-            Click(w.Close.X, w.Close.Y, 900);
+
+            for (int go = 0; go < 3; go++)
+            {
+                if (w == null) using (var f = Capture()) w = ReadDistrictWindow(f);
+                if (w == null) return;
+
+                if (w.Close.IsEmpty) { if (go > 0 || !CloseTerritoryToasts()) return; w = null; continue; }
+                Click(w.Close.X, w.Close.Y, 900);
+                w = null;
+            }
         }
     }
 }

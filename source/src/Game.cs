@@ -1066,6 +1066,10 @@ namespace IdleMafiaBot
             bool chatTried = false, lookedAgain = false, foldTried = false;
             int pressedNoChange = 0;
             OcrLine fold = null;
+
+            int scan = 0;
+            Dictionary<Tab, int> scanFrom = null;
+            bool topSeen = false, bottomSeen = false;
             for (int attempt = 0; attempt < 4; attempt++)
             {
                 View v, cached = view;
@@ -1101,6 +1105,14 @@ namespace IdleMafiaBot
                         if (rolled == dir && View.SameMenu(before, now)) place = v.AtEnd(f, t, dir);
                         else { roll = true; before = now; rolled = dir; }
                     }
+
+                    if (place.Spot == View.Spot.Absent)
+                    {
+                        var now = v.MenuSignature();
+                        if (scan != 0 && View.SameMenu(scanFrom, now)) { if (scan < 0) topSeen = true; else bottomSeen = true; }
+                        int dir = !topSeen ? -1 : !bottomSeen ? 1 : 0;
+                        if (dir != 0) { roll = true; scan = dir; scanFrom = now; rolled = dir; before = null; }
+                    }
                 }
                 if (fold != null)
                 {
@@ -1120,7 +1132,7 @@ namespace IdleMafiaBot
                         using (var f = Capture()) if (HideChat(f)) { ForgetView(); rolled = 0; before = null; attempt--; continue; }
                     }
 
-                    if (rolls++ >= 8) break;
+                    if (rolls++ >= 12) break;
                     Scroll(v.Menu.X + v.Menu.Width / 2, v.Menu.Y + v.Menu.Height / 2, rolled > 0 ? -5 : 5);
                     ForgetView();
                     attempt--;
@@ -1135,7 +1147,7 @@ namespace IdleMafiaBot
                         using (var f = Capture()) if (HideChat(f)) { ForgetView(); continue; }
                     }
                     if (!lookedAgain) { lookedAgain = true; Wait(700); ForgetView(); continue; }
-                    if (place.Spot == View.Spot.Absent) { MarkNotInMenu(t, place.Why); return false; }
+                    if (place.Spot == View.Spot.Absent) { MarkNotInMenu(t, topSeen && bottomSeen ? "not found from the top of the menu to its bottom" : place.Why); return false; }
                     log("Can't read " + View.TabLabels[t] + " in the game's menu (" + place.Why + ") - not pressing anything there");
                     Snapshot("menu entry unreadable " + t, 60);
                     return false;
@@ -1156,6 +1168,9 @@ namespace IdleMafiaBot
                         return TabOpen();
                     }
                     if (ClearPopupIfAny(f)) continue;
+
+                    var dw = ReadDistrictWindow(f);
+                    if (dw != null) { CloseDistrict(dw); ForgetView(); continue; }
                 }
                 if (++pressedNoChange == 2) NoteFrontWindow(t);
                 Win.Park();
@@ -1736,12 +1751,21 @@ namespace IdleMafiaBot
             return result;
         }
 
-        public bool ExpandCity(int cityIndex)
+        public bool ExpandCity(int cityIndex) { return ExpandCities(new[] { cityIndex }).Contains(cityIndex); }
+
+        public HashSet<int> ExpandCities(IEnumerable<int> cities) { return SetCities(cities, new int[0]); }
+
+        public HashSet<int> SetCities(IEnumerable<int> open, IEnumerable<int> fold)
         {
+            var close = new HashSet<int>(fold);
+            var want = new HashSet<int>(open.Where(c => !close.Contains(c)));
+            var seen = new HashSet<int>();
+            if (want.Count + close.Count == 0) return seen;
+            int lastWanted = want.Concat(close).Max();
             JobsTop();
             MeasureNotch(new List<JobInfo>());
             string lastSeen = null;
-            int notches = ListNotches(6);
+            int notches = ListNotches(6), clicks = 0;
             for (int page = 0, pages = 150 / notches + 1; page < pages; page++)
             {
                 List<CityHeader> heads;
@@ -1754,20 +1778,26 @@ namespace IdleMafiaBot
                     heads = ReadCityHeaders(f, lines);
                     sig = string.Join(",", lines.Select(x => x.Text + "@" + x.Box.Y));
                 }
-                foreach (var h in heads)
+                bool clicked = false;
+                foreach (var h in heads.OrderBy(x => x.Y))
                 {
-                    if (h.Index != cityIndex || h.ButtonAt.Y > area.Bottom - 20) continue;
-                    if (!h.Collapsed) return true;
-                    log("Opening " + GameData.Cities[cityIndex] + " in the Jobs list");
+                    bool shut = close.Contains(h.Index);
+                    if (!(want.Contains(h.Index) || shut) || seen.Contains(h.Index) || h.ButtonAt.Y > area.Bottom - 20) continue;
+                    seen.Add(h.Index);
+                    if (h.Collapsed != shut) continue;
+                    log((shut ? "Folding " : "Opening ") + GameData.Cities[h.Index] + " in the Jobs list" + (shut ? " (every job there is Gold)" : ""));
                     Click(h.ButtonAt.X, h.ButtonAt.Y, 900);
                     jobScroll.Clear();
-                    return true;
+                    clicked = true;
+                    break;
                 }
+                if (seen.Contains(lastWanted)) break;
+                if (clicked && ++clicks <= want.Count + close.Count) { lastSeen = null; page--; continue; }
                 if (page > 0 && sig == lastSeen) break;
                 lastSeen = sig;
                 ScrollPage(0.54, -notches);
             }
-            return false;
+            return seen;
         }
 
         public readonly List<string> JobsSeen = new List<string>();
@@ -1870,15 +1900,12 @@ namespace IdleMafiaBot
             return done;
         }
 
-        public int LearnJobs(List<JobInfo> catalog, int level, bool openNewCities)
+        public int LearnJobs(List<JobInfo> catalog, int level, bool openNewCities, ICollection<int> fold = null)
         {
             if (level > 0)
-                for (int ci = 0; ci < GameData.Cities.Length; ci++)
-                {
-                    if (GameData.CityLevels[ci] > level) continue;
 
-                    if (openNewCities || catalog.Any(j => GameData.CityIndex(j.City) == ci)) ExpandCity(ci);
-                }
+                SetCities(Enumerable.Range(0, GameData.Cities.Length).Where(ci => GameData.CityLevels[ci] <= level
+                    && (openNewCities || catalog.Any(j => GameData.CityIndex(j.City) == ci))), fold ?? new int[0]);
             JobsTop();
             MeasureNotch(catalog);
             var walk = WalkJobsList(catalog, ListNotches(6), () =>
@@ -3306,8 +3333,14 @@ namespace IdleMafiaBot
             if (said != BankUnchanged) return said;
 
             OcrLine again;
-            using (var f = Capture()) { again = FindDepositAll(f); before = ReadHeader(f); }
+            using (var f = Capture())
+            {
+                again = FindDepositAll(f); before = ReadHeader(f);
+
+                if (again != null) depositCardBefore = BankCardAmount(f, true);
+            }
             if (again == null || (before.Cash >= 0 && before.Cash < 1)) return said;
+            if (before.Cash > 0) DepositCashBefore = before.Cash;
             CheckForPurchaseWindow();
             Press(again, 200);
             said = BankToast() ?? BankMoved(before, false);
@@ -3330,16 +3363,20 @@ namespace IdleMafiaBot
         {
             string toast = ReadToast(2500, IsBankToast, true);
             if (toast != null && toast.Trim().Length > 0) return toast.Trim() + " (shown late)";
-            double onHand;
+            double onHand, banked = -1;
+            double was = before != null ? before.Cash : -1;
             using (var f = Capture())
             {
 
                 toast = DepositedToast(f);
                 if (toast != null) return toast + " (shown late)";
                 onHand = BankCardOnHand(f);
+
+                if (depositCardBefore >= 0 && was > 0) banked = BankCardAmount(f, true);
             }
+            if (DepositShown(depositCardBefore, banked, was))
+                return "the notification didn't show, the bank card says " + SafehouseInfo.Money(banked) + " banked, " + SafehouseInfo.Money(banked - depositCardBefore) + " more";
             if (onHand < 0) return null;
-            double was = before != null ? before.Cash : -1;
             if (onHand < 1000 || (was > 0 && onHand < was / 6))
                 return "the notification didn't show, the bank card says " + SafehouseInfo.Money(onHand) + " on hand";
             return null;
@@ -3371,8 +3408,12 @@ namespace IdleMafiaBot
             {
                 double v;
                 var own = Rectangle.FromLTRB(label.Box.Right + 2 * h, label.CenterY - h, row.Right, label.CenterY + 2 * h);
-                var m = Regex.Match(Ocr.ReadText(f, own, 2, Prep.Contrast), @"\$\s?\d{1,3}(?:\s?,\s?\d{3})+(?![\d,.])");
-                if (m.Success && Parse.Money(m.Value.Replace(" ", ""), out v)) return v;
+
+                foreach (var t in new[] { Tuple.Create(2, Prep.Contrast), Tuple.Create(1, Prep.Contrast), Tuple.Create(2, Prep.None), Tuple.Create(3, Prep.Contrast), Tuple.Create(1, Prep.None) })
+                {
+                    var m = Regex.Match(Ocr.ReadText(f, own, t.Item1, t.Item2), @"\$\s?\d{1,3}(?:\s?,\s?\d{3})+(?![\d,.])");
+                    if (m.Success && Parse.Money(m.Value.Replace(" ", ""), out v)) return v;
+                }
                 return ReadLoneMoney(f, Rectangle.FromLTRB(label.Box.Right + 2 * h, label.CenterY - h * 8 / 5, row.Right, label.CenterY + h * 8 / 5));
             }
             foreach (int s in new[] { 2, 1, 3 })
@@ -3710,9 +3751,14 @@ namespace IdleMafiaBot
             }).OrderBy(l => l.Box.Y).ToList();
 
             var grid = new List<List<OcrLine>>();
+            double column = p.Width / 4.1;
             foreach (var t in titles)
             {
-                var row = grid.FirstOrDefault(r => Math.Abs(r[0].CenterY - t.CenterY) < 4 * t.Box.Height);
+                var row = grid.FirstOrDefault(r =>
+                {
+                    int dy = Math.Abs(r[0].CenterY - t.CenterY);
+                    return dy < 4 * t.Box.Height || (dy < 8 * t.Box.Height && r.All(o => Math.Abs(o.CenterX - t.CenterX) > column / 2));
+                });
                 if (row == null) grid.Add(row = new List<OcrLine>());
                 row.Add(t);
             }
@@ -4865,8 +4911,7 @@ namespace IdleMafiaBot
                 return null;
             }
             var b = ButtonBox(f, button.Box);
-            int h = Math.Max(8, button.Box.Height);
-            if (b.IsEmpty || !b.Contains(button.Box) || b.Width > 2 * button.Box.Width + 4 * h || b.Height > 5 * h)
+            if (!HeaderFrameFits(f, b, button.Box))
             {
                 why = "its button's frame wasn't found around it";
                 return null;
@@ -4881,6 +4926,13 @@ namespace IdleMafiaBot
             box = b;
             why = null;
             return button;
+        }
+
+        internal bool HeaderFrameFits(Frame f, Rectangle b, Rectangle text)
+        {
+            int h = Math.Max(8, text.Height);
+            int wide = Math.Max(2 * text.Width + 4 * h, PageArea(f).Width / 3);
+            return !b.IsEmpty && b.Contains(text) && b.Width <= wide && b.Height <= 5 * h;
         }
 
         static List<OcrLine> SplitHeaderLine(Frame f, List<OcrLine> lines, string key)
@@ -4991,8 +5043,7 @@ namespace IdleMafiaBot
                 return null;
             }
             var b = ButtonBox(f, button.Box);
-            int h = Math.Max(8, button.Box.Height);
-            if (b.IsEmpty || !b.Contains(button.Box) || b.Width > 2 * button.Box.Width + 4 * h || b.Height > 5 * h)
+            if (!HeaderFrameFits(f, b, button.Box))
             {
                 why = "its button's frame wasn't found around it";
                 return null;
@@ -5345,7 +5396,7 @@ namespace IdleMafiaBot
                 foreach (var l in Ocr.Read(f, band, t.Item1, t.Item2).OrderByDescending(l => l.Box.Right))
                 {
                     double v;
-                    if (!l.Text.Contains("$") || Regex.IsMatch(l.Text, @"R\s?\$") || (v = ShopLinePrice(l.Text)) < 0 || !GreenInk(f, l.Box)) continue;
+                    if (!l.Text.Contains("$") || Regex.IsMatch(l.Text, @"R\s?\$") || !CleanPriceEnd(l.Text) || (v = ShopLinePrice(l.Text)) < 0 || !GreenInk(f, l.Box)) continue;
                     text = l.Text.Trim();
                     return v;
                 }
@@ -5356,11 +5407,35 @@ namespace IdleMafiaBot
                     foreach (var l in Ocr.Read(f, g, t.Item1, t.Item2))
                     {
                         double v;
-                        if (!l.Text.Contains("$") || Regex.IsMatch(l.Text, @"R\s?\$") || (v = ShopLinePrice(l.Text)) < 0) continue;
+                        if (!l.Text.Contains("$") || Regex.IsMatch(l.Text, @"R\s?\$") || !CleanPriceEnd(l.Text) || (v = ShopLinePrice(l.Text)) < 0) continue;
                         text = l.Text.Trim();
                         return v;
                     }
+
+            if (g.Width >= 6 && g.Height >= 4)
+            {
+                var plain = tries.SelectMany(t => Ocr.Read(f, g, t.Item1, t.Item2)).Select(l => Regex.Match(l.Text.Trim(), @"\$\s*([0-9]{1,3}[.,][0-9])[0-9]{1,2}$"))
+                                 .Where(m => m.Success).Select(m => m.Groups[1].Value.Replace(',', '.')).Distinct().ToList();
+                if (plain.Count == 1)
+                    foreach (int z in new[] { s, s + 1, s + 2 })
+                        foreach (var l in Ocr.Read(f, g, z, Prep.DarkText))
+                        {
+                            var m = Regex.Match(l.Text.Trim(), @"^[5$]([0-9]{1,3}[.,][0-9])\s*([KMBT])$");
+                            double v;
+                            if (!m.Success || !plain[0].EndsWith(m.Groups[1].Value.Replace(',', '.')) || !Parse.Money("$" + plain[0] + m.Groups[2].Value, out v)) continue;
+                            text = "$" + plain[0] + m.Groups[2].Value + " (" + l.Text.Trim() + ")";
+                            return v;
+                        }
+            }
             return -1;
+        }
+
+        internal static bool CleanPriceEnd(string text)
+        {
+            string joined = Regex.Replace(Regex.Replace((text ?? "").Trim(), @"\$\s+", "$"), @"([0-9])\s+([KMBT])(?![A-Za-z])", "$1$2");
+            var parts = Regex.Split(joined, @"\s+").Where(p => Regex.IsMatch(p, "[0-9]")).ToList();
+
+            return parts.Count > 0 && Regex.IsMatch(parts[parts.Count - 1], @"^\$?(?:[0-9][0-9.,]*[KMBT]|[0-9]{1,3}(?:[.,][0-9]{3})*)$", RegexOptions.IgnoreCase);
         }
 
         static Rectangle GreenBox(Frame f, Rectangle band)
@@ -5396,7 +5471,9 @@ namespace IdleMafiaBot
 
         internal static double ShopLinePrice(string text)
         {
-            var parts = Regex.Split(Regex.Replace((text ?? "").Trim(), @"\$\s+", "$"), @"\s+").Where(p => Regex.IsMatch(p, "[0-9]")).ToList();
+
+            string joined = Regex.Replace(Regex.Replace((text ?? "").Trim(), @"\$\s+", "$"), @"([0-9])\s+([KMBT])(?![A-Za-z])", "$1$2");
+            var parts = Regex.Split(joined, @"\s+").Where(p => Regex.IsMatch(p, "[0-9]")).ToList();
             if (parts.Count == 0) return -1;
             Func<string, string> tidy = p => Regex.IsMatch(p, @"^\$?[0-9]{1,3}(?:\.[0-9]{3})+$") ? p.Replace('.', ',') : p;
             string last = tidy(parts[parts.Count - 1]);
@@ -5462,10 +5539,15 @@ namespace IdleMafiaBot
             if (!OpenTab(Tab.Shop, true)) return bought;
             ShopPage page = null;
 
+            bool rulingClosed = false;
             for (int look = 0; look < 5 && page == null; look++)
             {
                 if (look > 0) Wait(700);
-                using (var f = Capture()) page = ReadShop(f);
+                using (var f = Capture())
+                {
+                    page = ReadShop(f);
+                    if (page == null && !rulingClosed && CloseRulingFamily(f)) { rulingClosed = true; ForgetView(); }
+                }
             }
             if (page == null) { log("Shop: couldn't read the page - not buying"); Snapshot("shop not read", 60); return bought; }
             stockSeconds = page.StockSeconds;
@@ -6338,7 +6420,18 @@ namespace IdleMafiaBot
             for (int look = 0; look < 3 && after == null; look++)
             {
                 if (look > 0) Wait(600);
-                using (var f = Capture()) { CheckForPurchasePrompt(Ocr.Read(f, PopupArea(f), PopupScale(f), Prep.None)); after = ReadProperties(f); }
+                using (var f = Capture())
+                {
+                    CheckForPurchasePrompt(Ocr.Read(f, PopupArea(f), PopupScale(f), Prep.None));
+                    after = ReadProperties(f);
+
+                    if (toast == null)
+                    {
+                        var corner = new Rectangle(f.Width * 3 / 5, 0, f.Width - f.Width * 3 / 5, f.Height / 5);
+                        var said = Ocr.Read(f, corner, View.ScaleFor(20.0 * f.Height / 1009), Prep.None).FirstOrDefault(l => Parse.Has(l.Text, "DELETED"));
+                        if (said != null) toast = said.Text;
+                    }
+                }
             }
             if (toast != null || (after != null && after.LotsOpen > 0)) return true;
             why = "the game didn't say it went";

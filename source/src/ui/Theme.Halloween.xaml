@@ -439,7 +439,7 @@
                    Focusable="False" PopupAnimation="Fade">
               <Border Background="{StaticResource Raised}" CornerRadius="10" BorderBrush="{StaticResource Line}" BorderThickness="1"
                       MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="340" Margin="0,6,0,0" Padding="2,4">
-                <ScrollViewer VerticalScrollBarVisibility="Auto"><ItemsPresenter/></ScrollViewer>
+                <ScrollViewer VerticalScrollBarVisibility="Auto" CanContentScroll="False"><ItemsPresenter/></ScrollViewer>
               </Border>
             </Popup>
           </Grid>

@@ -117,10 +117,13 @@ namespace IdleMafiaBot
 
         public static bool CloseName(string a, string b)
         {
-            string ka = Parse.Key(a), kb = Parse.Key(b);
             if (SamePlayer(a, b)) return true;
+
+            Func<string, string> noBadge = s => Regex.Replace((s ?? "").Trim(), @"\s+[O0o]$", "");
+            string ka = Parse.Key(noBadge(a)), kb = Parse.Key(noBadge(b));
             if (ka.Length < 4 || kb.Length < 4) return false;
-            if (ka.Substring(0, 4) == kb.Substring(0, 4)) return true;
+            if (ka == kb || ka.Substring(0, 4) == kb.Substring(0, 4)) return true;
+            if (ka.Substring(0, 2) == kb.Substring(0, 2) && View.Distance(ka, kb) <= 2) return true;
             return Math.Min(ka.Length, kb.Length) >= 6 && View.Distance(ka, kb) <= 3;
         }
 

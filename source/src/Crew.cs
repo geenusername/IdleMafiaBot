@@ -523,12 +523,16 @@ namespace IdleMafiaBot
             var columns = lines.FirstOrDefault(l => Parse.Key(l.Text) == "HENCHMAN");
             var weaponHead = columns == null ? null : lines.FirstOrDefault(l => Parse.Key(l.Text) == "WEAPON" && l.Box.X > columns.Box.Right
                                                                                 && Math.Abs(l.CenterY - columns.CenterY) <= Math.Max(8, columns.Box.Height));
+
+            Func<string, bool> rarityWord = k => RarityOf(k) >= 0 || RarityOf(Regex.Replace(k, "(WEAPON|ARMOR|VEHICIE)$", "")) >= 0;
             Func<OcrLine, bool> gearKind = l =>
             {
                 int gh = Math.Max(8, l.Box.Height);
                 return (weaponHead != null && l.Box.Right > weaponHead.Box.X)
                        || lines.Any(u => u != l && Regex.IsMatch(Parse.Key(u.Text), "^(WEAPON|ARMOR|VEHICIE)$") && u.Box.Y >= l.Box.Bottom - 3
-                                         && u.Box.Y <= l.Box.Bottom + gh && Math.Abs(u.Box.X - l.Box.X) <= gh);
+                                         && u.Box.Y <= l.Box.Bottom + gh && Math.Abs(u.Box.X - l.Box.X) <= gh)
+                       || lines.Any(u => u != l && Math.Abs(u.CenterY - l.CenterY) <= gh / 2 && Math.Abs(u.Box.X - l.Box.X) > 4 * gh
+                                         && rarityWord(Parse.Key(u.Text)));
             };
             foreach (var l in lines)
             {
@@ -1039,6 +1043,18 @@ namespace IdleMafiaBot
             return groups;
         }
 
+        public string CrewPagesDir;
+
+        void SaveCrewPage(Frame f, int page)
+        {
+            try
+            {
+                System.IO.Directory.CreateDirectory(CrewPagesDir);
+                f.Bitmap.Save(System.IO.Path.Combine(CrewPagesDir, "p" + page.ToString("00") + (f.Sendable ? "" : Covered) + ".png"), System.Drawing.Imaging.ImageFormat.Png);
+            }
+            catch (Exception) { }
+        }
+
         public List<CrewRow> ReadWholeCrew(out CrewPage last, int step = 4)
         {
             last = null;
@@ -1049,6 +1065,7 @@ namespace IdleMafiaBot
             if (!OpenTab(Tab.Crew)) return all;
             CrewListEnd(1);
             string lastSig = null;
+            int lateWaits = 0;
             for (int page = 0; page < 30; page++)
             {
                 var f = Capture();
@@ -1063,6 +1080,7 @@ namespace IdleMafiaBot
                         f = Capture();
                         last = ReadCrew(f);
                     }
+                    if (CrewPagesDir != null) SaveCrewPage(f, page);
                     if (page == 0 && last.Page)
                     {
                         CrewTotalsSeen = ReadCrewTotals(f);
@@ -1083,7 +1101,15 @@ namespace IdleMafiaBot
 
                 AddPage(all, last.Rows, page);
                 string sig = string.Join(",", last.Rows.Select(r => r.Empty ? "empty" : r.Locked ? "locked" : r.Key));
-                if (sig == lastSig || last.Rows.Any(r => r.Locked)) break;
+                if (last.Rows.Any(r => r.Locked)) break;
+                if (sig == lastSig)
+                {
+
+                    if (lateWaits >= 2) break;
+                    lateWaits++;
+                    if (!WaitLateRoll(4000)) ScrollPage(0.62, -ListNotches(step));
+                    continue;
+                }
                 lastSig = sig;
                 ScrollPage(0.62, -ListNotches(step));
             }
@@ -1142,14 +1168,24 @@ namespace IdleMafiaBot
         {
             int recalled = 0;
             string want = Parse.Key(district);
+
+            var pressed = new HashSet<string>();
             for (int i = 0; i < 40; i++)
             {
                 CrewPage page;
-                var row = FindCrewRow(r => r.Stationed && r.Recall != null && View.Distance(Parse.Key(r.StationedAt), want) <= 2, out page, true);
+                var row = FindCrewRow(r => r.Stationed && r.Recall != null && !pressed.Contains(r.Key) && View.Distance(Parse.Key(r.StationedAt), want) <= 2, out page, true);
                 if (row == null) break;
                 PressCrew(row.Recall, Parse.Key(row.Recall.Text) == "RECAII", "not a RECALL of a henchman stationed at " + district);
-                Wait(900);
+                pressed.Add(row.Key);
                 recalled++;
+                Wait(900);
+                for (int look = 0; look < 4; look++)
+                {
+                    CrewPage now;
+                    using (var f = Capture()) now = ReadCrew(f);
+                    if (!now.Page || !now.Rows.Any(r => r.Key == row.Key && r.Recall != null)) break;
+                    Wait(700);
+                }
             }
             return recalled;
         }
@@ -1157,14 +1193,24 @@ namespace IdleMafiaBot
         public int HealRecovering(int stamina, int keep)
         {
             int spent = 0;
+
+            var pressed = new HashSet<string>();
             for (int i = 0; i < 40; i++)
             {
                 CrewPage page;
-                var row = FindCrewRow(r => r.Recovering && r.Heal != null && r.HealCost > 0 && stamina - spent - r.HealCost >= keep, out page, true);
+                var row = FindCrewRow(r => r.Recovering && r.Heal != null && r.HealCost > 0 && !pressed.Contains(r.Key) && stamina - spent - r.HealCost >= keep, out page, true);
                 if (row == null) break;
                 PressCrew(row.Heal, Parse.Key(row.Heal.Text).StartsWith("HEAI"), "not a recovering henchman's HEAL");
+                pressed.Add(row.Key);
                 spent += row.HealCost;
                 Wait(900);
+                for (int look = 0; look < 4; look++)
+                {
+                    CrewPage now;
+                    using (var f = Capture()) now = ReadCrew(f);
+                    if (!now.Page || !now.Rows.Any(r => r.Key == row.Key && r.Heal != null)) break;
+                    Wait(700);
+                }
             }
             return spent;
         }
@@ -1919,8 +1965,7 @@ namespace IdleMafiaBot
                 return null;
             }
             var b = ButtonBox(f, button.Box);
-            int h = Math.Max(8, button.Box.Height);
-            if (b.IsEmpty || !b.Contains(button.Box) || b.Width > 2 * button.Box.Width + 4 * h || b.Height > 5 * h) { why = "its button's frame wasn't found around it"; return null; }
+            if (!HeaderFrameFits(f, b, button.Box)) { why = "its button's frame wasn't found around it"; return null; }
             var other = lines.FirstOrDefault(l => l != button && b.Contains(l.CenterX, l.CenterY));
             if (other != null) { why = "\"" + other.Text + "\" is inside its frame too"; return null; }
             foreach (var u in lines.Where(l => l != button && HeaderKeys.Any(k => k != key && Parse.Key(l.Text).Contains(k))))

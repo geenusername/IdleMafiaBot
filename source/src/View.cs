@@ -410,7 +410,9 @@ namespace IdleMafiaBot
             var r = Rectangle.FromLTRB(0, Math.Max(Menu.Top, area.Top - 3), stripW, Math.Min(Height, area.Bottom + 3));
             bool found = false;
             foreach (var t in new[] { Tuple.Create(menuZoom + 1, Prep.None), Tuple.Create(menuZoom + 2, Prep.None), Tuple.Create(menuZoom + 1, Prep.Contrast), Tuple.Create(Math.Max(1, menuZoom - 1), Prep.None),
-                                      Tuple.Create(menuZoom + 1, Prep.WhiteText), Tuple.Create(menuZoom + 1, Prep.WhiteBright) })
+                                      Tuple.Create(menuZoom + 1, Prep.WhiteText), Tuple.Create(menuZoom + 1, Prep.WhiteBright),
+
+                                      Tuple.Create(menuZoom, Prep.WhiteText), Tuple.Create(Math.Max(1, menuZoom - 1), Prep.WhiteText), Tuple.Create(menuZoom, Prep.Contrast) })
             {
                 var lines = Ocr.Read(f, r, t.Item1, t.Item2);
                 NoteOthers(lines);
