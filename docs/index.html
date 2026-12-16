@@ -1,143 +1,16 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Idle Mafia Bot - free AFK macro for Roblox Idle Mafia Game</title>
-<meta name="description" content="Idle Mafia Bot plays the Roblox game Idle Mafia Game for you while you're away: jobs, fights, heists, bosses, the bank, operations, crates, your crew and more. Free for Windows. It only reads the screen and clicks.">
-<link rel="canonical" href="https://geenusername.github.io/IdleMafiaBot/">
-<meta property="og:type" content="website">
-<meta property="og:site_name" content="Idle Mafia Bot">
-<meta property="og:title" content="Idle Mafia Bot - free AFK macro for Idle Mafia Game">
-<meta property="og:description" content="Plays Roblox's Idle Mafia Game for you while you're away. Free for Windows. It only reads the screen and clicks.">
-<meta property="og:url" content="https://geenusername.github.io/IdleMafiaBot/">
-<meta property="og:image" content="https://geenusername.github.io/IdleMafiaBot/social-preview.png">
-<meta name="twitter:card" content="summary_large_image">
-<meta name="theme-color" content="#14110e">
+<title>Idle Mafia Macro - now at afkmacro.com</title>
+<meta name="robots" content="noindex, follow">
+<link rel="canonical" href="https://afkmacro.com/idlemafia/">
 <link rel="icon" href="favicon.png">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Abril+Fatface&family=Inter:wght@400;600&display=swap" rel="stylesheet">
-<script type="application/ld+json">
-{
-  "@context": "https://schema.org",
-  "@type": "SoftwareApplication",
-  "name": "Idle Mafia Bot",
-  "alternateName": ["Idle Mafia Macro", "Idle Mafia Game macro"],
-  "description": "A free Windows macro that plays the Roblox game Idle Mafia Game while you're away. It only reads the screen and moves the mouse.",
-  "applicationCategory": "GameApplication",
-  "operatingSystem": "Windows 10, Windows 11",
-  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
-  "downloadUrl": "https://github.com/geenusername/IdleMafiaBot/releases/latest",
-  "url": "https://geenusername.github.io/IdleMafiaBot/",
-  "image": "https://geenusername.github.io/IdleMafiaBot/social-preview.png",
-  "screenshot": "https://geenusername.github.io/IdleMafiaBot/home.png",
-  "sameAs": ["https://github.com/geenusername/IdleMafiaBot", "https://discord.gg/xw56YcDFyg"]
-}
-</script>
-<script type="application/ld+json">
-{
-  "@context": "https://schema.org",
-  "@type": "FAQPage",
-  "mainEntity": [
-    {"@type": "Question", "name": "Is Idle Mafia Bot free?", "acceptedAnswer": {"@type": "Answer", "text": "Yes. Download it from the GitHub Releases page; there is nothing to buy."}},
-    {"@type": "Question", "name": "Does it change Roblox or inject anything?", "acceptedAnswer": {"@type": "Answer", "text": "No. It only reads the screen and moves the mouse, like someone at your PC, and only while you leave the PC alone. It never touches the Roblox program. Its code is public on GitHub so anyone can check."}},
-    {"@type": "Question", "name": "Does it need my Roblox password or spend Robux?", "acceptedAnswer": {"@type": "Answer", "text": "No. It never asks for your password and never presses anything that costs Robux. The full list of buttons it never presses is on its Settings page."}},
-    {"@type": "Question", "name": "What do I need to run it?", "acceptedAnswer": {"@type": "Answer", "text": "Windows 10 or 11 with English text recognition (the bot tells you if it's missing). Any Roblox window size works. There is no Mac version."}},
-    {"@type": "Question", "name": "How do I update it?", "acceptedAnswer": {"@type": "Answer", "text": "Press Check for updates on the bot's Settings page. It downloads the new version from GitHub, checks it and restarts. Your settings stay."}},
-    {"@type": "Question", "name": "Does it go online?", "acceptedAnswer": {"@type": "Answer", "text": "Only for the Discord links you give it and when you press Check for updates (GitHub only). Nothing else."}},
-    {"@type": "Question", "name": "Where do I get help?", "acceptedAnswer": {"@type": "Answer", "text": "In the Discord server (discord.gg/xw56YcDFyg). Press Report a problem in the bot and post the zip it puts on your Desktop there."}}
-  ]
-}
-</script>
-<style>
-:root {
-  --bg: #0d0b09; --panel: #17130f; --line: #2b241b; --text: #efe9dc; --muted: #a99f8b; --gold: #d4af37; --gold-ink: #1a1408;
-}
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.6 Inter, "Segoe UI", system-ui, sans-serif; }
-a { color: var(--gold); }
-.wrap { max-width: 1040px; margin: 0 auto; padding: 0 16px; }
-header { padding: 72px 0 40px; text-align: center; background: radial-gradient(ellipse at top, #241d13 0%, var(--bg) 70%); }
-header img.logo { width: 96px; height: 96px; border-radius: 22px; }
-h1 { font: 400 clamp(44px, 8vw, 76px)/1.05 "Abril Fatface", Georgia, serif; color: var(--gold); margin: 18px 0 10px; }
-.lead { font-size: 20px; color: var(--text); max-width: 640px; margin: 0 auto 28px; }
-.btns { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
-.btn { display: inline-block; padding: 13px 26px; border-radius: 10px; font-weight: 600; text-decoration: none; }
-.btn.main { background: var(--gold); color: var(--gold-ink); }
-.btn.alt { border: 1px solid var(--line); color: var(--text); background: var(--panel); }
-.small { color: var(--muted); font-size: 14px; margin-top: 14px; }
-.shot { display: block; width: 100%; border-radius: 12px; border: 1px solid var(--line); margin: 8px 0 40px; }
-h2 { font: 400 34px/1.2 "Abril Fatface", Georgia, serif; color: var(--gold); margin: 48px 0 16px; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
-.card b { display: block; margin-bottom: 4px; }
-.card span { color: var(--muted); font-size: 15px; }
-.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.pair img { width: 100%; border-radius: 12px; border: 1px solid var(--line); }
-ol li { margin-bottom: 8px; }
-details { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px; margin-bottom: 10px; }
-summary { cursor: pointer; font-weight: 600; }
-details p { color: var(--muted); margin: 10px 0 2px; }
-footer { border-top: 1px solid var(--line); margin-top: 64px; padding: 28px 0 48px; color: var(--muted); font-size: 14px; }
-@media (max-width: 640px) { .pair { grid-template-columns: 1fr; } header { padding-top: 48px; } }
-</style>
+<meta http-equiv="refresh" content="0; url=https://afkmacro.com/idlemafia/">
+<script>location.replace("https://afkmacro.com/idlemafia/" + location.search + location.hash);</script>
+<style>body{background:#111;color:#e8d9a8;font-family:sans-serif;text-align:center;padding-top:20vh}a{color:#d4af37}</style>
 </head>
 <body>
-<header>
-  <div class="wrap">
-    <img class="logo" src="favicon.png" alt="Idle Mafia Bot logo: a gold fedora">
-    <h1>Idle Mafia Bot</h1>
-    <p class="lead">A free AFK macro that plays the Roblox game <strong>Idle Mafia Game</strong> for you while you're away.</p>
-    <div class="btns">
-      <a class="btn main" href="https://github.com/geenusername/IdleMafiaBot/releases/latest">Download for Windows</a>
-      <a class="btn alt" href="https://discord.gg/xw56YcDFyg">Join the Discord</a>
-      <a class="btn alt" href="https://github.com/geenusername/IdleMafiaBot">GitHub</a>
-    </div>
-    <p class="small">Free · Windows 10 and 11 · any Roblox window size</p>
-  </div>
-</header>
-
-<main class="wrap">
-  <img class="shot" src="home.png" alt="Idle Mafia Bot's Home page: the player's card, the bars and what the bot did">
-
-  <h2>What it plays</h2>
-  <div class="grid">
-    <div class="card"><b>Jobs and properties</b><span>Spends energy on jobs, masters them and builds properties.</span></div>
-    <div class="card"><b>Fights and bosses</b><span>Spends stamina on players and bosses, picks targets it can beat.</span></div>
-    <div class="card"><b>Heists and operations</b><span>Starts and helps heists, runs and collects operations.</span></div>
-    <div class="card"><b>Crew</b><span>Hires, rerolls and trains your henchmen.</span></div>
-    <div class="card"><b>Bank, shop and crates</b><span>Banks your cash, buys from the shop, opens crates.</span></div>
-    <div class="card"><b>Rewards and family</b><span>Claims daily and playtime rewards, gives to your family.</span></div>
-  </div>
-  <p>Every part has its own switch, and <strong>Check my game</strong> picks settings that suit your level.
-  Optional extras: messages to your own Discord channel, your stats in our Discord, and presets you can share.</p>
-
-  <div class="pair">
-    <img src="tasks.png" alt="The Tasks page: every task as a tile with its own switch">
-    <img src="crew.png" alt="A task's options window: the crew's rerolls">
-  </div>
-
-  <h2>How to start</h2>
-  <ol>
-    <li>Get the zip from <a href="https://github.com/geenusername/IdleMafiaBot/releases/latest">Releases</a> and unzip it anywhere (not in Program Files).</li>
-    <li>Double-click <code>IdleMafiaBot.exe</code>. If Windows says "Windows protected your PC", press <strong>More info</strong>, then <strong>Run anyway</strong>.</li>
-    <li>Open Idle Mafia Game in Roblox, press <strong>Check my game</strong>, then <strong>Start</strong> (or F6).</li>
-  </ol>
-
-  <h2>Questions</h2>
-  <details><summary>Is Idle Mafia Bot free?</summary><p>Yes. Download it from the GitHub Releases page; there is nothing to buy.</p></details>
-  <details><summary>Does it change Roblox or inject anything?</summary><p>No. It only reads the screen and moves the mouse, like someone at your PC, and only while you leave the PC alone. It never touches the Roblox program. Its <a href="https://github.com/geenusername/IdleMafiaBot/tree/main/source">code is public</a> so anyone can check.</p></details>
-  <details><summary>Does it need my Roblox password or spend Robux?</summary><p>No. It never asks for your password and never presses anything that costs Robux. The full list of buttons it never presses is on its Settings page.</p></details>
-  <details><summary>What do I need to run it?</summary><p>Windows 10 or 11 with English text recognition (the bot tells you if it's missing). Any Roblox window size works. There is no Mac version.</p></details>
-  <details><summary>How do I update it?</summary><p>Press <strong>Check for updates</strong> on the bot's Settings page. It downloads the new version from GitHub, checks it and restarts. Your settings stay.</p></details>
-  <details><summary>Does it go online?</summary><p>Only for the Discord links you give it and when you press Check for updates (GitHub only). Nothing else.</p></details>
-  <details><summary>Where do I get help?</summary><p>In the <a href="https://discord.gg/xw56YcDFyg">Discord</a>. Press <strong>Report a problem</strong> in the bot and post the zip it puts on your Desktop there.</p></details>
-</main>
-
-<footer>
-  <div class="wrap">© 2026 geenusername. Free to use and share by linking to this page. The only real downloads are the
-  <a href="https://github.com/geenusername/IdleMafiaBot/releases/latest">GitHub Releases</a> and the links in our Discord.</div>
-</footer>
+<p>Idle Mafia Macro lives at <a href="https://afkmacro.com/idlemafia/">afkmacro.com/idlemafia</a></p>
 </body>
 </html>
