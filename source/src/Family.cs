@@ -37,6 +37,7 @@ namespace IdleMafiaBot
         public int Stage = -1, Cleared = -1;
         public long StageHp = -1, StageHpMax = -1;
         public string StageName = "";
+        public bool Door;
         public int NewSeconds = -1;
     }
 
@@ -48,6 +49,7 @@ namespace IdleMafiaBot
         public OcrLine Give5;
         public bool GiveReady;
         public Point Over;
+        public Point WheelAt;
         public long Left { get { return Have >= 0 && Need > 0 && Have <= Need ? Need - Have : -1; } }
         public bool Maxed { get { return Level > 0 && LevelMax > 0 && Level >= LevelMax; } }
     }
@@ -120,20 +122,50 @@ namespace IdleMafiaBot
         internal static bool SubTabSelected(Frame f, Rectangle word)
         {
             int m = Math.Max(3, word.Height / 2), y = word.Y + word.Height / 2;
-            return GoldIsh(f, word.X - m, y) && GoldIsh(f, word.Right + m, y);
+            if (GoldIsh(f, word.X - m, y) && GoldIsh(f, word.Right + m, y)) return true;
+            return SubTabUnderlined(f, word);
+        }
+
+        internal static bool SubTabUnderlined(Frame f, Rectangle word)
+        {
+            int h = Math.Max(6, word.Height), x0 = Math.Max(0, word.X), x1 = Math.Min(f.Width, word.Right);
+            if (x1 - x0 < 6) return false;
+            int outL = word.X - 2 * h, outR = word.Right + 2 * h;
+            for (int y = word.Bottom + 1; y <= Math.Min(f.Height - 1, word.Bottom + h * 3 / 2); y++)
+            {
+                int gold = 0, n = 0;
+                for (int x = x0; x < x1; x++) { n++; if (LineGold(f, x, y)) gold++; }
+                if (gold * 10 < n * 7) continue;
+                bool runsOn = (outL >= 0 && LineGold(f, outL, y)) || (outR < f.Width && LineGold(f, outR, y));
+                if (!runsOn) return true;
+            }
+            return false;
+        }
+
+        static bool LineGold(Frame f, int x, int y)
+        {
+            var c = f.Pixel(x, y);
+            return GoldIsh(f, x, y) || (c.R >= 130 && c.G >= 110 && c.R >= c.G && c.G > c.B && c.R - c.B >= 50 && c.B <= 140);
         }
 
         internal static bool FamilyShows(string sub, List<OcrLine> lines)
         {
             Func<string, bool> has = w => { string k = Parse.Key(w); return lines.Any(l => Parse.Key(l.Text).Contains(k)); };
+
+            Func<string, bool> heading = w =>
+            {
+                string k = Parse.Key(w);
+                return lines.Any(l => { string t = Parse.Key(l.Text); return t.Length <= k.Length + 2 && t.Contains(k); });
+            };
             switch (sub)
             {
                 case "OVERVIEW":
                     return lines.Any(l => { string k = Parse.Key(l.Text); return k.StartsWith("FOUNDED") || k == "IEAVEFAMIIY" || k == "ACTIVEPERKS"; });
 
-                case "PERKS": return has("STAMINA PERKS") || has("CASH PERKS") || has("GOLD PERKS")
+                case "PERKS": return heading("STAMINA PERKS") || heading("CASH PERKS") || heading("GOLD PERKS")
                                      || (lines.Any(l => IsGive(l.Text, "S")) && lines.Any(l => IsGive(l.Text, "I")));
-                case "TAKEDOWN": return has("FREE ATTACKS") && (has("TAKEDOWN TICKETS") || has("WEEKLY DAMAGE"));
+
+                case "TAKEDOWN": return has("FREE ATTACKS") && (has("TAKEDOWN TICKETS") || has("WEEKLY DAMAGE")) && !FamilyShows("OVERVIEW", lines);
             }
             return false;
         }
@@ -157,12 +189,15 @@ namespace IdleMafiaBot
         public FamilyNav OpenFamily(string sub)
         {
             if (!OpenTab(Tab.Family)) return FamilyNav.Failed;
+            int shut = 0, stripRolls = 0, loads = 0;
+            bool tabAgain = false;
             for (int attempt = 0; attempt < 5; attempt++)
             {
                 List<OcrLine> lines;
                 Rectangle page;
                 Rectangle? target;
                 bool selected = false, strip;
+                List<OcrLine> row = null;
                 using (var f = Capture())
                 {
                     page = PageArea(f);
@@ -171,6 +206,14 @@ namespace IdleMafiaBot
                     if (FamilyShows(sub, lines)) return FamilyNav.Open;
                     target = FindSubTab(f, sub, out strip);
                     if (target != null) selected = SubTabSelected(f, target.Value);
+                    else if (strip) row = FamilyStrip(f);
+                }
+
+                if ((!strip || target == null) && shut < 3)
+                {
+                    bool closed;
+                    using (var f = Capture()) closed = CloseRulingFamily(f) || CloseDecrees(f);
+                    if (closed) { shut++; ForgetView(); attempt--; Wait(400); continue; }
                 }
                 if (!strip)
                 {
@@ -182,10 +225,45 @@ namespace IdleMafiaBot
                         continue;
                     }
                     if (NoFamilyPage(lines)) return FamilyNav.NotInFamily;
+
+                    if (loads < 10 && lines.Any(l => Parse.Key(l.Text).Contains("IOADINGTHEFAMIIY"))) { loads++; attempt--; Wait(1500); continue; }
+
+                    if (!tabAgain)
+                    {
+                        Tab? lit;
+                        using (var f = Capture()) lit = SelectedTab(f);
+                        if (lit != null && lit != Tab.Family)
+                        {
+                            tabAgain = true;
+                            if (!OpenTab(Tab.Family)) return FamilyNav.Failed;
+                            continue;
+                        }
+                    }
                     Wait(900);
                     continue;
                 }
-                if (target == null) { Wait(700); continue; }
+                if (target == null)
+                {
+
+                    var order = new[] { "OVERVIEW", "MEMBERS", "PERKS", "TAKEDOWN", "WAR", "AUDIT", "MANAGE" };
+                    var seen = row == null ? new List<OcrLine>() : row.Where(w => Array.IndexOf(order, Parse.Key(w.Text)) >= 0).ToList();
+                    int want = Array.IndexOf(order, sub);
+                    if (seen.Count >= 3 && want >= 0 && stripRolls < 2)
+                    {
+                        int first = Array.IndexOf(order, Parse.Key(seen[0].Text)), last = Array.IndexOf(order, Parse.Key(seen[seen.Count - 1].Text));
+                        int dir = first >= 0 && want < first ? 10 : last >= 0 && want > last ? -10 : 0;
+                        if (dir != 0)
+                        {
+                            stripRolls++;
+                            Scroll((seen[0].CenterX + seen[seen.Count - 1].CenterX) / 2, seen[0].CenterY, dir);
+                            Wait(500);
+                            attempt--;
+                            continue;
+                        }
+                    }
+                    Wait(700);
+                    continue;
+                }
                 if (selected)
                 {
 
@@ -224,6 +302,16 @@ namespace IdleMafiaBot
             Match m;
 
             var head = lines.FirstOrDefault(l => l.CenterY < p.Top + p.Height / 2 && Regex.IsMatch(l.Text, @"[A-Za-z0-9].*\[\s*[A-Za-z0-9]{2,6}"));
+
+            if (head == null)
+            {
+
+                var tag = lines.FirstOrDefault(l => l.CenterY < p.Top + p.Height / 2 && Regex.IsMatch(l.Text.Trim(), @"^(\[\s*[A-Za-z0-9]{2,5}\s*\]*|\[?\s*[A-Za-z0-9]{2,5}\s*\]+)$"));
+                var named = tag == null ? null
+                    : lines.Where(l => l != tag && l.Box.Right <= tag.Box.X + 4 && Math.Abs(l.CenterY - tag.CenterY) <= Math.Max(4, tag.Box.Height / 2) && Regex.IsMatch(l.Text, "[A-Za-z]"))
+                           .OrderByDescending(l => l.Box.Right).FirstOrDefault();
+                if (named != null) head = new OcrLine { Text = named.Text.Trim() + " [" + Regex.Replace(tag.Text, @"[\[\]\s]", "") + "]", Box = Rectangle.Union(named.Box, tag.Box) };
+            }
             if (head != null && (m = Regex.Match(head.Text, @"^\s*(.+?)\s*\[\s*([A-Za-z0-9]{2,5})")).Success)
             {
                 o.Name = m.Groups[1].Value.Trim();
@@ -231,7 +319,8 @@ namespace IdleMafiaBot
             }
             if ((m = Regex.Match(all, @"Founded\s+([^\n]+)", RegexOptions.IgnoreCase)).Success) o.Founded = m.Groups[1].Value.Trim();
             int a, b;
-            if ((m = Regex.Match(all, @"FAMILY\s*LEVEL\s*(" + Dg + "{1,3})(?![0-9])", RegexOptions.IgnoreCase)).Success && int.TryParse(Parse.Digits(m.Groups[1].Value), out a)) o.Level = a;
+
+            if ((m = Regex.Match(all, @"FAMILY[^\S\n]*LEVEL\s*(" + Dg + "{1,3})(?![0-9])", RegexOptions.IgnoreCase)).Success && int.TryParse(Parse.Digits(m.Groups[1].Value), out a)) o.Level = a;
             if (Pair(all, "(" + Dg + @"{1,3})\s*/\s*(" + Dg + @"{1,3})\s*MEMBERS", out a, out b)) { o.Members = a; o.MembersMax = b; }
             if ((m = Regex.Match(all, "(?<![0-9,.])(" + Dg + @"[0-9OoIlS,.]*)\s*RESPECT", RegexOptions.IgnoreCase)).Success && int.TryParse(Parse.Digits(m.Groups[1].Value), out a)) o.Respect = a;
             if (Pair(all, "(" + Dg + @"{1,3})\s*/\s*(" + Dg + @"{1,4})\s*PE[RA]K", out a, out b)) { o.PerkLevels = a; o.PerkLevelsMax = b; }
@@ -243,11 +332,107 @@ namespace IdleMafiaBot
             foreach (var l in lines)
                 if ((m = Regex.Match(l.Text, "(?<![A-Za-z0-9])(" + Dg + @"[0-9OoIlS,]*)\s*GOLD\s*BARS\s*$", RegexOptions.IgnoreCase)).Success
                     && int.TryParse(Parse.Digits(m.Groups[1].Value), out a)) { o.Gold = a; break; }
+
+            var cashLabel = o.Vault >= 0 ? null : lines.FirstOrDefault(l => Parse.Key(l.Text) == "CASH" && lines.Any(x => Parse.Has(x.Text, "FAMILY VAULT") && x.Box.Bottom < l.Box.Y && x.Box.Bottom > l.Box.Y - 8 * x.Box.Height));
+            if (cashLabel != null)
+            {
+                int h = Math.Max(8, cashLabel.Box.Height);
+                var under = Rectangle.FromLTRB(cashLabel.Box.X - 4 * h, cashLabel.Box.Bottom, cashLabel.Box.X + 16 * h, cashLabel.Box.Bottom + 4 * h);
+                var v = lines.FirstOrDefault(l => under.Contains(l.CenterX, l.CenterY) && l.Text.Contains("$") && Parse.Money(l.Text, out money));
+                if (v != null && Parse.Money(v.Text, out money)) o.Vault = money;
+                else foreach (int z in new[] { s, s + 1 })
+                        if (Parse.Money(Ocr.ReadText(f, under, z, Prep.None), out money)) { o.Vault = money; break; }
+                if (o.Gold < 0)
+                {
+
+                    var g = lines.FirstOrDefault(l => l.Box.X > cashLabel.Box.X + 8 * h && l.CenterY > cashLabel.Box.Bottom && l.CenterY < cashLabel.Box.Bottom + 4 * h && !l.Text.Contains("$")
+                                                      && (m = Regex.Match(l.Text.Trim(), @"(?:^|\s)(" + Dg + @"[0-9OoIlS,]*)$")).Success && int.TryParse(Parse.Digits(m.Groups[1].Value), out a));
+                    if (g != null) o.Gold = a;
+                }
+            }
             if ((m = Regex.Match(all, @"donated\s*(\$\s?[0-9][0-9.,]*\s?[KMBT]?)\s*and\s*(" + Dg + @"[0-9OoIlS,]*)\s*gold", RegexOptions.IgnoreCase)).Success)
                 o.Donated = m.Groups[1].Value.Replace(" ", "") + " and " + Parse.Digits(m.Groups[2].Value) + " gold bars";
 
-            var xp = lines.FirstOrDefault(l => { string k = Parse.Key(l.Text); return k.EndsWith("XP") && (k.Contains("AMI") || k.Contains("MIIY")); });
-            if (xp != null)
+            var anchor = head ?? lines.FirstOrDefault(l => l.CenterY < p.Top + p.Height / 2 && Parse.Key(l.Text).StartsWith("FOUNDED"));
+            OcrLine newLevel = o.Level >= 0 || anchor == null ? null
+                : lines.FirstOrDefault(l => l.Box.Y > anchor.Box.Bottom && l.Box.Y < anchor.Box.Bottom + 6 * anchor.Box.Height && Math.Abs(l.Box.X - anchor.Box.X) <= anchor.Box.Height
+                                            && Regex.IsMatch(l.Text.Trim(), @"^LEVEL\s*" + Dg + "{1,3}(?![0-9])", RegexOptions.IgnoreCase));
+
+            if (newLevel == null && o.Level < 0 && anchor != null && head == null)
+            {
+                int ah = Math.Max(8, anchor.Box.Height);
+                var under = Rectangle.Intersect(Rectangle.FromLTRB(anchor.Box.X - ah, anchor.Box.Bottom, anchor.Box.X + 9 * ah, anchor.Box.Bottom + 3 * ah), p);
+                if (under.Width > 0 && under.Height > 0)
+                    newLevel = Ocr.Read(f, under, s, Prep.None).FirstOrDefault(l => Regex.IsMatch(l.Text.Trim(), @"^LEVEL\s*" + Dg + "{1,3}(?![0-9])", RegexOptions.IgnoreCase));
+            }
+
+            if (newLevel == null && o.Level < 0 && anchor == null)
+            {
+                Func<OcrLine, int> levelOf = l => { var x = Regex.Match(l.Text.Trim(), @"^LEVEL\s*(" + Dg + "{1,3})(?![0-9])", RegexOptions.IgnoreCase); int n; return x.Success && int.TryParse(Parse.Digits(x.Groups[1].Value), out n) ? n : -1; };
+                newLevel = lines.FirstOrDefault(l => l.CenterY < p.Top + p.Height / 2 && levelOf(l) > 0
+                                                     && lines.Any(x => x != l && x.Box.X > l.Box.Right + 5 * l.Box.Height && Math.Abs(x.CenterY - l.CenterY) < l.Box.Height && levelOf(x) == levelOf(l) + 1));
+            }
+            OcrLine xp = null;
+            if (newLevel != null)
+            {
+                if ((m = Regex.Match(newLevel.Text.Trim(), @"^LEVEL\s*(" + Dg + "{1,3})", RegexOptions.IgnoreCase)).Success && int.TryParse(Parse.Digits(m.Groups[1].Value), out a)) o.Level = a;
+                int h = Math.Max(8, newLevel.Box.Height);
+                bool joined = newLevel.Text.Trim().Length > m.Value.Length + 2;
+                int left = joined ? newLevel.Box.X + 7 * h : newLevel.Box.Right + h / 2;
+
+                var next = lines.FirstOrDefault(l => l != newLevel && l.Box.X > left + 10 * h && Math.Abs(l.CenterY - newLevel.CenterY) < h && Parse.Key(l.Text).StartsWith(Parse.Key("LEVEL")));
+                int right = next != null ? next.Box.X - h / 2 : joined ? newLevel.Box.Right : left + (int)(0.3 * p.Width);
+                var band = Rectangle.FromLTRB(left, newLevel.Box.Y - h / 2, right, newLevel.Box.Bottom + h / 2);
+
+                var tries = new[] { Tuple.Create(s, Prep.WhiteText), Tuple.Create(s + 1, Prep.WhiteText), Tuple.Create(s, Prep.WhiteBright), Tuple.Create(s + 1, Prep.WhiteBright),
+                                    Tuple.Create(s, Prep.None), Tuple.Create(s + 1, Prep.None) };
+                foreach (var t in tries)
+                {
+                    var x = Regex.Match(Ocr.ReadText(f, band, t.Item1, t.Item2), @"(?<![0-9.,])([0-9]{1,3}(?:[.,][0-9]{3})*)\s*/\s*([0-9]{1,3}(?:[.,][0-9]{3})*)\s*F", RegexOptions.IgnoreCase);
+                    long cur, max;
+                    if (x.Success && long.TryParse(Parse.Digits(x.Groups[1].Value), out cur) && long.TryParse(Parse.Digits(x.Groups[2].Value), out max) && cur <= max && max > 0)
+                    { o.Xp = cur; o.XpNext = max; break; }
+                }
+
+                int chipsTop = anchor != null ? anchor.Box.Y : newLevel.Box.Y - 3 * h;
+                var chips = lines.Where(l => l != next && l.Box.X > right && l.CenterY > chipsTop && l.CenterY < newLevel.Box.Bottom + h && !Parse.Key(l.Text).StartsWith(Parse.Key("LEVEL"))
+                                             && Regex.IsMatch(l.Text.Trim(), @"[0-9][0-9OoIlS,.]*(\s*/\s*" + Dg + @"[0-9OoIlS,.]*)?$"))
+                                 .OrderBy(l => l.Box.X).ToList();
+                var fractions = chips.Where(c => c.Text.Contains("/")).ToList();
+
+                o.Respect = -1;
+                foreach (var c in chips)
+                {
+                    if (!c.Text.Contains("/"))
+                    {
+
+                        if (o.Respect < 0 && (fractions.Count == 0 || c.Box.X > fractions[0].Box.Right) && (m = Regex.Match(c.Text, "([0-9][0-9OoIlS,.]*)$")).Success && int.TryParse(Parse.Digits(m.Groups[1].Value), out a)) o.Respect = a;
+                        continue;
+                    }
+                    if (!Pair(c.Text, "(" + Dg + @"{1,4})\s*/\s*(" + Dg + "{1,4})", out a, out b)) continue;
+                    var label = lines.FirstOrDefault(l => l != c && l.Box.Bottom <= c.Box.Y + 2 && l.Box.Bottom > c.Box.Y - 2 * c.Box.Height && Math.Abs(l.Box.X - c.Box.X) < 2 * c.Box.Height);
+                    string k = label == null ? "" : Parse.Key(label.Text);
+                    int i = fractions.IndexOf(c);
+                    string what = k.StartsWith("MEMB") ? "members" : k.Contains("LEVEL") || k.StartsWith("PERK") ? "perks" : k.StartsWith("DISTR") ? "districts"
+                                : fractions.Count == 3 ? new[] { "members", "perks", "districts" }[i] : "";
+                    if (what == "members") { o.Members = a; o.MembersMax = b; }
+                    else if (what == "perks") { o.PerkLevels = a; o.PerkLevelsMax = b; }
+                    else if (what == "districts") { o.Territories = a; o.TerritoriesMax = b; }
+                }
+
+                if (o.Respect < 0 && fractions.Count >= 2)
+                {
+                    var c0 = fractions[0];
+                    var gap = Rectangle.FromLTRB(c0.Box.Right + h / 2, c0.Box.Y - h / 2, fractions[1].Box.X - h / 2, c0.Box.Bottom + h / 2);
+                    if (gap.Width > 2 * h)
+                        foreach (var t in new[] { Tuple.Create(s, Prep.None), Tuple.Create(s + 1, Prep.None), Tuple.Create(s, Prep.WhiteText) })
+                            if ((m = Regex.Match(Ocr.ReadText(f, gap, t.Item1, t.Item2).Trim(), "([0-9][0-9,.]*)$")).Success && !m.Value.Contains("/") && int.TryParse(Parse.Digits(m.Groups[1].Value), out a)) { o.Respect = a; break; }
+                }
+                xp = newLevel;
+            }
+
+            if (newLevel == null) xp = lines.FirstOrDefault(l => { string k = Parse.Key(l.Text); return k.EndsWith("XP") && (k.Contains("AMI") || k.Contains("MIIY")); });
+            if (xp != null && newLevel == null)
             {
                 int h = Math.Max(8, xp.Box.Height), left = p.Left + (int)(p.Width * 0.4);
                 foreach (var c in lines.Where(l => l != xp && Math.Abs(l.CenterY - xp.CenterY) < 2 * h && Regex.IsMatch(Parse.Key(l.Text), "PERK|PEAK|RESPECT|MEMBERS|IEVEIS")))
@@ -361,6 +546,8 @@ namespace IdleMafiaBot
             var free = View.Label(lines, "FREE ATTACKS");
             var tickets = View.Label(lines, "TAKEDOWN TICKETS");
             var damage = View.Label(lines, "YOUR WEEKLY DAMAGE");
+
+            if (free == null && tickets != null && damage != null) free = FreeAttacksLabel(f, p, tickets, s);
             t.Page = free != null && (tickets != null || damage != null);
             if (!t.Page) return t;
             Match m;
@@ -400,16 +587,31 @@ namespace IdleMafiaBot
             {
                 int a, b;
                 var hp = lines.FirstOrDefault(l => l.Box.X > you.Box.Right && Math.Abs(l.CenterY - you.CenterY) <= you.Box.Height && l.Text.Contains("/"));
-                if (hp != null && Parse.Fraction(hp.Text, out a, out b, true) && b > 0 && a <= b) { t.Health = a; t.HealthMax = b; }
+                if (hp != null && Parse.Fraction(TakedownHealthText(hp.Text), out a, out b, true) && b > 0 && a <= b) { t.Health = a; t.HealthMax = b; }
             }
 
             t.Attack = GoldAttack(f, lines.Where(l => l.Box.Y > free.Box.Bottom));
+
+            if (t.Attack == null)
+            {
+                var below = Rectangle.FromLTRB(p.Left, free.Box.Bottom, p.Right, p.Bottom);
+                foreach (var pr in new[] { Prep.DarkText, Prep.Contrast })
+                {
+                    var again = Ocr.Read(f, below, s, pr);
+                    t.Attack = GoldAttack(f, again);
+                    if (you == null) you = again.FirstOrDefault(l => Parse.Key(l.Text) == "YOU");
+                    if (t.Attack != null) break;
+                }
+            }
 
             t.ScrollAt = new Point(p.Left + p.Width / 2, p.Top + p.Height / 2);
             t.AttackBelow = t.Attack == null && (you == null || you.Box.Bottom > p.Bottom - 6 * Math.Max(6, you.Box.Height));
 
             t.Cleared = lines.Count(l => Parse.Key(l.Text) == "CIEARED");
-            var stages = lines.Where(l => Regex.IsMatch(Parse.Key(l.Text), "^STAGE[0-9OIS]{1,2}$")).OrderBy(l => l.Box.X).ToList();
+
+            t.Door = lines.Any(l => { string k = Parse.Key(l.Text); return k.Contains("DURABI") || k.EndsWith("ROOMDOOR") || Regex.IsMatch(k, "^DOOR[0-9]"); });
+
+            var stages = lines.Where(l => Regex.IsMatch(Parse.Key(l.Text), "^STA[GC6]E[0-9OIS]{1,2}$")).OrderBy(l => l.Box.X).ToList();
             for (int i = 0; i < stages.Count && t.Stage < 0; i++)
             {
                 var st = stages[i];
@@ -425,6 +627,11 @@ namespace IdleMafiaBot
                 if (name != null) t.StageName = name.Text.Trim();
             }
             return t;
+        }
+
+        internal static string TakedownHealthText(string text)
+        {
+            return Regex.Replace(text ?? "", @"(?<=/\s*)[sS][oO0]+\b", m => "5" + new string('0', m.Value.Length - 1));
         }
 
         public TakedownState ReadTakedownSteady()
@@ -461,6 +668,13 @@ namespace IdleMafiaBot
         {
             var lines = Ocr.Read(f, PageArea(f), PageScale(f), Prep.None);
             var a = GoldAttack(f, lines);
+
+            foreach (var pr in new[] { Prep.DarkText, Prep.Contrast })
+            {
+                if (a != null) break;
+                lines = Ocr.Read(f, PageArea(f), PageScale(f), pr);
+                a = GoldAttack(f, lines);
+            }
             if (a == null) return null;
             int h = Math.Max(6, a.Box.Height);
             bool you = lines.Any(y => Parse.Key(y.Text) == "YOU" && y.CenterY < a.CenterY && a.CenterY - y.CenterY < 8 * h && Math.Abs(y.Box.X - a.Box.X) < 10 * h);
@@ -483,7 +697,7 @@ namespace IdleMafiaBot
         {
             TakedownState last;
             bool closed = false;
-            int start = Environment.TickCount;
+            int start = Environment.TickCount, looks = 0;
             toast = null;
             while (true)
             {
@@ -492,13 +706,40 @@ namespace IdleMafiaBot
                     CheckForPurchasePrompt(Ocr.Read(f, PopupArea(f), PopupScale(f), Prep.None));
                     last = ReadTakedown(f);
                     if (toast == null) { string t = ToastIn(f); if (!string.IsNullOrWhiteSpace(t)) toast = t.Trim(); }
+
+                    if (!TakenOut(toast)) { string why = TakedownFoughtToast(f); if (why != null) toast = why; }
                 }
+                looks++;
                 if (last.Page && last.Free >= 0 && last.Free < before) return last;
+                if (last.Page && TakenOut(toast)) return last;
                 int waited = Environment.TickCount - start;
-                if (waited > 15000) return last;
+
+                if ((waited > 15000 && looks >= 8) || waited > 45000) return last;
                 if (waited > 8000 && !closed && !last.Page && CloseTakedownWindow(seen)) { closed = true; continue; }
                 Wait(400);
             }
+        }
+
+        internal static string TakedownFoughtToast(Frame f)
+        {
+            var area = Rectangle.FromLTRB(f.Width * 60 / 100, 0, f.Width - 2, f.Height / 4);
+            int s = View.ScaleFor(f, 14, 14.0 * f.Height / 1009);
+            foreach (var prep in new[] { Prep.None, Prep.WhiteText })
+            {
+                var lines = Ocr.Read(f, area, s, prep).OrderBy(l => l.Box.Y).ThenBy(l => l.Box.X).ToList();
+                var first = lines.FirstOrDefault(l => TakenOut(l.Text));
+                if (first == null) continue;
+
+                int h = Math.Max(6, first.Box.Height);
+                var own = lines.Where(l => l.Box.Right > first.Box.X - 2 * h && l.CenterY >= first.Box.Y - 2 * h && l.CenterY <= first.Box.Bottom + 2 * h && Regex.IsMatch(l.Text, "[A-Za-z]{3}"));
+                return Regex.Replace(string.Join(" ", own.Select(l => l.Text)), @"\s+", " ").Trim();
+            }
+            return null;
+        }
+
+        internal static bool TakenOut(string text)
+        {
+            return text != null && (Parse.Has(text, "ALREADY FOUGHT") || Parse.Has(text, "ATTACK FOR A NEW FAMILY") || Parse.Has(text, "WEEKLY TAKEDOWN RESET"));
         }
 
         public bool CloseTakedownWindow(Action<string> seen)
@@ -542,25 +783,53 @@ namespace IdleMafiaBot
                     if (Regex.IsMatch(l.Text, @"^\s*[0-9OoIlSD]{1,4}\s*$") && int.TryParse(Parse.Digits(l.Text), out n)) return n;
                 }
             }
+
+            if (Bridge.On)
+            {
+                var alone = Rectangle.FromLTRB(label.Box.X - h, label.Box.Bottom + 2, label.Box.X + 4 * h, label.Box.Bottom + 4 * h);
+                foreach (int z in new[] { s + 1, s + 2 })
+                {
+                    string t = Ocr.ReadText(f, alone, z, Prep.None);
+                    int n;
+                    if (Regex.IsMatch(t, @"^\s*[0-9OoIlSD]{1,4}\s*$") && int.TryParse(Parse.Digits(t), out n)) return n;
+                }
+            }
             return -1;
+        }
+
+        static OcrLine FreeAttacksLabel(Frame f, Rectangle page, OcrLine tickets, int zoom)
+        {
+            int th = Math.Max(6, tickets.Box.Height);
+            var left = Rectangle.Intersect(Rectangle.FromLTRB(page.Left, tickets.Box.Y - th, tickets.Box.X - th, tickets.Box.Bottom + 3 * th), new Rectangle(0, 0, f.Width, f.Height));
+            if (left.Width <= 0 || left.Height <= 0) return null;
+            foreach (int z in new[] { zoom + 1, zoom + 2 })
+            {
+                var lines = Ocr.Read(f, left, z, Prep.None);
+                var label = View.Label(lines, "FREE ATTACKS");
+                if (label != null) return label;
+                var count = lines.FirstOrDefault(l => Regex.IsMatch(l.Text.Trim(), @"^\d{1,2}\s*/\s*\d{1,2}$") && l.CenterY > tickets.CenterY);
+                if (count != null) return new OcrLine { Text = "FREE ATTACKS", Box = new Rectangle(count.Box.X, tickets.Box.Y, tickets.Box.Width * 105 / 146, tickets.Box.Height) };
+            }
+            return null;
         }
 
         static int GoldSegments(Frame f, Rectangle area)
         {
-            int best = 0;
+
+            var counts = new Dictionary<int, int>();
             for (int y = Math.Max(0, area.Top); y < Math.Min(f.Height, area.Bottom); y++)
             {
                 int runs = 0, run = 0;
                 for (int x = Math.Max(0, area.Left); x <= area.Right; x++)
                 {
                     var c = x < area.Right ? f.Pixel(x, y) : Color.Black;
-                    if (c.R >= 170 && c.G >= 135 && c.B <= 100 && c.R - c.B >= 100) { run++; continue; }
+                    if (c.R >= 170 && c.G >= 135 && c.B <= 100 && c.R - c.B >= 100 || EventOrange(c)) { run++; continue; }
                     if (run >= 3) runs++;
                     run = 0;
                 }
-                best = Math.Max(best, runs);
+                if (runs > 0) counts[runs] = (counts.ContainsKey(runs) ? counts[runs] : 0) + 1;
             }
-            return best;
+            return counts.Count == 0 ? 0 : counts.OrderByDescending(kv => kv.Value).ThenByDescending(kv => kv.Key).First().Key;
         }
 
         public static readonly string[] StaminaPerkNames = { "Enforcers", "Guardians", "Hustlers", "Medics", "Runners", "Bagmen", "Insurance",
@@ -572,16 +841,22 @@ namespace IdleMafiaBot
             int s = PageScale(f);
             var lines = Ocr.Read(f, p, s, Prep.None);
             var rows = new List<PerkRow>();
-            foreach (var g in lines.Where(l => IsGive(l.Text, "S")).OrderBy(l => l.Box.Y))
+            foreach (var g in GiveFives(f, lines, s).OrderBy(l => l.Box.Y))
             {
-                int h = Math.Max(6, g.Box.Height);
+
+                int h = Math.Max(Math.Max(6, g.Box.Height), GiveButtonHeight(f, g) * 10 / 21);
 
                 var g1 = lines.FirstOrDefault(l => (IsGive(l.Text, "I") || IsGive(l.Text, "")) && l.Box.Right <= g.Box.X && Math.Abs(l.CenterY - g.CenterY) < h);
                 int buttons = (g1 ?? g).Box.X;
 
                 var desc = lines.Where(l => Parse.Key(l.Text).StartsWith("EVERYMEMBER") && l.Box.X < buttons && l.CenterY < g.Box.Y && l.CenterY > g.CenterY - 8 * h)
                                 .OrderByDescending(l => l.Box.X).ThenByDescending(l => l.Box.Y).FirstOrDefault();
-                int col = desc != null ? desc.Box.X : buttons - 2 * (g.Box.Right - buttons) - 4 * h;
+
+                var known = lines.Where(l => l.Box.X < buttons && l.CenterY < g.Box.Y - h && l.CenterY > g.CenterY - 8 * h && KnownPerk(l.Text) != null
+                                             && (desc == null || l.Box.X > desc.Box.X + 4 * h))
+                                 .OrderByDescending(l => l.Box.X).ThenByDescending(l => l.Box.Y).FirstOrDefault();
+                if (known != null && desc != null) desc = null;
+                int col = desc != null ? desc.Box.X : known != null ? known.Box.X : buttons - 2 * (g.Box.Right - buttons) - 4 * h;
                 var r = new PerkRow { Give5 = g, GiveReady = GiveFace(f, g) };
 
                 int nameBottom = desc != null ? desc.Box.Y : g.Box.Y - 2 * h;
@@ -620,11 +895,37 @@ namespace IdleMafiaBot
 
                 var band = Rectangle.FromLTRB(col - 5 * h, g.CenterY - (int)(1.2 * h), buttons - h / 2, g.CenterY + (int)(1.2 * h));
                 r.Over = new Point(band.Left + band.Width / 2, g.CenterY);
+
+                r.WheelAt = new Point(Math.Max(band.Left, buttons - 3 * h), g.CenterY);
                 long have, need;
                 if (Progress(f, lines, band, g.CenterY, s, out have, out need)) { r.Have = have; r.Need = need; }
                 rows.Add(r);
             }
             return rows;
+        }
+
+        static List<OcrLine> GiveFives(Frame f, List<OcrLine> lines, int s)
+        {
+            var fives = lines.Where(l => IsGive(l.Text, "S")).ToList();
+            foreach (var g1 in lines.Where(l => IsGive(l.Text, "I")).ToList())
+            {
+                int h = Math.Max(6, g1.Box.Height), w = g1.Box.Width;
+                Func<OcrLine, bool> level = l => Math.Abs(l.CenterY - g1.CenterY) < h && l.Box.X > g1.Box.Right;
+                if (fives.Any(level)) continue;
+                var gx = lines.Where(l => IsGive(l.Text, "X") && level(l)).OrderBy(l => l.Box.X).FirstOrDefault();
+
+                int right = gx != null ? gx.Box.X - 2 : g1.Box.Right + 3 * w;
+                if (right - g1.Box.Right < w) continue;
+                var gap = Rectangle.FromLTRB(g1.Box.Right + 2, g1.CenterY - 2 * h, right, g1.CenterY + 2 * h);
+                gap.Intersect(new Rectangle(0, 0, f.Width, f.Height));
+                if (gap.Width < w || gap.Height < h) continue;
+                foreach (int z in new[] { s, s + 1, s + 2 })
+                {
+                    var five = Ocr.Read(f, gap, z, Prep.None).FirstOrDefault(l => IsGive(l.Text, "S") && Math.Abs(l.CenterY - g1.CenterY) < h);
+                    if (five != null) { fives.Add(five); break; }
+                }
+            }
+            return fives;
         }
 
         static bool Progress(Frame f, List<OcrLine> page, Rectangle band, int cy, int s, out long have, out long need)
@@ -651,7 +952,7 @@ namespace IdleMafiaBot
             if (cy < 2 || cy >= f.Height - 2) return -1;
             int x = Math.Max(2, band.Left), end = Math.Min(f.Width - 3, band.Right + band.Height);
 
-            while (x < end && !((Blue(f.Pixel(x, cy)) || PerkTrack(f.Pixel(x, cy))) && PerkFrame(f.Pixel(x - 1, cy)))) x++;
+            while (x < end && !((Blue(f.Pixel(x, cy)) || PerkTrack(f.Pixel(x, cy))) && PerkFrameLeftOf(f, x, cy))) x++;
             if (x + 60 >= end) return -1;
             int top = cy, bottom = cy, col = x + 1;
             while (top > cy - band.Height && (Blue(f.Pixel(col, top - 1)) || PerkTrack(f.Pixel(col, top - 1)))) top--;
@@ -678,7 +979,17 @@ namespace IdleMafiaBot
             return (double)(fillEnd - left) / (x - left);
         }
 
-        static bool PerkFrame(Color c) { return Math.Abs(c.R - 56) <= 7 && Math.Abs(c.G - 56) <= 7 && Math.Abs(c.B - 59) <= 7; }
+        static bool PerkFrameLeftOf(Frame f, int x, int y)
+        {
+            for (int k = 1; k <= 4 && x - k >= 0; k++) if (PerkFrame(f.Pixel(x - k, y))) return true;
+            return false;
+        }
+
+        static bool PerkFrame(Color c)
+        {
+            return Math.Abs(c.R - 56) <= 7 && Math.Abs(c.G - 56) <= 7 && Math.Abs(c.B - 59) <= 7 || EventEdge(c)
+                || (c.R >= 32 && c.R <= 62 && c.G >= 34 && c.G <= 62 && c.B >= 38 && c.B <= 68 && c.B - c.R >= 0 && c.B - c.R <= 16 && Math.Abs(c.G - c.R) <= 8);
+        }
 
         static bool PerkTrack(Color c) { return Math.Max(c.R, Math.Max(c.G, c.B)) <= 22; }
 
@@ -687,6 +998,15 @@ namespace IdleMafiaBot
             int h = Math.Max(6, g.Box.Height), m = Math.Max(3, h * 3 / 5), v = Math.Max(2, h * 2 / 5);
             return Blue(f.Pixel(g.Box.X - m, g.CenterY)) && Blue(f.Pixel(g.Box.Right + m, g.CenterY))
                 && Blue(f.Pixel(g.CenterX, g.Box.Y - v)) && Blue(f.Pixel(g.CenterX, g.Box.Bottom + v));
+        }
+
+        static int GiveButtonHeight(Frame f, OcrLine g)
+        {
+            int x = g.CenterX, top = g.Box.Y - 1, bottom = g.Box.Bottom;
+            if (top < 1 || bottom >= f.Height - 1 || !Blue(f.Pixel(x, top)) || !Blue(f.Pixel(x, bottom))) return 0;
+            while (top > 0 && Blue(f.Pixel(x, top - 1))) top--;
+            while (bottom < f.Height - 1 && Blue(f.Pixel(x, bottom + 1))) bottom++;
+            return bottom - top + 1;
         }
 
         static bool Blue(Color c) { return c.B >= 130 && c.B - c.R >= 50 && c.G >= c.R; }
@@ -736,8 +1056,20 @@ namespace IdleMafiaBot
         {
             List<PerkRow> rows;
             Rectangle p;
-            using (var f = Capture()) { rows = ReadStaminaPerks(f); p = PageArea(f); }
+            bool overview = false;
+            using (var f = Capture())
+            {
+                rows = ReadStaminaPerks(f);
+                p = PageArea(f);
+                if (rows.Count == 0) overview = FamilyShows("OVERVIEW", Ocr.Read(f, p, PageScale(f), Prep.None));
+            }
             over = new Point(p.Left + p.Width / 2, p.Top + p.Height / 2);
+
+            if (overview)
+            {
+                log("The Family page shows OVERVIEW, not PERKS - the stamina perks weren't read there");
+                return rows;
+            }
             bool page = rows.Count == 0 || OneColumn(rows, p);
             if (page)
             {
@@ -752,7 +1084,7 @@ namespace IdleMafiaBot
                 }
                 if (rows.Count == 0 || OneColumn(rows, p)) return rows;
             }
-            over = rows[0].Over;
+            over = rows[0].WheelAt;
             Scroll(over.X, over.Y, 10);
             Wait(400);
             using (var f = Capture()) return ReadStaminaPerks(f);
@@ -876,10 +1208,13 @@ namespace IdleMafiaBot
             if (d >= 0) return d;
             int total = 0;
             bool any = false, digit = false;
-            foreach (Match m in Regex.Matches(s ?? "", @"(?<![A-Za-z0-9])([0-9OoIl]{1,3})\s?([dhms])(?![A-Za-z])", RegexOptions.IgnoreCase))
+
+            foreach (Match m in Regex.Matches(s ?? "", @"(?<![A-Za-z0-9])([0-9OoIlS]{1,3})\s?([dhms])(?![A-Za-z])", RegexOptions.IgnoreCase))
             {
                 int n;
-                if (!Regex.IsMatch(m.Groups[1].Value, "[0-9]") && m.Groups[1].Value.Length < 2) continue;
+                string unit = m.Groups[2].Value.ToLowerInvariant();
+                bool loneOne = Regex.IsMatch(m.Groups[1].Value, "^[Il]$") && (unit == "d" || unit == "h");
+                if (!Regex.IsMatch(m.Groups[1].Value, "[0-9]") && m.Groups[1].Value.Length < 2 && !loneOne) continue;
                 if (!int.TryParse(Parse.Digits(m.Groups[1].Value), out n)) continue;
                 digit |= Regex.IsMatch(m.Groups[1].Value, "[0-9]");
                 switch (char.ToLowerInvariant(m.Groups[2].Value[0]))

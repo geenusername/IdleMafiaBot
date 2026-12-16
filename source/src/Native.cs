@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -49,7 +50,11 @@ namespace IdleMafiaBot
         [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
         [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
         [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint type);
+        [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint thread);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern short VkKeyScanEx(char ch, IntPtr layout);
         [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+        [DllImport("user32.dll")] public static extern bool ClipCursor(IntPtr rect);
+        [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
         [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
         [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, int data, UIntPtr extra);
         [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO lii);
@@ -76,8 +81,17 @@ namespace IdleMafiaBot
         }
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int max);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int max);
+        public delegate bool EnumWindowsProc(IntPtr h, IntPtr param);
+        [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr param);
         [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
         [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
+        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
+
+        public static void NoTransitions(IntPtr h)
+        {
+            try { int on = 1; DwmSetWindowAttribute(h, 3, ref on, 4); }
+            catch (Exception) { }
+        }
 
         public const uint MOUSE_MOVE = 0x0001, MOUSE_LDOWN = 0x0002, MOUSE_LUP = 0x0004, MOUSE_WHEEL = 0x0800;
 
@@ -146,7 +160,43 @@ namespace IdleMafiaBot
 
     sealed class WindowChangedException : Exception { public WindowChangedException(string m) : base(m) { } }
 
-    sealed class UserBusyException : Exception { public UserBusyException() : base("you started using the PC") { } }
+    sealed class UserBusyException : Exception { public UserBusyException() : base("you started using the PC") { RobloxWindow.NoteUser(); } }
+
+    static class Taskbar
+    {
+        static readonly object gate = new object();
+        static readonly System.Collections.Generic.List<IntPtr> hidden = new System.Collections.Generic.List<IntPtr>();
+        static Timer back;
+        static bool exitHooked;
+
+        public static bool Aside(IntPtr bar)
+        {
+            lock (gate)
+            {
+                if (!exitHooked) { exitHooked = true; AppDomain.CurrentDomain.ProcessExit += (s, e) => Back(); }
+                if (!hidden.Contains(bar)) hidden.Add(bar);
+                if (back == null) back = new Timer(s => Back());
+                back.Change(1500, Timeout.Infinite);
+                Native.ShowWindow(bar, 0);
+            }
+            Thread.Sleep(80);
+            return !Native.IsWindowVisible(bar);
+        }
+
+        public static void StayAside()
+        {
+            lock (gate) if (hidden.Count > 0) back.Change(1500, Timeout.Infinite);
+        }
+
+        public static void Back()
+        {
+            lock (gate)
+            {
+                foreach (var h in hidden) Native.ShowWindow(h, 8);
+                hidden.Clear();
+            }
+        }
+    }
 
     sealed class RobloxWindow
     {
@@ -154,20 +204,72 @@ namespace IdleMafiaBot
         public int Width { get; private set; }
         public int Height { get; private set; }
 
-        uint lastBotInput;
+        static uint lastBotInput;
+        static uint userSeen;
         IntPtr returnTo = IntPtr.Zero;
+
+        public IntPtr Pinned;
+
+        public bool NoFallback;
+
+        public static volatile IntPtr[] Taken = new IntPtr[0];
+
+        public static List<IntPtr> All()
+        {
+            var all = new List<IntPtr>();
+
+            var mains = new Dictionary<uint, IntPtr>();
+            foreach (var p in Process.GetProcessesByName("RobloxPlayerBeta"))
+            {
+                try { mains[(uint)p.Id] = p.MainWindowHandle; } catch (Exception) { } finally { p.Dispose(); }
+            }
+            if (mains.Count > 0)
+            {
+                var found = new HashSet<uint>();
+                var title = new System.Text.StringBuilder(64);
+                Native.EnumWindows((h, _) =>
+                {
+                    uint pid;
+                    Native.GetWindowThreadProcessId(h, out pid);
+                    if (!mains.ContainsKey(pid) || !Native.IsWindowVisible(h) || Native.GetWindow(h, 4) != IntPtr.Zero) return true;
+                    title.Clear();
+                    Native.GetWindowText(h, title, title.Capacity);
+                    if (title.ToString() != "Roblox") return true;
+                    all.Add(h);
+                    found.Add(pid);
+                    return true;
+                }, IntPtr.Zero);
+
+                foreach (var m in mains) if (!found.Contains(m.Key) && m.Value != IntPtr.Zero && !all.Contains(m.Value)) all.Add(m.Value);
+
+                all.Sort((a, b) => a.ToInt64().CompareTo(b.ToInt64()));
+            }
+            foreach (var p in Process.GetProcessesByName("Windows10Universal"))
+            {
+                try
+                {
+                    if (p.MainWindowHandle == IntPtr.Zero || p.MainWindowTitle != "Roblox") continue;
+                    all.Add(p.MainWindowHandle);
+                }
+                catch (Exception) { }
+                finally { p.Dispose(); }
+            }
+            return all;
+        }
 
         public bool Find()
         {
+            var pin = Pinned;
+            if (pin != IntPtr.Zero && Handle != pin && Native.IsWindow(pin)) Handle = pin;
             if (Handle == IntPtr.Zero || !Native.IsWindow(Handle))
             {
                 Handle = IntPtr.Zero;
-
-                foreach (var p in Process.GetProcessesByName("RobloxPlayerBeta").Concat(Process.GetProcessesByName("Windows10Universal")))
+                if (NoFallback && pin != IntPtr.Zero) return false;
+                var taken = Taken;
+                foreach (var h in All())
                 {
-                    if (p.MainWindowHandle == IntPtr.Zero) continue;
-                    if (p.ProcessName == "Windows10Universal" && p.MainWindowTitle != "Roblox") continue;
-                    Handle = p.MainWindowHandle;
+                    if (Array.IndexOf(taken, h) >= 0) continue;
+                    Handle = h;
                     break;
                 }
                 if (Handle == IntPtr.Zero) return false;
@@ -182,6 +284,13 @@ namespace IdleMafiaBot
         public bool Minimized { get { return Handle != IntPtr.Zero && Native.IsIconic(Handle); } }
 
         public Frame Capture()
+        {
+            var f = CaptureNow();
+            f.Source = Handle;
+            return f;
+        }
+
+        Frame CaptureNow()
         {
 
             if (Handle == IntPtr.Zero || !Native.IsWindow(Handle)) throw new WindowChangedException("Roblox was closed");
@@ -255,7 +364,7 @@ namespace IdleMafiaBot
         {
             var bmp = new Bitmap(Math.Max(1, Width), Math.Max(1, Height), PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(bmp)) g.Clear(Color.White);
-            return new Frame(bmp);
+            return new Frame(bmp, true);
         }
 
         Frame Printed(out bool ok)
@@ -264,13 +373,19 @@ namespace IdleMafiaBot
             var bmp = new Bitmap(Math.Max(1, Width), Math.Max(1, Height), PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(bmp))
             {
-                IntPtr dc = g.GetHdc();
+
+                IntPtr dc;
+                try { dc = g.GetHdc(); }
+                catch (ArgumentException) { ok = false; return new Frame(bmp, true); }
+                catch (System.Runtime.InteropServices.ExternalException) { ok = false; return new Frame(bmp, true); }
                 ok = Native.PrintWindow(Handle, dc, 3);
                 g.ReleaseHdc(dc);
                 if (TestWhite) g.Clear(Color.White);
             }
-            return new Frame(bmp);
+            return new Frame(bmp, true);
         }
+
+        public static string OtherWindow() { return null; }
 
         public bool InSight() { return InSight(false); }
 
@@ -283,7 +398,7 @@ namespace IdleMafiaBot
                 {
                     var p = new Native.POINT { X = Width * (2 * i + 1) / 8, Y = Height * (2 * j + 1) / 6 };
                     if (!Native.ClientToScreen(Handle, ref p)) return false;
-                    IntPtr at = Native.WindowFromPoint(p);
+                    IntPtr at = ReadOverlay.Below(Native.WindowFromPoint(p));
                     if (at == IntPtr.Zero || Native.GetAncestor(at, 2) != root) return false;
                 }
             return !Overlapped(root, strict);
@@ -291,20 +406,77 @@ namespace IdleMafiaBot
 
         bool Overlapped(IntPtr root, bool strict)
         {
+            bool overlay;
+            var w = Over(root, strict, false, out overlay);
+            if (w == IntPtr.Zero) return false;
+            if (w != NoPlace) NoteCover(w, overlay);
+            return true;
+        }
+
+        static readonly IntPtr NoPlace = new IntPtr(-1);
+
+        IntPtr Over(IntPtr root, bool strict, bool overlaysOnly, out bool overlay)
+        {
+            overlay = false;
             var p = new Native.POINT();
-            if (!Native.ClientToScreen(Handle, ref p)) return true;
+            if (!Native.ClientToScreen(Handle, ref p)) return overlaysOnly ? IntPtr.Zero : NoPlace;
             int l = p.X, t = p.Y, r = p.X + Width, b = p.Y + Height;
             int n = 0;
+            uint own = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
             for (IntPtr w = Native.GetWindow(root, 3); w != IntPtr.Zero && n < 2000; w = Native.GetWindow(w, 3), n++)
             {
                 if (!Native.IsWindowVisible(w) || Native.IsIconic(w) || Native.Cloaked(w)) continue;
+
+                if (ReadOverlay.Mine(w)) continue;
                 int ex = Native.GetWindowLong(w, -20);
-                if (!strict && (ex & 0x80020) == 0x80020) continue;
+                bool see = (ex & 0x80020) == 0x80020;
+                if (!strict && see) continue;
+                if (overlaysOnly)
+                {
+                    if (!see) continue;
+                    uint pid;
+                    Native.GetWindowThreadProcessId(w, out pid);
+                    if (pid == own) continue;
+                }
                 Native.RECT o;
                 if (!Native.DrawnRect(w, out o) || o.Right <= o.Left || o.Bottom <= o.Top) continue;
-                if (o.Left < r && o.Right > l && o.Top < b && o.Bottom > t) return true;
+                if (o.Left < r && o.Right > l && o.Top < b && o.Bottom > t)
+                {
+                    overlay = see;
+                    return w;
+                }
             }
-            return false;
+            return IntPtr.Zero;
+        }
+
+        public string OverlayNow()
+        {
+            if (Handle == IntPtr.Zero || !Native.IsWindow(Handle) || Native.IsIconic(Handle) || Width < 50 || Height < 50) return null;
+            bool overlay;
+            var w = Over(Native.GetAncestor(Handle, 2), true, true, out overlay);
+            return w == IntPtr.Zero ? null : CoverName(w, true);
+        }
+
+        public static volatile string CoveredBy;
+
+        uint coverPid;
+        string coverName;
+
+        void NoteCover(IntPtr w, bool overlay) { CoveredBy = CoverName(w, overlay); }
+
+        string CoverName(IntPtr w, bool overlay)
+        {
+            uint pid;
+            Native.GetWindowThreadProcessId(w, out pid);
+            if (coverName == null || pid != coverPid)
+            {
+                coverPid = pid;
+                try { using (var p = System.Diagnostics.Process.GetProcessById((int)pid)) coverName = p.ProcessName; }
+                catch (Exception) { coverName = "Another program"; }
+            }
+
+            return string.Equals(coverName, "explorer", StringComparison.OrdinalIgnoreCase) ? "A Windows window (the taskbar, Start or File Explorer)"
+                 : overlay ? coverName + "'s overlay" : coverName;
         }
 
         Frame FromScreen()
@@ -314,17 +486,22 @@ namespace IdleMafiaBot
             Bitmap bmp = null;
             try
             {
-                bool clear = InSight(true);
+
+                bool clear = InSight(false);
                 bmp = new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
                 using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(p.X, p.Y, 0, 0, new Size(Width, Height));
-                if (!clear || !InSight(true)) bmp.Tag = Frame.NotSendable;
-                return new Frame(bmp);
+                if (!clear || !InSight(false)) bmp.Tag = Frame.NotSendable;
+                else CoveredBy = null;
+                return new Frame(bmp, true);
             }
             catch (Exception) { if (bmp != null) bmp.Dispose(); return null; }
         }
 
+        public static void NoteUser() { userSeen = Native.Now; }
+
         public bool UserActiveWithin(int ms)
         {
+            if (userSeen != 0 && unchecked(Native.Now - userSeen) < (uint)ms) return true;
             uint last = Native.LastInputTick();
 
             bool ours = lastBotInput != 0 && unchecked((int)(last - lastBotInput)) <= 400;
@@ -348,6 +525,17 @@ namespace IdleMafiaBot
             if (!ok) return false;
             Thread.Sleep(250);
             return true;
+        }
+
+        public bool Front()
+        {
+            if (Handle == IntPtr.Zero || Minimized) return false;
+            if (IsForeground) return true;
+            lastBotInput = Native.Now;
+            returnTo = Native.GetForegroundWindow();
+            bool ok = Activate(Handle);
+            lastBotInput = Native.Now;
+            return ok;
         }
 
         public void EndAct(bool giveFocusBack, bool park = true)
@@ -383,6 +571,7 @@ namespace IdleMafiaBot
             if (!Native.IsWindow(h) || Native.IsIconic(h)) return false;
             IntPtr fg = Native.GetForegroundWindow();
             if (fg == h) return true;
+
             uint fgThread = Native.GetWindowThreadProcessId(fg, IntPtr.Zero);
             uint me = Native.GetCurrentThreadId();
             Native.AttachThreadInput(me, fgThread, true);
@@ -411,7 +600,8 @@ namespace IdleMafiaBot
 
         void CheckSpot(Native.POINT p)
         {
-            IntPtr at = Native.WindowFromPoint(p);
+            Taskbar.StayAside();
+            IntPtr at = ReadOverlay.Below(Native.WindowFromPoint(p));
 
             if (at != IntPtr.Zero && Native.GetAncestor(at, 2) == Native.GetAncestor(Handle, 2)) return;
             var title = new System.Text.StringBuilder(80);
@@ -421,15 +611,50 @@ namespace IdleMafiaBot
                 Native.GetClassName(Native.GetAncestor(at, 2), title, title.Capacity);
                 string cls = title.ToString();
                 if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd")
+                {
+                    if (Taskbar.Aside(Native.GetAncestor(at, 2)))
+                    {
+                        at = ReadOverlay.Below(Native.WindowFromPoint(p));
+                        if (at != IntPtr.Zero && Native.GetAncestor(at, 2) == Native.GetAncestor(Handle, 2)) return;
+                    }
                     throw new WindowChangedException("the bottom of the Roblox window is behind the taskbar - maximize Roblox or move it up");
+                }
                 title.Clear();
                 Native.GetWindowText(Native.GetAncestor(at, 2), title, title.Capacity);
+
+                if (title.Length == 0)
+                {
+                    uint pid;
+                    Native.GetWindowThreadProcessId(Native.GetAncestor(at, 2), out pid);
+                    try { using (var pr = System.Diagnostics.Process.GetProcessById((int)pid)) title.Append(pr.ProcessName); }
+                    catch (Exception) { }
+                }
             }
             throw new WindowChangedException("another window" + (title.Length > 0 ? " (\"" + title + "\")" : "") + " covers the game where it has to click");
         }
 
+        void PutCursor(Native.POINT p)
+        {
+            Native.SetCursorPos(p.X, p.Y);
+            Native.POINT c;
+            if (Native.GetCursorPos(out c) && c.X == p.X && c.Y == p.Y) return;
+            string spot = p.X + "," + p.Y;
+            if (Native.MonitorFromPoint(p, 0) == IntPtr.Zero)
+                throw new WindowChangedException("part of the Roblox window is off the screen (" + spot + " lies past its edge) - maximize Roblox or press F11 in it");
+            for (int i = 0; i < 6; i++)
+            {
+                if (i == 3) Native.ClipCursor(IntPtr.Zero);
+                Thread.Sleep(250);
+                lastBotInput = Native.Now;
+                Native.SetCursorPos(p.X, p.Y);
+                if (Native.GetCursorPos(out c) && Math.Abs(c.X - p.X) <= 3 && Math.Abs(c.Y - p.Y) <= 3) return;
+            }
+            throw new WindowChangedException("the mouse didn't go to " + spot + " on the screen (it stayed at " + c.X + "," + c.Y + ")");
+        }
+
         Native.POINT MoveTo(int x, int y)
         {
+            RemoteTap.Check();
             var p = ToScreen(x, y);
             if (!IsForeground)
             {
@@ -439,10 +664,7 @@ namespace IdleMafiaBot
                 Thread.Sleep(200);
             }
             CheckSpot(p);
-            Native.SetCursorPos(p.X, p.Y);
-            Native.POINT c;
-            if (!Native.GetCursorPos(out c) || c.X != p.X || c.Y != p.Y)
-                throw new WindowChangedException("part of the Roblox window is off the screen");
+            PutCursor(p);
             Thread.Sleep(25);
 
             Native.mouse_event(Native.MOUSE_MOVE, 1, 0, 0, UIntPtr.Zero);
@@ -468,6 +690,7 @@ namespace IdleMafiaBot
             Native.mouse_event(Native.MOUSE_LUP, 0, 0, 0, UIntPtr.Zero);
             lastBotInput = Native.Now;
             LastInput = DateTime.UtcNow;
+            ReadTrace.Press(Handle, x, y, Width, Height);
             Thread.Sleep(60);
             Park();
         }
@@ -500,12 +723,15 @@ namespace IdleMafiaBot
             Native.mouse_event(Native.MOUSE_LUP, 0, 0, 0, UIntPtr.Zero);
             lastBotInput = Native.Now;
             LastInput = DateTime.UtcNow;
+            ReadTrace.Press(Handle, x, y, Width, Height);
             Thread.Sleep(60);
             Park();
         }
 
         public void TypeKeys(string keys)
         {
+
+            IntPtr layout = Native.GetKeyboardLayout(Native.GetWindowThreadProcessId(Handle, IntPtr.Zero));
             foreach (char ch in keys ?? "")
             {
                 if (!IsForeground) throw new WindowChangedException("another window took the keyboard");
@@ -513,10 +739,20 @@ namespace IdleMafiaBot
                 byte vk = ch == (char)8 ? (byte)0x08 : ch == (char)13 ? (byte)0x0D : ch == ' ' ? (byte)0x20
                         : char.IsLetterOrDigit(ch) && ch < 128 ? (byte)char.ToUpperInvariant(ch) : (byte)0;
                 if (vk == 0) continue;
+                bool shift = false;
+                if (vk >= 0x30 && vk <= 0x5A)
+                {
+
+                    short k = Native.VkKeyScanEx(char.ToLowerInvariant(ch), layout);
+                    if (k != -1 && (k & 0xFF) != 0xFF && ((k >> 8) & 6) == 0) { vk = (byte)(k & 0xFF); shift = ((k >> 8) & 1) != 0; }
+                }
                 byte sc = (byte)Native.MapVirtualKey(vk, 0);
+                byte ssc = (byte)Native.MapVirtualKey(0x10, 0);
+                if (shift) { Native.keybd_event(0x10, ssc, 0, UIntPtr.Zero); Thread.Sleep(20); }
                 Native.keybd_event(vk, sc, 0, UIntPtr.Zero);
                 Thread.Sleep(30);
                 Native.keybd_event(vk, sc, 2, UIntPtr.Zero);
+                if (shift) { Thread.Sleep(20); Native.keybd_event(0x10, ssc, 2, UIntPtr.Zero); }
                 lastBotInput = Native.Now;
                 LastInput = DateTime.UtcNow;
                 Thread.Sleep(50);
@@ -543,6 +779,29 @@ namespace IdleMafiaBot
         }
 
         public void Hover(int x, int y) { StillOn(MoveTo(x, y)); }
+
+        public void LeaveToPark()
+        {
+            if (Handle == IntPtr.Zero || !Native.IsWindow(Handle) || Native.IsIconic(Handle)) return;
+            Native.POINT from;
+            if (!Native.GetCursorPos(out from)) return;
+            var end = ToScreen(ParkAt.X, ParkAt.Y);
+            CheckSpot(end);
+            Native.POINT at = from;
+            for (int i = 1; i <= 10; i++)
+            {
+                Native.POINT c;
+                if (!Native.GetCursorPos(out c) || Math.Abs(c.X - at.X) > 3 || Math.Abs(c.Y - at.Y) > 3) throw new UserBusyException();
+                at = new Native.POINT { X = from.X + (end.X - from.X) * i / 10, Y = from.Y + (end.Y - from.Y) * i / 10 };
+                Native.SetCursorPos(at.X, at.Y);
+                Native.mouse_event(Native.MOUSE_MOVE, 1, 0, 0, UIntPtr.Zero);
+                Thread.Sleep(10);
+                Native.mouse_event(Native.MOUSE_MOVE, -1, 0, 0, UIntPtr.Zero);
+                lastBotInput = Native.Now;
+                Thread.Sleep(25);
+            }
+            lastBotInput = Native.Now;
+        }
 
         public void SweepFromTop()
         {
@@ -592,7 +851,7 @@ namespace IdleMafiaBot
 
         bool RobloxAt(Native.POINT p)
         {
-            IntPtr at = Native.WindowFromPoint(p);
+            IntPtr at = ReadOverlay.Below(Native.WindowFromPoint(p));
             if (at == IntPtr.Zero) return false;
             if (Native.GetAncestor(at, 2) == Native.GetAncestor(Handle, 2)) return true;
             uint mine, theirs;
@@ -615,6 +874,7 @@ namespace IdleMafiaBot
                 LastInput = DateTime.UtcNow;
                 Thread.Sleep(12);
             }
+            ReadTrace.Press(Handle, x, y, Width, Height, notches > 0 ? "scroll up" : "scroll down");
             Thread.Sleep(350);
             Park();
         }

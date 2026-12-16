@@ -26,8 +26,14 @@ namespace IdleMafiaBot
         public OcrLine Next;
         public OcrLine Ready;
         public int ReadyStage = -1;
+        public List<KeyValuePair<int, OcrLine>> Readies = new List<KeyValuePair<int, OcrLine>>();
+        public int NextStage = -1;
+        public int LockedLevel = -1;
+        public OcrLine Locked;
+        public int ListTop = -1;
         public int ListFirst = -1, ListLast = -1;
         public System.Drawing.Point ListAt;
+        public string ListSig = "";
         public string Said = "";
         public int YourStamina = -1, YourStaminaMax = -1;
         public int YourHealth = -1, YourHealthMax = -1;
@@ -39,15 +45,24 @@ namespace IdleMafiaBot
         static readonly Regex StageTitleRx = new Regex(@"^\s*STAGE\s*([0-9IlOoS|]{1,3})\s*$", RegexOptions.IgnoreCase);
 
         static readonly Regex StageTitleLooseRx = new Regex(@"^\s*[S5$][^\s\d]{2,6}\s*([0-9]{1,3})\s*$", RegexOptions.IgnoreCase);
-        static readonly Regex StageAttackRx = new Regex(@"^\s*ATTACK\s*\(?\s*[1Il|]\s*STAMINA\s*\)?\s*$", RegexOptions.IgnoreCase);
+        static readonly Regex StageAttackRx = new Regex(@"^\s*ATTACK\s*\(?\s*[1Il|Oo0]\s*STAMINA\s*\)?\s*$", RegexOptions.IgnoreCase);
+
+        static readonly Regex StageAttackTopRx = new Regex(@"^\s*ATTACK\s*\(?\s*[1Il|Oo0]\s*$", RegexOptions.IgnoreCase);
+        static readonly Regex StageAttackLowRx = new Regex(@"^\s*STAMINA\s*\)?\s*$", RegexOptions.IgnoreCase);
         static readonly Regex StageHealthRx = new Regex(@"^\s*([0-9Oo][0-9Oo,.]*)\s*[/|Il]?\s*([0-9Oo][0-9Oo,.]*)\s*$");
         static readonly Regex StageDamageRx = new Regex(@"([0-9][0-9,.]*)\s*DAMAGE", RegexOptions.IgnoreCase);
         static readonly Regex StageHighestRx = new Regex(@"HIGHEST\s*STA[GC]E\s*([0-9IlOo]{1,3})", RegexOptions.IgnoreCase);
+
+        static readonly Regex StageHeadRx = new Regex(@"HIGHEST\s*STA[GC]E", RegexOptions.IgnoreCase);
+
+        static readonly Regex StageRowRx = new Regex(@"^\s*ST[A4][GC6]E\s*([0-9IlOoS|]{1,3})\s*$", RegexOptions.IgnoreCase);
+        static readonly Regex StagesWordRx = new Regex(@"^\s*ST[A4][GC6]ES\s*$", RegexOptions.IgnoreCase);
         static readonly Regex StageResetRx = new Regex(@"RESETS\s*IN\s*([0-9]{1,2})\s*:\s*([0-9]{2})\s*:\s*([0-9]{2})", RegexOptions.IgnoreCase);
         static readonly Regex StageTokensRx = new Regex(@"([0-9OoIl][0-9OoIl,]*)\s*BOSS\s*TOKENS", RegexOptions.IgnoreCase);
         static readonly Regex YourStaminaRx = new Regex(@"^\s*([0-9Oo]{1,4})\s*[/|Il]?\s*([0-9Oo]{1,4})\s*STAMINA\s*$", RegexOptions.IgnoreCase);
         static readonly Regex YourHealthRx = new Regex(@"^\s*([0-9Oo][0-9Oo,.]{0,6})\s*[/|Il]?\s*([0-9Oo][0-9Oo,.]{0,6})\s*HEA[LIl1|]TH\s*$", RegexOptions.IgnoreCase);
         static readonly Regex StageLevelRx = new Regex(@"LEVEL\s*([0-9IlOo]{2,3})\b", RegexOptions.IgnoreCase);
+        static readonly Regex StageRowLevelRx = new Regex(@"^\s*LEVEL\s*([0-9IlOo]{1,3})\s*$", RegexOptions.IgnoreCase);
 
         public BossStage ReadBossStage(Frame f)
         {
@@ -86,6 +101,16 @@ namespace IdleMafiaBot
                 }
             }
 
+            if (st != null && st.Locked != null)
+            {
+                var b = st.Locked.Box;
+                int top = st.ListTop >= 0 ? st.ListTop : area.Top;
+                var spot = Rectangle.Intersect(Rectangle.FromLTRB(b.X - 2 * b.Height, top, b.Right + 2 * b.Height, b.Bottom), area);
+                if (spot.Width > 10 && spot.Height > b.Height + 2)
+                    foreach (var t in new[] { Tuple.Create(s + 1, Prep.None), Tuple.Create(s + 1, Prep.WhiteText) })
+                        NoteLocked(st, Ocr.Read(f, spot, t.Item1, t.Item2));
+            }
+
             if (st != null && st.HealthMax < 0 && st.DefenseLine != null)
             {
                 var d = st.DefenseLine;
@@ -96,6 +121,20 @@ namespace IdleMafiaBot
                     {
                         var hit = Ocr.Read(f, spot, t.Item1, t.Item2).FirstOrDefault(l => StageHealthRx.IsMatch(l.Text));
                         if (hit != null && StageHealth(hit.Text, st)) break;
+                    }
+            }
+
+            if (st != null && st.Stage > 0 && st.Attack == null && !st.Cooldown && !st.Cleared && !st.DefeatedToday && st.NeedLevel < 0)
+            {
+                var spot = Rectangle.Intersect(Rectangle.FromLTRB(area.Left, area.Top + area.Height * 40 / 100, area.Left + (int)(area.Width * 0.70), area.Top + area.Height * 90 / 100), area);
+                if (spot.Width > 10 && spot.Height > 10)
+                    foreach (var t in new[] { Tuple.Create(s + 1, Prep.None), Tuple.Create(Math.Min(4, s + 2), Prep.None) }.Distinct())
+                    {
+                        var again = Ocr.Read(f, spot, t.Item1, t.Item2);
+
+                        if (again.Any(l => Parse.Has(l.Text, "REQUIRE") || Parse.Has(l.Text, "COOLDOWN") || Parse.Has(l.Text, "DEFEATED TODA"))) break;
+                        var hit = FindStageAttack(again);
+                        if (hit != null) { st.Attack = hit; break; }
                     }
             }
 
@@ -118,6 +157,33 @@ namespace IdleMafiaBot
                 }
             }
             return st;
+        }
+
+        static readonly Regex StageAttackLeadRx = new Regex(@"^\s*ATTACK\s*\(?\s*[1Il|Oo0]\s*STAMINA\s*\)?", RegexOptions.IgnoreCase);
+
+        internal static OcrLine FindStageAttack(List<OcrLine> main)
+        {
+            var whole = main.FirstOrDefault(l => StageAttackRx.IsMatch(l.Text));
+            if (whole != null) return whole;
+
+            foreach (var l in main)
+            {
+                var m = StageAttackLeadRx.Match(l.Text);
+                if (!m.Success || l.Text.Length == 0) continue;
+                string t = l.Text.TrimEnd();
+                int w = Math.Max(1, l.Box.Width * (m.Index + m.Length) / Math.Max(1, t.Length));
+                return new OcrLine { Text = m.Value.Trim(), Box = new Rectangle(l.Box.X, l.Box.Y, Math.Min(l.Box.Width, w), l.Box.Height) };
+            }
+
+            foreach (var top in main.Where(l => StageAttackTopRx.IsMatch(l.Text)))
+            {
+                int th = Math.Max(8, top.Box.Height);
+                var low = main.FirstOrDefault(l => StageAttackLowRx.IsMatch(l.Text) && l.Box.Y >= top.CenterY && l.Box.Y - top.Box.Bottom < th
+                                                   && Math.Abs(l.CenterX - top.CenterX) < 2 * th);
+                if (low == null) continue;
+                return new OcrLine { Text = top.Text.Trim() + " " + low.Text.Trim(), Box = Rectangle.Union(top.Box, low.Box) };
+            }
+            return null;
         }
 
         static bool StageHealth(string text, BossStage st)
@@ -143,9 +209,22 @@ namespace IdleMafiaBot
             if (title != null && int.TryParse(Parse.Digits(StageTitleRx.Match(title.Text).Groups[1].Value), out n)) st.Stage = n;
             st.StagesTab = topRow.Where(l => Parse.Key(l.Text) == "STAGES").OrderBy(l => l.Box.Y).FirstOrDefault();
 
+            if (st.StagesTab == null)
+            {
+                var joined = topRow.FirstOrDefault(l => { string t = l.Text.TrimEnd(); return t.Length > 6 && Parse.Key(t).EndsWith("STAGES") && Parse.Key(t).StartsWith("BOSSES")
+                                                                                         && t.EndsWith("STAGES", StringComparison.OrdinalIgnoreCase); });
+                if (joined != null)
+                {
+                    string t = joined.Text.TrimEnd();
+                    int x = joined.Box.X + joined.Box.Width * (t.Length - 6) / t.Length;
+                    st.StagesTab = new OcrLine { Text = "STAGES", Box = new Rectangle(x, joined.Box.Y, joined.Box.Right - x, joined.Box.Height) };
+                }
+            }
+
             if (st.Stage < 0 && !list) return st.StagesTab != null ? st : null;
-            st.Attack = main.FirstOrDefault(l => StageAttackRx.IsMatch(l.Text));
-            st.Cooldown = main.Any(l => Parse.Has(l.Text, "COOLDOWN"));
+            st.Attack = FindStageAttack(main);
+
+            st.Cooldown = main.Any(l => Parse.Has(l.Text, "COOLDOWN") || Parse.Key(l.Text).StartsWith(Parse.Key("ATTACKING")));
             st.Cleared = lines.Any(l => Parse.Has(l.Text, "ALREADY CLEARED"));
             st.DefeatedToday = main.Any(l => Parse.Has(l.Text, "DEFEATED TODA"));
             var dm = main.Select(l => StageDamageRx.Match(l.Text)).FirstOrDefault(m => m.Success);
@@ -164,7 +243,7 @@ namespace IdleMafiaBot
                 var d = st.DefenseLine;
                 int dh = Math.Max(8, d.Box.Height);
 
-                var name = main.Where(l => l.Box.Bottom <= d.Box.Y && d.Box.Y - l.Box.Bottom < 14 * dh && Math.Abs(l.CenterX - d.CenterX) < 14 * dh
+                var name = main.Where(l => l.Box.Bottom <= d.Box.Y && d.Box.Y - l.Box.Bottom < 20 * dh && Math.Abs(l.CenterX - d.CenterX) < 14 * dh
                                            && Regex.Matches(l.Text, "[a-z]").Count >= 3
                                            && BossNameLike(l.Text))
                                .OrderByDescending(l => l.Box.Bottom).FirstOrDefault();
@@ -180,22 +259,33 @@ namespace IdleMafiaBot
             if (lv != null && int.TryParse(Parse.Digits(lv.Groups[1].Value), out n)) st.NeedLevel = n;
 
             st.Next = lines.FirstOrDefault(l => l.CenterX >= split && Parse.Key(l.Text) == "NEXT");
-            var head = lines.FirstOrDefault(l => l.CenterX >= split && StageHighestRx.IsMatch(l.Text));
+            var head = lines.FirstOrDefault(l => l.CenterX >= split && StageHighestRx.IsMatch(l.Text))
+                       ?? lines.FirstOrDefault(l => l.CenterX >= split && StageHeadRx.IsMatch(l.Text));
             if (head != null) st.ListAt = new System.Drawing.Point(head.CenterX + head.Box.Width / 4, area.Top + (int)(area.Height * 0.62));
 
-            var rows = lines.Where(l => l.CenterX >= split && StageTitleRx.IsMatch(l.Text) && (head == null || l.Box.Y > head.Box.Bottom)).ToList();
-            var nums = rows.Select(l => { int k; return int.TryParse(Parse.Digits(StageTitleRx.Match(l.Text).Groups[1].Value), out k) ? k : -1; }).Where(k => k > 0).ToList();
+            var rows = lines.Where(l => l.CenterX >= split && StageRowRx.IsMatch(l.Text) && !StagesWordRx.IsMatch(l.Text) && (head == null || l.Box.Y > head.Box.Bottom)).ToList();
+            var nums = rows.Select(l => { int k; return int.TryParse(Parse.Digits(StageRowRx.Match(l.Text).Groups[1].Value), out k) ? k : -1; }).Where(k => k > 0).ToList();
             if (nums.Count > 0) { st.ListFirst = nums.Min(); st.ListLast = nums.Max(); }
             st.Ready = lines.Where(l => l.CenterX >= split && Parse.Key(l.Text) == "READY" && (head == null || l.Box.Y > head.Box.Bottom + 2))
                             .OrderBy(l => l.Box.Y).FirstOrDefault();
-            if (st.Ready != null)
-            {
 
-                var r = st.Ready;
+            Func<OcrLine, int> rowStage = r =>
+            {
                 var row = rows.Where(l => l.CenterX < r.Box.X && l.Box.Y <= r.CenterY && r.CenterY - l.CenterY < 4 * Math.Max(8, r.Box.Height))
                               .OrderByDescending(l => l.Box.Y).FirstOrDefault();
-                if (row != null && int.TryParse(Parse.Digits(StageTitleRx.Match(row.Text).Groups[1].Value), out n)) st.ReadyStage = n;
-            }
+                int k;
+                return row != null && int.TryParse(Parse.Digits(StageRowRx.Match(row.Text).Groups[1].Value), out k) ? k : -1;
+            };
+            if (st.Ready != null) st.ReadyStage = rowStage(st.Ready);
+
+            st.Readies = lines.Where(l => l.CenterX >= split && Parse.Key(l.Text) == "READY" && (head == null || l.Box.Y > head.Box.Bottom + 2))
+                              .OrderBy(l => l.Box.Y).Select(l => new KeyValuePair<int, OcrLine>(rowStage(l), l)).ToList();
+            if (st.Next != null) st.NextStage = rowStage(st.Next);
+
+            if (head != null) st.ListTop = head.Box.Bottom + 2;
+
+            st.ListSig = string.Join("|", lines.Where(l => l.CenterX >= split && (head == null || l.Box.Y > head.Box.Bottom) && !Parse.Has(l.Text, "RESETS")).OrderBy(l => l.Box.Y).Select(l => l.Text.Trim() + "@" + l.Box.Y / 8));
+            NoteLocked(st, lines.Where(l => l.CenterX >= split));
 
             var ys = main.Where(l => l.CenterX < mid).Select(l => YourStaminaRx.Match(l.Text)).FirstOrDefault(m => m.Success);
             int ya, yb;
@@ -209,6 +299,14 @@ namespace IdleMafiaBot
             return st;
         }
 
+        static void NoteLocked(BossStage st, IEnumerable<OcrLine> lines)
+        {
+            int n;
+            var top = lines.Where(l => StageRowLevelRx.IsMatch(l.Text) && l.Box.Y > st.ListTop).OrderBy(l => l.Box.Y).FirstOrDefault();
+            if (top == null || (st.Locked != null && top.Box.Y >= st.Locked.Box.Y)) return;
+            if (int.TryParse(Parse.Digits(StageRowLevelRx.Match(top.Text).Groups[1].Value), out n) && n > 0) { st.Locked = top; st.LockedLevel = n; }
+        }
+
         internal static bool BossNameLike(string text)
         {
             text = text ?? "";
@@ -220,6 +318,8 @@ namespace IdleMafiaBot
         public void StageNext(BossStage st) { if (st != null && st.Next != null && Parse.Key(st.Next.Text) == "NEXT") Press(st.Next, 1200); }
 
         public void StageReady(BossStage st) { if (st != null && st.Ready != null && Parse.Key(st.Ready.Text) == "READY") Press(st.Ready, 1200); }
+
+        public void StageReady(OcrLine ready) { if (ready != null && Parse.Key(ready.Text) == "READY") Press(ready, 1200); }
 
         public void StagesListScroll(BossStage st, int notches) { if (st != null && !st.ListAt.IsEmpty) Scroll(st.ListAt.X, st.ListAt.Y, notches); }
 

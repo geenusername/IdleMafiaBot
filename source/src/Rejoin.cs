@@ -20,8 +20,11 @@ namespace IdleMafiaBot
         public const int MaxTries = 4, ReconnectTries = 2;
         public static readonly TimeSpan DeadWithin = TimeSpan.FromMinutes(30);
         public const int DeadTabFails = 3;
+        public static readonly TimeSpan DeadBarsFor = TimeSpan.FromMinutes(10);
 
         public const int KeepAliveMinutes = 15;
+
+        public bool InTurns;
 
         Phase phase;
         DateTime at, next = DateTime.MinValue, since = DateTime.MinValue, lastGood = DateTime.MinValue;
@@ -31,7 +34,11 @@ namespace IdleMafiaBot
         int tries;
         bool windowUp;
         bool mayRelaunch;
+        bool alone;
+        bool kept;
         string held, offStatus;
+
+        public bool LeftToYou { get { return phase == Phase.HandsOff || alone || kept; } }
 
         public string Note;
 
@@ -54,10 +61,12 @@ namespace IdleMafiaBot
         public void Readable(DateTime now)
         {
             windowUp = true;
+            kept = false;
             lastGood = now;
             mayRelaunch = true;
             Status = null;
             held = null;
+            alone = false;
             if (phase == Phase.None) return;
             if (phase == Phase.Dismissed) { Note = "Roblox's window is closed - the game plays on"; teleportOkAt = now; deadSaid = false; }
             else if (phase != Phase.HandsOff)
@@ -65,24 +74,50 @@ namespace IdleMafiaBot
             Reset();
         }
 
-        public Step DeadAfterTeleport(DateTime now, int tabFails, DateTime failsSince, bool rejoinOn)
+        public Step DeadAfterTeleport(DateTime now, int tabFails, DateTime failsSince, bool rejoinOn, DateTime barsSameSince = default(DateTime))
         {
             if (teleportOkAt == DateTime.MinValue || phase != Phase.None || !rejoinOn) return Step.Wait;
             if (now - teleportOkAt > DeadWithin) { teleportOkAt = DateTime.MinValue; return Step.Wait; }
-            if (tabFails < DeadTabFails || failsSince < teleportOkAt) return Step.Wait;
-            if (!deadSaid) Note = "Nothing opened since Roblox's Teleport Failed window (" + tabFails + " tabs in a row) - the game lost its server: leaving it through Roblox's menu, to start it again";
+            bool tabs = tabFails >= DeadTabFails && failsSince >= teleportOkAt;
+
+            bool bars = barsSameSince != DateTime.MinValue && now - (barsSameSince > teleportOkAt ? barsSameSince : teleportOkAt) >= DeadBarsFor;
+            if (!tabs && !bars) return Step.Wait;
+            if (!deadSaid) Note = (tabs ? "Nothing opened since Roblox's Teleport Failed window (" + tabFails + " tabs in a row)"
+                                        : "The bars haven't moved since Roblox's Teleport Failed window (" + Minutes(now - barsSameSince) + ")")
+                                + " - the game lost its server: leaving it through Roblox's menu, to start it again";
             deadSaid = true;
             return Step.MenuLeave;
         }
 
+        public Step BarsStill(DateTime now, bool rejoinOn, DateTime barsSameSince)
+        {
+            if (phase != Phase.None || !rejoinOn || barsSameSince == DateTime.MinValue || now < stillOffUntil) return Step.Wait;
+
+            if (barsSameSince == stillLeft) { stillOffUntil = now + StillOff; stillLeft = DateTime.MinValue; return Step.Wait; }
+            if (now - barsSameSince < DeadBarsFor) return Step.Wait;
+            if (stillPending != barsSameSince) Note = "The bars haven't moved in " + Minutes(now - barsSameSince) + " with one below its max - the game "
+                                                    + "stopped answering: leaving it through Roblox's menu, to start it again";
+            stillPending = barsSameSince;
+            return Step.MenuLeave;
+        }
+
+        DateTime stillPending = DateTime.MinValue;
+        DateTime stillLeft = DateTime.MinValue;
+        DateTime stillOffUntil = DateTime.MinValue;
+        public static readonly TimeSpan StillOff = TimeSpan.FromHours(6);
+
         public Step OnDialog(DateTime now, Game.Disconnect d, bool rejoinOn, bool robloxUsed = false, TimeSpan otherWait = default(TimeSpan))
         {
             windowUp = true;
+            kept = false;
+            alone = false;
             if (phase == Phase.HandsOff) { Status = offStatus; return Step.Wait; }
             if (robloxUsed) return Yours();
             if (phase == Phase.None)
             {
-                if (now - lastGood > OursWithin)
+
+                alone = now - lastGood > (InTurns ? TimeSpan.FromMinutes(60) : OursWithin);
+                if (alone)
                     return d.Teleport ? Hold("Roblox shows its Teleport Failed window - press Ok in Roblox",
                                              "Roblox's Teleport Failed window wasn't the bot's (up before it started, or in another game) - leaving it to you")
                                       : Hold("Roblox shows its Disconnected window - press Reconnect or Leave in Roblox",
@@ -107,6 +142,7 @@ namespace IdleMafiaBot
                 var back = otherSince + otherWait;
                 if (now < back)
                 {
+                    alone = true;
                     string when = back.ToLocalTime().ToString("HH:mm");
                     return Hold("Your account joined the game on another device - the bot rejoins at " + when,
                                 "Your account joined the game on another device - the bot waits " + Minutes(otherWait) + " and rejoins at " + when + " (Settings)");
@@ -115,6 +151,10 @@ namespace IdleMafiaBot
             if (d.Kicked) return Off("Roblox says you were kicked - press Leave, then start the game yourself",
                                      "Not rejoining after a kick - leaving it to you");
             if (SwitchedOff(rejoinOn)) return Hold("Roblox disconnected the game - rejoining is switched off (Settings)", "Rejoining is switched off - leaving it to you");
+
+            string other = RobloxWindow.OtherWindow();
+            if (other != null) return Hold("Roblox opened its own \"" + other + "\" window. Only you can do this Roblox check. Join the game once with this account on a phone or another PC, then restart Roblox here",
+                                           "Roblox opened its own \"" + other + "\" window beside the Disconnected one. Only you can do this Roblox check. Join the game once with this account on a phone or another PC, then restart Roblox here");
 
             if (d.Foreign) return Hold("Roblox shows a window the bot can't read - set Roblox's language to English so it can rejoin by itself",
                                        "Roblox shows a window the bot can't read (not in English) - set Roblox to English so it can rejoin by itself");
@@ -128,19 +168,38 @@ namespace IdleMafiaBot
             held = null;
 
             if (d.Teleport && d.Ok != null) return Step.Dismiss;
+
+            if (InTurns)
+            {
+                if (d.Reconnect != null) return Step.Reconnect;
+                return Hold("Roblox disconnected the game - its window has no Reconnect, so join again yourself",
+                            "Roblox's window has no Reconnect button. With several accounts open the bot doesn't start Roblox again - join again with this account yourself");
+            }
+            if (pressFails >= 3) { pressFails = 0; return Step.MenuLeave; }
             if (d.Reconnect != null && tries < ReconnectTries) return Step.Reconnect;
             if (d.Leave != null) return Step.Leave;
+
+            if (d.Cancel != null) return Step.Leave;
             if (d.Reconnect != null) return Step.Reconnect;
-            return Hold("Roblox disconnected the game - can't read its Reconnect or Leave button", null);
+
+            return Hold("Roblox disconnected the game - can't read its Reconnect or Leave button", "Roblox's Disconnected window is up, but its Reconnect and Leave buttons didn't read - looking again");
         }
 
         public Step OnUnreadable(DateTime now, bool rejoinOn, bool robloxUsed = false)
         {
             windowUp = true;
+            kept = false;
             if (robloxUsed && phase != Phase.None && phase != Phase.HandsOff) Yours();
             if (phase == Phase.None || phase == Phase.Pending) { Status = null; return Step.Wait; }
             if (phase == Phase.HandsOff) return Step.Wait;
             if (SwitchedOff(rejoinOn)) return Step.Wait;
+            if (InTurns)
+            {
+                if ((phase == Phase.Reconnected || phase == Phase.Dismissed) && now - at >= ReconnectWait) Failed(now);
+                if (phase == Phase.Retry) { alone = true; return Hold("Not back in the game after Reconnect - join again with this account yourself",
+                                                                      "Not back in the game after Reconnect. With several accounts open the bot doesn't start Roblox again - join again with this account yourself"); }
+                return Hold("Roblox disconnected the game - reconnecting...", null);
+            }
             switch (phase)
             {
                 case Phase.Reconnected:
@@ -168,6 +227,7 @@ namespace IdleMafiaBot
             if (phase == Phase.None)
             {
                 Status = null;
+                alone = false;
 
                 if (rejoinOn && mayRelaunch && wasUp && !userTouched && !robloxUsed && now - lastGood <= OursWithin)
                 {
@@ -177,17 +237,20 @@ namespace IdleMafiaBot
                     Note = "Roblox closed by itself - starting the game again";
                     return Step.Launch;
                 }
+
+                if (!rejoinOn) kept = true;
                 return Step.Wait;
             }
 
-            if (phase == Phase.Pending || phase == Phase.HandsOff) { Reset(); mayRelaunch = false; return Step.Wait; }
-            if (robloxUsed) { Yours(); Status = null; return Step.Wait; }
-            if (SwitchedOff(rejoinOn)) return Step.Wait;
+            if (phase == Phase.Pending || phase == Phase.HandsOff) { Reset(); mayRelaunch = false; kept = true; return Step.Wait; }
+            if (robloxUsed) { Yours(); Status = null; kept = true; return Step.Wait; }
+            if (SwitchedOff(rejoinOn)) { kept = true; return Step.Wait; }
 
             if (wasUp && userTouched && phase != Phase.Launched && (phase != Phase.Left || now - at > LeaveWait))
             {
                 Reset();
                 mayRelaunch = false;
+                kept = true;
                 Note = "Roblox was closed while you were at the PC - the bot won't start it again";
                 return Step.Wait;
             }
@@ -212,11 +275,24 @@ namespace IdleMafiaBot
         {
             if (step == Step.Wait) return;
             if (step != Step.Launch || phase != Phase.Left) tries++;
-            if (step == Step.MenuLeave) teleportOkAt = DateTime.MinValue;
+            pressFails = 0;
+            if (step == Step.MenuLeave) { teleportOkAt = DateTime.MinValue; stillLeft = stillPending; }
             phase = step == Step.Reconnect ? Phase.Reconnected : step == Step.Leave || step == Step.MenuLeave ? Phase.Left : step == Step.Dismiss ? Phase.Dismissed : Phase.Launched;
             at = now;
             held = null;
+            alone = false;
+            kept = false;
             if (since == DateTime.MinValue) since = now;
+        }
+
+        int pressFails;
+
+        public void PressFailed(DateTime now)
+        {
+            tries++;
+            pressFails++;
+            if (since == DateTime.MinValue) since = now;
+            Failed(now);
         }
 
         public void Failed(DateTime now)
@@ -239,15 +315,18 @@ namespace IdleMafiaBot
         {
             phase = Phase.None;
             tries = 0;
+            pressFails = 0;
             next = since = otherSince = DateTime.MinValue;
             Status = null;
             held = null;
+            alone = false;
         }
 
         Step Yours()
         {
             mayRelaunch = false;
             if (phase != Phase.None && phase != Phase.HandsOff) Reset();
+            alone = true;
             return Hold("Roblox disconnected the game - you're using Roblox, so it's left to you", "You're using Roblox - leaving it to you");
         }
 
@@ -278,6 +357,7 @@ namespace IdleMafiaBot
                 phase = Phase.Pending;
                 Note = "Rejoining was switched off - leaving Roblox as it is";
             }
+            alone = true;
             return true;
         }
 

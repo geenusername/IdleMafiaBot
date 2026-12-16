@@ -52,6 +52,7 @@ namespace IdleMafiaBot
             using (var f = Capture()) if (HideChat(f)) ForgetView();
             Dictionary<Tab, int> last = null;
             bool atTop = false;
+            int misses = 0;
             for (int step = 0; step < 16; step++)
             {
                 View v;
@@ -59,7 +60,20 @@ namespace IdleMafiaBot
                 using (var f = Capture())
                 {
                     v = ViewOf(f);
-                    if (v.Problem != null || !v.ReadMenu(f)) return null;
+                    if (v.Problem != null || !v.ReadMenu(f))
+                    {
+
+                        if (++misses > 4)
+                        {
+                            Snapshot("check menu unreadable", 60);
+                            return null;
+                        }
+                        CloseTerritoryToasts();
+                        ForgetView();
+                        Wait(900);
+                        step--;
+                        continue;
+                    }
                     int unread = MenuInSight(f, v);
                     now = v.MenuSignature();
                     if (atTop)

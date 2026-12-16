@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
@@ -16,6 +17,9 @@ namespace IdleMafiaBot
     {
 
         const long PictureBudget = 8L * 1024 * 1024, LogTail = 2L * 1024 * 1024, OldLogTail = 1L * 1024 * 1024;
+#if LINUX
+        const long LinuxTail = 256L * 1024;
+#endif
 
         public static string Write(string appDir, string toDir, string roblox)
         {
@@ -36,6 +40,15 @@ namespace IdleMafiaBot
                     foreach (var file in Directory.GetFiles(appDir, "profile-*.txt").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
                         AddText(z, file, Path.GetFileName(file), 0, skipped, leftOut);
                     AddProblems(z, Path.Combine(appDir, "problems"), skipped, leftOut);
+#if LINUX
+
+                    string up = Path.GetDirectoryName(appDir.TrimEnd('/', '\\'));
+                    if (!string.IsNullOrEmpty(up))
+                    {
+                        AddText(z, Path.Combine(up, "keep.log"), "keep.log", LinuxTail, skipped, leftOut);
+                        AddText(z, Path.Combine(up, "bot.out"), "bot.out", LinuxTail, skipped, leftOut);
+                    }
+#endif
                     using (var w = new StreamWriter(z.CreateEntry("system.txt").Open(), new UTF8Encoding(false)))
                         w.Write(NoUser(SystemText(roblox, skipped, leftOut)));
                 }
@@ -97,8 +110,11 @@ namespace IdleMafiaBot
             var again = new HashSet<string>(older.Where(f => File.GetLastWriteTime(f) >= week && !kinds.Contains(Kind(f)))
                                                  .GroupBy(Kind, StringComparer.OrdinalIgnoreCase).Select(g => g.First()));
             var order = firsts.Concat(again).Concat(files.Except(firsts)).ToList();
+            var firstSet = new HashSet<string>(firsts, StringComparer.OrdinalIgnoreCase);
             long used = 0;
             var over = new List<string>();
+            var barsTodo = new List<Tuple<string, string>>();
+            long inZip = 0;
             int covered = 0;
             foreach (var file in order)
             {
@@ -114,9 +130,25 @@ namespace IdleMafiaBot
                 if (jpg == null) continue;
                 if (used > 0 && used + jpg.Length > PictureBudget) { if (!sent) { over.Add(name); used = PictureBudget; } continue; }
                 used += jpg.Length;
+                inZip += jpg.Length;
                 var e = z.CreateEntry(Path.ChangeExtension(name, ".jpg"), CompressionLevel.NoCompression);
                 Stamp(e, file);
                 using (var dst = e.Open()) dst.Write(jpg, 0, jpg.Length);
+                if (firstSet.Contains(file) || again.Contains(file)) barsTodo.Add(Tuple.Create(file, name));
+            }
+
+            foreach (var t in barsTodo.OrderBy(t => PageKind(t.Item1) ? 0 : 1))
+            {
+                bool whole = PageKind(t.Item1);
+                byte[] bars = null;
+                try { bars = whole ? FullOf(t.Item1) : BarsOf(t.Item1); }
+                catch (Exception) { }
+                if (whole && bars != null && inZip + bars.Length > PictureBudget) { whole = false; bars = null; try { bars = BarsOf(t.Item1); } catch (Exception) { } }
+                if (bars == null || inZip + bars.Length > PictureBudget) continue;
+                inZip += bars.Length;
+                var eb = z.CreateEntry(Path.ChangeExtension(t.Item2, null) + (whole ? ".full.jpg" : ".bars.jpg"), CompressionLevel.NoCompression);
+                Stamp(eb, t.Item1);
+                using (var dst = eb.Open()) dst.Write(bars, 0, bars.Length);
             }
             if (covered > 0) leftOut.Add(covered + " problem pictures taken with another window over Roblox (they could show it)");
             if (over.Count > 0)
@@ -124,6 +156,58 @@ namespace IdleMafiaBot
                 leftOut.Add(over.Count + " older problem pictures (to keep the zip small):");
                 foreach (var n in over.Take(100)) leftOut.Add("  " + n);
                 if (over.Count > 100) leftOut.Add("  and " + (over.Count - 100) + " more");
+            }
+        }
+
+        internal static byte[] BarsOf(string file)
+        {
+            using (var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var b = new Bitmap(fs))
+            {
+                if (b.Width <= 1280) return null;
+                int top = Math.Min(b.Height, (int)Math.Ceiling(0.118 * b.Height)), menu = Math.Min(b.Width, (int)Math.Ceiling(0.3 * b.Height));
+                using (var keep = new Bitmap(b.Width, b.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+                {
+                    using (var g = Graphics.FromImage(keep))
+                    {
+                        g.Clear(Color.FromArgb(26, 26, 28));
+                        g.DrawImage(b, new Rectangle(0, 0, b.Width, top), new Rectangle(0, 0, b.Width, top), GraphicsUnit.Pixel);
+                        g.DrawImage(b, new Rectangle(0, top, menu, b.Height - top), new Rectangle(0, top, menu, b.Height - top), GraphicsUnit.Pixel);
+                    }
+                    return JpegOf(keep, 92L);
+                }
+            }
+        }
+
+        internal static bool PageKind(string file)
+        {
+            string k = Kind(file).ToLowerInvariant();
+            return k.Contains("job") || k.Contains("mastery") || k.Contains("shop");
+        }
+
+        internal static byte[] FullOf(string file)
+        {
+            using (var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var b = new Bitmap(fs))
+            {
+                if (b.Width <= 1280) return null;
+                using (var keep = new Bitmap(b.Width, b.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+                {
+                    using (var g = Graphics.FromImage(keep)) g.DrawImage(b, new Rectangle(0, 0, b.Width, b.Height), new Rectangle(0, 0, b.Width, b.Height), GraphicsUnit.Pixel);
+                    return JpegOf(keep, 88L);
+                }
+            }
+        }
+
+        static byte[] JpegOf(Bitmap bmp, long quality)
+        {
+            var codec = System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == System.Drawing.Imaging.ImageFormat.Jpeg.Guid);
+            using (var ps = new System.Drawing.Imaging.EncoderParameters(1))
+            using (var ms = new MemoryStream())
+            {
+                ps.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                bmp.Save(ms, codec, ps);
+                return ms.ToArray();
             }
         }
 
@@ -227,10 +311,16 @@ namespace IdleMafiaBot
 
         internal static string HideLink(string text)
         {
-            text = System.Text.RegularExpressions.Regex.Replace(text, @"(?m)^([ \t]*(?:DiscordLink|StatsLink|RobloxUsers)[ \t]*=)[ \t]*[^\s][^\r\n]*", "$1(set, left out of this report)");
+            text = System.Text.RegularExpressions.Regex.Replace(text, @"(?m)^([ \t]*(?:DiscordLink|StatsLink|PhoneKey|BoardSecret|RobloxUsers)[ \t]*=)[ \t]*[^\s][^\r\n]*", "$1(set, left out of this report)");
 
             text = System.Text.RegularExpressions.Regex.Replace(text, @"(your Roblox name is )@\S+", "$1(left out)");
             return System.Text.RegularExpressions.Regex.Replace(text, @"https?://\S*webhooks/\S+", "(a webhook link, left out)");
+        }
+
+        public static string ShareSystem(string roblox)
+        {
+            var lines = SystemText(roblox, new List<string>(), new List<string>()).Split('\n').Where(l => !l.StartsWith("Report made", StringComparison.Ordinal));
+            return NoUser(string.Join("\n", lines));
         }
 
         static string SystemText(string roblox, List<string> skipped, List<string> leftOut)
@@ -240,19 +330,29 @@ namespace IdleMafiaBot
             sb.AppendLine("Idle Mafia Bot " + Program.Version);
             sb.AppendLine("Report made:   " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
                 + " (UTC" + (offset < TimeSpan.Zero ? "-" : "+") + offset.ToString(@"hh\:mm") + ", the log's clock)");
+#if MAC
+            sb.AppendLine("macOS:         " + MacVersion());
+#elif LINUX
+            sb.AppendLine("Linux:         " + LinuxVersion());
+#else
             sb.AppendLine("Windows:       " + WindowsVersion());
+#endif
             sb.AppendLine(".NET:          " + Environment.Version + (Environment.Is64BitProcess ? ", 64-bit" : ", 32-bit"));
 
             sb.AppendLine("Memory:        " + Try(() => Native.MemoryText()));
+#if !LINUX
             sb.AppendLine("Monitors (real pixels, Windows scale):");
             var monitors = Monitors();
             for (int i = 0; i < monitors.Count; i++) sb.AppendLine("  " + (i + 1) + ": " + Describe(monitors[i]));
             if (monitors.Count == 0) sb.AppendLine("  none found");
+#endif
             sb.AppendLine("Roblox window: " + roblox);
             string ocr = Ocr.Check();
             sb.AppendLine("Text recognition (OCR): " + (ocr == null ? Ocr.Language : "not usable - " + ocr));
+#if !LINUX
             sb.AppendLine("  installed on this PC: " + Try(() => string.Join(", ", Windows.Media.Ocr.OcrEngine.AvailableRecognizerLanguages.Select(l => l.LanguageTag))));
             sb.AppendLine("  Windows languages: " + Try(() => string.Join(", ", Windows.System.UserProfile.GlobalizationPreferences.Languages)));
+#endif
             foreach (var s in skipped) sb.AppendLine("Couldn't add " + s);
             if (leftOut.Count > 0) sb.AppendLine("Left out of this zip:");
             foreach (var s in leftOut) sb.AppendLine("  " + s);
@@ -265,6 +365,42 @@ namespace IdleMafiaBot
             catch (Exception e) { return "? (" + e.Message + ")"; }
         }
 
+#if LINUX
+#if MAC
+
+        static string MacVersion()
+        {
+            string v = "?", arch = "?";
+            try { v = Native.Run("/usr/bin/sw_vers", "-productVersion").Trim(); } catch (Exception) { }
+            try { arch = Native.Run("/usr/bin/uname", "-m").Trim(); } catch (Exception) { }
+            return v + " (" + arch + ")";
+        }
+#endif
+
+        static string LinuxVersion()
+        {
+            string name = "Linux", kernel = "?";
+            try
+            {
+                var line = File.ReadAllLines("/etc/os-release").FirstOrDefault(l => l.StartsWith("PRETTY_NAME=", StringComparison.Ordinal));
+                if (line != null) name = line.Substring(12).Trim('"');
+            }
+            catch (Exception) { }
+            try { kernel = File.ReadAllText("/proc/sys/kernel/osrelease").Trim(); } catch (Exception) { }
+            return name + " (kernel " + kernel + ")";
+        }
+
+        public static string RobloxWindowInfo(IntPtr pinned = default(IntPtr))
+        {
+            try
+            {
+                var w = new RobloxWindow { Pinned = pinned };
+                if (!w.Find()) return "not found (Roblox isn't open)";
+                return w.Width + "x" + w.Height + (RobloxWindow.CoveredBy != null ? ", under " + RobloxWindow.CoveredBy : "");
+            }
+            catch (Exception e) { return "? (" + e.Message + ")"; }
+        }
+#else
         static string WindowsVersion()
         {
             try
@@ -327,17 +463,27 @@ namespace IdleMafiaBot
             catch (Exception e) { return "? (" + e.Message + ")"; }
         }
 
-        public static string RobloxWindowInfo()
+        public static string RobloxWindowInfo(IntPtr pinned = default(IntPtr))
         {
             try
             {
-                var w = new RobloxWindow();
+                var w = new RobloxWindow { Pinned = pinned };
                 if (!w.Find()) return "not found (Roblox isn't open)";
                 if (w.Minimized) return "minimized";
                 return w.Width + "x" + w.Height + " client area, " + MonitorOf(w.Handle)
-                       + (RobloxWindow.ScreenFirst ? ", read from the screen (Windows gave empty pictures of it)" : "");
+                       + (RobloxWindow.ScreenFirst ? ", read from the screen (Windows gave empty pictures of it)" : "")
+                       + (RobloxWindow.CoveredBy != null ? ", under " + RobloxWindow.CoveredBy + " (no pictures to Discord)" : "")
+                       + "; open: " + string.Join(", ", RobloxWindow.All().Select(ClientRect));
             }
             catch (Exception e) { return "? (" + e.Message + ")"; }
+        }
+
+        static string ClientRect(IntPtr window)
+        {
+            Native.RECT r;
+            var p = new Native.POINT();
+            if (!Native.GetClientRect(window, out r) || !Native.ClientToScreen(window, ref p)) return "?";
+            return (r.Right - r.Left) + "x" + (r.Bottom - r.Top) + " at " + p.X + "," + p.Y;
         }
 
         internal static string MonitorOf(IntPtr window)
@@ -345,5 +491,26 @@ namespace IdleMafiaBot
             int i = Monitors().IndexOf(MonitorFromWindow(window, 2));
             return i >= 0 ? "on monitor " + (i + 1) : "on no monitor";
         }
+
+        internal static int MonitorScale(IntPtr window)
+        {
+            try
+            {
+                uint dx, dy;
+                return GetDpiForMonitor(MonitorFromWindow(window, 2), 0, out dx, out dy) == 0 ? (int)(dx * 100 / 96) : -1;
+            }
+            catch (Exception) { return -1; }
+        }
+
+        internal static string MonitorDevice(IntPtr window)
+        {
+            try
+            {
+                var mi = new MONITORINFOEX { cbSize = Marshal.SizeOf(typeof(MONITORINFOEX)) };
+                return GetMonitorInfo(MonitorFromWindow(window, 2), ref mi) ? mi.Device : null;
+            }
+            catch (Exception) { return null; }
+        }
+#endif
     }
 }

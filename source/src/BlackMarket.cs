@@ -14,6 +14,8 @@ namespace IdleMafiaBot
         public bool ForSale;
         public OcrLine Remove, Each;
         public int Y;
+
+        public bool Animal { get { return Regex.IsMatch(Name ?? "", @"\(\s*[LI1]evel\s*[0-9OIl]+\s*\)?\s*$", RegexOptions.IgnoreCase); } }
         public override string ToString() { return Name + " (" + (Left >= 0 ? Left.ToString() : "?") + " at " + (Price > 0 ? Price.ToString() : "?") + " each)"; }
     }
 
@@ -36,25 +38,32 @@ namespace IdleMafiaBot
         public readonly List<SellRow> Items = new List<SellRow>();
         public string FormItem;
         public int FormCount = -1;
-        public OcrLine All, Button;
+        public bool FormOpen;
+        public OcrLine Quantity, All, Button;
         public Point QuantityAt = Point.Empty, PriceAt = Point.Empty;
         public int PayEach = -1, PayAll = -1, PayFor = -1;
         public int SlotsUsed = -1, Slots = -1;
+        public double FeePct = -1;
         public string ButtonText = "";
     }
 
     sealed partial class Game
     {
         static readonly Regex ListingsRx = new Regex(@"LISTINGS\s*\(\s*([0-9OoIlS]+?)\s*[O0]F\s*([0-9OoIlS]+)\s*\)", RegexOptions.IgnoreCase);
-        static readonly Regex MarketLeftRx = new Regex(@"([0-9][0-9,]*)\s*of\s*([0-9][0-9,]*)\s*l[eo]ft", RegexOptions.IgnoreCase);
-        static readonly Regex ItemRx = new Regex(@"^(.*?[A-Za-z]{2}.*?)\s+[xX×]\s*([0-9][0-9,]*)\s*$");
-        static readonly Regex PayRx = new Regex(@"receive\s+([0-9][0-9,]*)\s+Gold\s+Bars?\s+per\s+item\s+sold\W*([0-9][0-9,]*)\s+Gold\s+Bars?\s+for\s+all\s+([0-9][0-9,]*)", RegexOptions.IgnoreCase);
-        static readonly Regex PayOneRx = new Regex(@"receive\s+([0-9][0-9,]*)\s+Gold\s+Bars?\s+per\s+item\s+sold(?!\W*[0-9][0-9,]*\s+Gold\s+Bars?\s+for\s+all)", RegexOptions.IgnoreCase);
+
+        static readonly Regex MarketLeftRx = new Regex(@"([0-9Il|][0-9Il|,SO]*)\s*[o0][fn]\s*([0-9Il|][0-9Il|,SO]*)\s*l[eo]ft", RegexOptions.IgnoreCase);
+
+        static readonly Regex ItemRx = new Regex(@"^(.*?[A-Za-z]{2}.*?)\s+[xXÃ—]\s*([0-9lI|!][0-9,lI|!Oo]*)\s*$");
+
+        static readonly Regex FeeRx = new Regex(@"Fee\W{0,3}([0-9]{1,2}(?:[.,][0-9]{1,2})?)\s*%", RegexOptions.IgnoreCase);
+
+        static readonly Regex PayRx = new Regex(@"receive\s+([0-9][0-9,]*)\s+[GC]old\s+Bars?\s+per\s+item\s+sold\W*([0-9][0-9,]*)\s+[GC]old\s+Bars?\s+for\s+all\s+([0-9][0-9,]*)", RegexOptions.IgnoreCase);
+        static readonly Regex PayOneRx = new Regex(@"receive\s+([0-9][0-9,]*)\s+[GC]old\s+Bars?\s+per\s+item\s+sold(?!\W*[0-9][0-9,]*\s+[GC]old\s+Bars?\s+for\s+all)", RegexOptions.IgnoreCase);
         static readonly Regex SlotsRx = new Regex(@"([0-9]+)\s*of\s*([0-9]+)\s*shop\s*slots", RegexOptions.IgnoreCase);
 
         internal static Action<string> Trace = null;
 
-        static int Num(string s) { int n; return int.TryParse(Parse.Digits((s ?? "").Replace(",", "")), out n) ? n : -1; }
+        static int Num(string s) { int n; return int.TryParse(Parse.Digits(Regex.Replace(Regex.Replace((s ?? "").Replace(",", ""), "[lI|!]", "1"), "[Oo]", "0")), out n) ? n : -1; }
 
         internal static string TidyItem(string s)
         {
@@ -166,12 +175,19 @@ namespace IdleMafiaBot
 
         internal static int MarketPrice(Frame f, OcrLine each, int h)
         {
+            int n = MarketPrice(f, each, h, false);
+            return n > 0 ? n : MarketPrice(f, each, h, true);
+        }
+
+        static int MarketPrice(Frame f, OcrLine each, int h, bool soft)
+        {
             var band = Rectangle.Intersect(Rectangle.FromLTRB(each.Box.Left - 12 * h, each.Box.Top - h / 2, each.Box.Left - 2, each.Box.Bottom + h / 2), new Rectangle(0, 0, f.Width, f.Height));
             if (band.Width <= 0 || band.Height <= 0) return -1;
             Func<int, int, bool> gold = (x, y) =>
             {
                 var c = f.Pixel(x, y);
-                return Math.Abs(c.R - 212) <= 18 && Math.Abs(c.G - 175) <= 18 && Math.Abs(c.B - 55) <= 22;
+                if (soft) return c.R >= 110 && c.R - c.B >= 55 && c.R > c.G && c.G > c.B;
+                return Math.Abs(c.R - 212) <= 18 && Math.Abs(c.G - 175) <= 18 && Math.Abs(c.B - 55) <= 22 || EventOrange(c);
             };
             var cols = new int[band.Width];
             for (int x = band.Left; x < band.Right; x++)
@@ -224,6 +240,12 @@ namespace IdleMafiaBot
                 foreach (int copies in new[] { 2, 3 })
                     foreach (int zoom in new[] { 3, 4 })
                         if (!sure && add(InkNumber(f, ink, gold, copies, zoom))) sure = true;
+
+            if (!sure && reads.Count < 2)
+            {
+                int n = ReadBesideWord(f, ink, null);
+                if (n > 0 && reads.All(x => x == n)) { reads.Add(n); reads.Add(n); }
+            }
             if (Trace != null) Trace("price ink " + ink + " reads " + string.Join(",", reads));
             var groups = reads.GroupBy(n => n).OrderByDescending(g => g.Count()).ToList();
             if (groups.Count == 0 || groups[0].Count() < 2 || (groups.Count > 1 && groups[1].Count() * 2 >= groups[0].Count())) return -1;
@@ -257,7 +279,19 @@ namespace IdleMafiaBot
             }
         }
 
-        internal sealed class RemoveWindow { public string Name; public OcrLine Remove, Cancel; }
+        internal sealed class RemoveWindow { public string Name, Question; public OcrLine Remove, Cancel; }
+
+        internal static bool NamesItem(RemoveWindow w, string name)
+        {
+            if (w == null) return false;
+            if (w.Name != null && SameItem(w.Name, name)) return true;
+            string kq = Regex.Replace(Parse.Key(w.Question ?? ""), "[^A-Z]", ""), kn = Regex.Replace(Parse.Key(name ?? ""), "[^A-Z]", "");
+            int of = kq.IndexOf("OFYOUR");
+            if (kn.Length < 3 || of < 0) return false;
+            string before = kq.Substring(0, of);
+            if (before.StartsWith("TAKE")) before = before.Substring(4);
+            return before.StartsWith(kn) && before.Length - kn.Length <= 4;
+        }
 
         internal RemoveWindow ReadRemoveWindow(Frame f)
         {
@@ -289,8 +323,11 @@ namespace IdleMafiaBot
             int th = Math.Max(8, title.Box.Height);
             int bottom = w.Remove != null ? w.Remove.Box.Top : title.CenterY + 12 * th;
             int right = title.Box.Left + 30 * th;
-            string q = string.Join(" ", lines.Where(l => l.CenterY > title.Box.Bottom && l.CenterY < bottom && l.Box.Left >= title.Box.Left - 2 * th && l.Box.Right <= right)
+
+            int startsBy = w.Cancel != null ? w.Cancel.Box.Right : int.MaxValue;
+            string q = string.Join(" ", lines.Where(l => l.CenterY > title.Box.Bottom && l.CenterY < bottom && l.Box.Left >= title.Box.Left - 2 * th && l.Box.Right <= right && l.Box.Left < startsBy)
                                              .OrderBy(l => l.CenterY).ThenBy(l => l.CenterX).Select(l => l.Text));
+            w.Question = q;
             var m = Regex.Match(q, @"Take\s+(.+?)\s+out\s+of\s+your", RegexOptions.IgnoreCase);
             if (m.Success) w.Name = m.Groups[1].Value.Trim();
             return w;
@@ -302,6 +339,9 @@ namespace IdleMafiaBot
         {
             var p = new SellPage();
             p.Title = lines.FirstOrDefault(l => Parse.Key(l.Text).StartsWith("YOURTRADABIE"));
+
+            if (p.Title == null)
+                p.Title = lines.FirstOrDefault(l => { string k = Parse.Key(l.Text); return k.Length <= 16 && k.EndsWith("ADABIEITEMS") && !k.Contains("SEII"); });
             p.NewListing = lines.FirstOrDefault(l => Parse.Key(l.Text).StartsWith("NEWIISTING"));
             if (p.Title == null || p.NewListing == null || p.NewListing.Box.Left <= p.Title.Box.Right) return null;
             int h = Math.Max(8, p.Title.Box.Height);
@@ -315,13 +355,17 @@ namespace IdleMafiaBot
                                            && TidyItem(l.Text).Count(char.IsLetter) >= 3)
                                .OrderBy(l => l.CenterY).FirstOrDefault();
                 if (name == null) continue;
-                var row = new SellRow { Line = name, Sell = sell, Name = TidyItem(name.Text) };
-                var m = ItemRx.Match(name.Text);
+
+                string whole = string.Join(" ", new[] { name }.Concat(left.Where(l => l != name && l.Box.Left > name.Box.Right - 2 && l.Box.Right < sell.Box.Left
+                                                                               && Math.Abs(l.CenterY - name.CenterY) <= h / 2 && Parse.Key(l.Text) != "SEII"))
+                                                     .OrderBy(l => l.Box.Left).Select(l => l.Text.Trim()));
+                var row = new SellRow { Line = name, Sell = sell, Name = TidyItem(whole) };
+                var m = ItemRx.Match(whole);
                 if (m.Success) { row.Name = TidyItem(m.Groups[1].Value); row.Count = Num(m.Groups[2].Value); }
                 else
                 {
                     var count = left.FirstOrDefault(l => l.Box.Left > name.Box.Right && l.Box.Right < sell.Box.Left && Math.Abs(l.CenterY - name.CenterY) <= h / 2
-                                                         && Regex.IsMatch(l.Text.Trim(), @"^[xX×]\s*[0-9][0-9,]*$"));
+                                                         && Regex.IsMatch(l.Text.Trim(), @"^[xXÃ—]\s*[0-9][0-9,]*$"));
                     if (count != null) row.Count = Num(count.Text);
                 }
                 p.Items.Add(row);
@@ -346,9 +390,10 @@ namespace IdleMafiaBot
                 p.FormItem = TidyItem(m.Groups[1].Value);
                 p.FormCount = Num(m.Groups[2].Value);
             }
-            var qty = right.FirstOrDefault(l => Parse.Key(l.Text).StartsWith("QUANTIT"));
+            var qty = p.Quantity = right.FirstOrDefault(l => Parse.Key(l.Text).StartsWith("QUANTIT"));
             var price = right.FirstOrDefault(l => Parse.Key(l.Text).StartsWith("PRICEPERITEM"));
             if (qty != null) p.All = right.FirstOrDefault(l => Parse.Key(l.Text) == "AII" && l.CenterY > qty.CenterY && l.CenterY < qty.CenterY + 6 * h);
+            p.FormOpen = qty != null && p.All != null && !right.Any(l => Parse.Key(l.Text).StartsWith("PICKANITEM"));
             if (qty != null && p.All != null)
             {
                 p.QuantityAt = new Point((p.NewListing.Box.Left + p.All.Box.Left) / 2, p.All.CenterY);
@@ -371,6 +416,8 @@ namespace IdleMafiaBot
                 p.Button = right.FirstOrDefault(l => l.Box.Top > view.Box.Bottom && l.CenterY < view.CenterY + 10 * h);
                 if (p.Button != null) p.ButtonText = p.Button.Text.Trim();
             }
+            var fee = right.Select(l => FeeRx.Match(l.Text)).FirstOrDefault(m => m.Success);
+            if (fee != null) p.FeePct = double.Parse(fee.Groups[1].Value.Replace(',', '.'), System.Globalization.CultureInfo.InvariantCulture);
             var slots = right.Select(l => SlotsRx.Match(l.Text)).FirstOrDefault(m => m.Success);
             if (slots != null) { p.SlotsUsed = Num(slots.Groups[1].Value); p.Slots = Num(slots.Groups[2].Value); }
             return p;
@@ -401,6 +448,12 @@ namespace IdleMafiaBot
                     var lines = MarketLines(f);
                     var shop = ReadMyShop(f, lines, prices);
                     if (shop.Seen) return shop;
+
+                    if (lines.Any(l => Parse.Key(l.Text).StartsWith("RECENTACTIVITY") || Parse.Key(l.Text).StartsWith("SOIDTO")))
+                    {
+                        ScrollPage(0.6, 15);
+                        continue;
+                    }
                     var tab = MarketTab(f, lines, "MY SHOP");
                     if (tab != null) { PressMarket(tab, "MY SHOP", 1200); continue; }
                 }
@@ -442,7 +495,15 @@ namespace IdleMafiaBot
                 if (w != null && w.Cancel != null) PressMarket(w.Cancel, "CANCEL", 800);
                 return false;
             }
-            if (w.Name == null || !SameItem(w.Name, l.Name))
+
+            for (int look = 0; look < 3 && !NamesItem(w, l.Name); look++)
+            {
+                Wait(600);
+                RemoveWindow later;
+                using (var f = Capture()) later = ReadRemoveWindow(f);
+                if (later != null && later.Remove != null) w = later;
+            }
+            if (!NamesItem(w, l.Name))
             {
                 log("Black Market: the question asked about \"" + (w.Name ?? "?") + "\", not " + l.Name + " - cancelled");
                 Snapshot("market remove question other item", 60);
@@ -487,7 +548,37 @@ namespace IdleMafiaBot
             return null;
         }
 
+        internal void FormItemAgain(Frame f, SellPage p, string name, bool onlyRow)
+        {
+            if (p == null || p.Quantity == null || (p.FormItem != null && SameItem(p.FormItem, name))) return;
+            int h = Math.Max(8, p.NewListing.Box.Height), s = PageScale(f);
+            var card = Rectangle.Intersect(Rectangle.FromLTRB(p.NewListing.Box.Left - h, p.NewListing.Box.Bottom, PageArea(f).Right, p.Quantity.Box.Top), new Rectangle(0, 0, f.Width, f.Height));
+            if (card.Width > 0 && card.Height > 0)
+                foreach (var t in new[] { Tuple.Create(s + 1, Prep.None), Tuple.Create(s + 1, Prep.Contrast), Tuple.Create(s + 1, Prep.RedText), Tuple.Create(s + 2, Prep.None), Tuple.Create(s + 2, Prep.RedText) })
+                    foreach (var l in Ocr.Read(f, card, t.Item1, t.Item2))
+                    {
+                        var m = ItemRx.Match(l.Text);
+                        string read = TidyItem(m.Success ? m.Groups[1].Value : l.Text);
+                        if (!SameItem(read, name)) continue;
+                        p.FormItem = read;
+                        if (m.Success) p.FormCount = Num(m.Groups[2].Value);
+                        return;
+                    }
+            if (onlyRow && p.FormOpen && p.FormItem == null)
+            {
+                p.FormItem = name;
+                log("Black Market: the listing form's name didn't read - going by the search's only row, " + name);
+                Snapshot("market form name unread", 0, true, false);
+            }
+        }
+
+        static readonly Regex PlusRx = new Regex(@"\+\s*([0-9]+)\s*$");
+
+        static string Plus(string name) { return PlusRx.Match(name ?? "").Groups[1].Value; }
+
         public int KeptSpotMinutes = -1;
+
+        public int LastSellCount = -1;
 
         static readonly Regex KeptSpotRx = new Regex(@"old\s*spot.*?in\s+([0-9]{1,3})\s*m", RegexOptions.IgnoreCase | RegexOptions.Singleline);
 
@@ -499,56 +590,142 @@ namespace IdleMafiaBot
 
         public const string NotTradable = "it isn't among your tradable items";
 
-        public string ListItem(string name, int qty, int price, out int listed)
+        internal static bool SlotsFull(SellPage p)
+        {
+            if (p == null) return false;
+            string k = Parse.Key(p.ButtonText ?? "");
+            if (k.Contains(Parse.Key("SLOTSAREINUSE")) || k.Contains(Parse.Key("SLOTSAREINU"))) return true;
+            return p.Slots > 0 && p.SlotsUsed >= p.Slots && k != "PUTINYOURSHOP";
+        }
+
+        internal static bool ShopClosed(SellPage p) { return p != null && Parse.Key(p.ButtonText ?? "").Contains("OPENYOURSHOP"); }
+
+        public const string ShopClosedWhy = "your shop is closed - open it in the game's Black Market";
+
+        static string SlotsFullWhy(SellPage p)
+        {
+            return "all " + (p.Slots > 0 ? p.Slots + " " : "") + "of your shop slots are in use";
+        }
+
+        public static bool IsSlotsFull(string why) { return why != null && why.StartsWith("all ") && why.EndsWith("of your shop slots are in use"); }
+
+        public const string FewerBackStart = "only ";
+
+        internal static bool FewerThanTaken(int have, int qty)
+        {
+            return have > 0 && qty > 1 && have < qty - Math.Max(2, qty / 10);
+        }
+
+        static string FewerBack(int have, int qty) { return FewerBackStart + have + " of the " + qty + " are in your inventory yet"; }
+
+        public static bool IsFewerBack(string why) { return why != null && why.StartsWith(FewerBackStart) && why.EndsWith("in your inventory yet"); }
+
+        public string ListItem(string name, int qty, int price, out int listed, bool fewerOk = false)
         {
             listed = 0;
             KeptSpotMinutes = -1;
+            LastSellCount = -1;
             var p = OpenSell();
             if (p == null) return "the SELL tab didn't open";
             SellRow row = null;
-            foreach (var word in SearchWords(name))
+
+            Bitmap firstMiss = null;
+            try
             {
-                if (p.SearchAt.IsEmpty) { Snapshot("market search box not found", 60); return "its search box wasn't found"; }
-                Click(p.SearchAt.X, p.SearchAt.Y, 300);
-                Type(new string('\b', (p.SearchText ?? "").Length + 8) + word);
-                for (int look = 0; look < 3 && row == null; look++)
+                for (int go = 0; go < 2 && row == null; go++)
                 {
-                    Wait(look == 0 ? 900 : 700);
-                    using (var f = Capture()) p = ReadSellPage(f) ?? p;
-                    row = p.Items.FirstOrDefault(i => SameItem(i.Name, name));
+                    if (go == 1)
+                    {
+                        using (var f = Capture()) firstMiss = Frame.Marked(f.Bitmap, new Bitmap(f.Bitmap));
+                        OcrLine tab;
+                        using (var f = Capture()) tab = MarketTab(f, MarketLines(f), "MY SHOP");
+                        if (tab != null) PressMarket(tab, "MY SHOP", 1200);
+                        for (int look = 0; look < 4 && tab != null; look++)
+                        {
+                            using (var f = Capture()) if (ReadMyShop(f).Seen) break;
+                            Wait(600);
+                        }
+                        p = OpenSell();
+                        if (p == null) return "the SELL tab didn't open";
+                    }
+                    foreach (var word in SearchWords(name))
+                    {
+                        if (p.SearchAt.IsEmpty) { Snapshot("market search box not found", 60); return "its search box wasn't found"; }
+                        Click(p.SearchAt.X, p.SearchAt.Y, 300);
+                        Type(new string('\b', (p.SearchText ?? "").Length + 8) + word);
+                        for (int look = 0; look < (go == 0 ? 3 : 4) && row == null; look++)
+                        {
+                            Wait(look == 0 ? 900 : go == 0 ? 700 : 1200);
+                            using (var f = Capture()) p = ReadSellPage(f) ?? p;
+
+                            row = p.Items.FirstOrDefault(i => SameItem(i.Name, name) && Plus(i.Name) == Plus(name)) ?? p.Items.FirstOrDefault(i => SameItem(i.Name, name));
+                        }
+                        if (row != null) break;
+                    }
                 }
-                if (row != null) break;
+
+                if (row == null)
+                {
+                    log("Black Market: the SELL tab's search \"" + p.SearchText + "\" showed " + (p.Items.Count == 0 ? "no item" : string.Join(", ", p.Items.Select(i => "\"" + i.Name + "\""))) + ", not " + name);
+                    Snapshot("market item not in sell list", 60, picture: firstMiss);
+                }
             }
-            if (row == null) return NotTradable;
+            finally { if (firstMiss != null) firstMiss.Dispose(); }
+            if (row == null) { LastSellCount = 0; return NotTradable; }
+            LastSellCount = row.Count;
             if (row.Sell == null) return "its SELL didn't read";
+            if (!fewerOk && FewerThanTaken(row.Count, qty)) return FewerBack(row.Count, qty);
+            bool onlyRow = p.Items.Count == 1;
             PressMarket(row.Sell, "SELL", 900);
             int want = -1;
             for (int go = 0; go < 2; go++)
             {
-                using (var f = Capture()) p = ReadSellPage(f);
-                if (p == null || p.FormItem == null || !SameItem(p.FormItem, name)) return "its listing form didn't show it";
+
+                for (int look = 0; look < 4; look++)
+                {
+                    if (look > 0) Wait(700);
+                    using (var f = Capture()) { p = ReadSellPage(f); FormItemAgain(f, p, name, onlyRow && look == 3); }
+                    if (p != null && p.FormItem != null && SameItem(p.FormItem, name)) break;
+                }
+                if (p == null || p.FormItem == null || !SameItem(p.FormItem, name))
+                {
+                    log("Black Market: the listing form for " + name + " shows " + (p == null ? "no page" : p.FormItem == null ? "no item" : "\"" + p.FormItem + "\""));
+                    Snapshot("market form not its item", 60);
+                    return "its listing form didn't show it";
+                }
+
+                if (SlotsFull(p)) return SlotsFullWhy(p);
+                if (ShopClosed(p)) return ShopClosedWhy;
                 if (p.QuantityAt.IsEmpty || p.PriceAt.IsEmpty) return "its listing form didn't read";
 
                 if (want < 0)
                 {
                     int have = p.FormCount > 0 ? p.FormCount : row.Count;
+                    if (have > 0) LastSellCount = have;
+                    if (have <= 0 && qty == 1) have = 1;
                     if (have <= 0) return "how many you have didn't read";
+                    if (!fewerOk && FewerThanTaken(have, qty)) return FewerBack(have, qty);
                     want = Math.Min(qty, have);
                 }
 
                 if (want == p.FormCount && p.All != null) Press(p.All, 500);
                 else { Click(p.QuantityAt.X, p.QuantityAt.Y, 300); Type(new string('\b', 8) + want); }
                 Click(p.PriceAt.X, p.PriceAt.Y, 300);
+
+                if (go == 1) Click(p.PriceAt.X, p.PriceAt.Y, 300);
                 Type(new string('\b', 8) + price + "\r");
                 Wait(700);
                 bool ready;
                 using (var f = Capture())
                 {
                     p = ReadSellPage(f);
+                    FormItemAgain(f, p, name, onlyRow);
 
                     ready = p != null && FormSays(p, name, want, price) && GoldIsh(f, p.Button.Box.Left - p.Button.Box.Height, p.Button.CenterY);
                 }
                 if (ready) break;
+                if (p != null && SlotsFull(p)) return SlotsFullWhy(p);
+                if (ShopClosed(p)) return ShopClosedWhy;
                 if (go == 1)
                 {
                     log("Black Market: the listing form for " + name + " didn't read back right (" + (p == null ? "no form" : "\"" + p.ButtonText + "\", "
@@ -557,19 +734,41 @@ namespace IdleMafiaBot
                     return "its listing form didn't read back right";
                 }
             }
-            PressMarket(p.Button, "PUT IN YOUR SHOP", 1500);
-
-            KeptSpotMinutes = KeptSpot(ReadToast(2500, t => Parse.Has(t, "LISTED")));
-
-            for (int look = 0; look < 8; look++)
+            for (int put = 0; put < 2; put++)
             {
-                Wait(800);
-                using (var f = Capture())
+                PressMarket(p.Button, "PUT IN YOUR SHOP", 1500);
+
+                string listedToast = ReadToast(2500, t => Parse.Has(t, "LISTED"));
+                KeptSpotMinutes = KeptSpot(listedToast);
+
+                for (int look = 0; look < 8; look++)
                 {
-                    var shop = ReadMyShop(f, Prices.Top);
-                    var top = shop.Rows.FirstOrDefault();
-                    if (top != null && SameItem(top.Name, name) && top.Left == want && top.Price == price) { listed = want; return null; }
+                    Wait(800);
+                    using (var f = Capture())
+                    {
+                        var shop = ReadMyShop(f, Prices.Top);
+                        var top = shop.Rows.FirstOrDefault();
+                        if (JustPut(top, name, want, price)) { listed = want; return null; }
+                    }
                 }
+
+                if (put > 0 || (listedToast != null && listedToast.Trim().Length > 0)) break;
+                SellPage still = null;
+                for (int look = 0; look < 2; look++)
+                {
+                    if (look > 0) Wait(1000);
+                    using (var f = Capture())
+                    {
+                        var lines = MarketLines(f);
+                        bool botCheck = Ocr.Read(f, PopupArea(f), PopupScale(f), Prep.None).Any(l => Parse.Key(l.Text).StartsWith("BOTCHECK"));
+                        var q = botCheck ? null : ReadSellPage(lines);
+                        still = q != null && q.Button != null && FormSays(q, name, want, price) && GoldIsh(f, q.Button.Box.Left - q.Button.Box.Height, q.Button.CenterY) ? q : null;
+                    }
+                    if (still == null) break;
+                }
+                if (still == null) break;
+                log("Black Market: PUT IN YOUR SHOP for " + name + " didn't take (its form still stands as it was) - pressed once more");
+                p = still;
             }
 
             bool check;
@@ -585,13 +784,27 @@ namespace IdleMafiaBot
         public bool OnTop(Frame f, string name, int qty, int price)
         {
             var top = ReadMyShop(f, Prices.Top).Rows.FirstOrDefault();
-            return top != null && SameItem(top.Name, name) && top.Left == qty && top.Price == price;
+            return JustPut(top, name, qty, price);
+        }
+
+        internal static bool JustPut(MarketListing r, string name, int qty, int price)
+        {
+            return r != null && SameItem(r.Name, name) && (r.Left == qty || (r.Total == qty && r.Left > 0)) && r.Price == price;
+        }
+
+        internal static bool HoldsPending(MarketListing r, string name, int qty)
+        {
+            if (r == null || !SameItem(r.Name, name) || r.Left <= 0 || qty <= 0) return false;
+            if (r.Left == qty) return true;
+            return r.Total > 0 && r.Left <= r.Total && r.Total <= qty && !FewerThanTaken(r.Total, qty);
         }
 
         internal static bool FormSays(SellPage p, string name, int qty, int price)
         {
             if (p.FormItem == null || !SameItem(p.FormItem, name) || p.Button == null || Parse.Key(p.ButtonText) != "PUTINYOURSHOP") return false;
-            if (p.PayFor != qty || p.PayEach <= 0 || p.PayEach >= price || p.PayEach < price - Math.Max(1, (int)Math.Ceiling(price * 0.07)) - 1) return false;
+
+            double fee = p.FeePct >= 0 && p.FeePct < 60 ? p.FeePct / 100.0 : 0.25;
+            if (p.PayFor != qty || p.PayEach <= 0 || p.PayEach >= price || p.PayEach < price - Math.Max(1, (int)Math.Ceiling(price * fee)) - 1) return false;
             return p.PayAll < 0 || (long)p.PayEach * qty == p.PayAll;
         }
     }

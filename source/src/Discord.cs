@@ -14,7 +14,7 @@ using System.Threading;
 namespace IdleMafiaBot
 {
 
-    enum Ping { Test, Problem, Rarity, Property, Summary, Level, Boss, GlobalBoss }
+    enum Ping { Test, Problem, Rarity, Property, Summary, Level, Boss, GlobalBoss, Shop, Shipment, BigWin, Daily }
 
     sealed class Discord
     {
@@ -26,6 +26,7 @@ namespace IdleMafiaBot
             public Func<byte[]> Shot;
             public int Color;
             public bool Mention;
+            public Action Sent;
         }
 
         sealed class Batch
@@ -38,7 +39,7 @@ namespace IdleMafiaBot
         }
 
         static readonly TimeSpan Gap = TimeSpan.FromMinutes(10);
-        static readonly Ping[] Batched = { Ping.Rarity, Ping.Property, Ping.Boss };
+        static readonly Ping[] Batched = { Ping.Rarity, Ping.Property, Ping.Boss, Ping.BigWin };
 
         public const int Gold = 0xD4AF37, Red = 0xC84B3F, Green = 0x7EBE5A, Purple = 0x8B6ABB;
 
@@ -87,45 +88,74 @@ namespace IdleMafiaBot
             return link != null && Regex.IsMatch(link.Trim(), @"^https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d{5,30}/[A-Za-z0-9_\-]{20,100}/?$");
         }
 
-        string Link { get { return (s.DiscordLink ?? "").Trim(); } }
+        public Settings Pc;
+
+        Settings P { get { return Pc ?? s; } }
+
+        string Link { get { string own = (P.DiscordLink ?? "").Trim(); return own.Length > 0 ? own : License.SignedAlertsLink; } }
 
         public static bool IsUserId(string id) { return id != null && Regex.IsMatch(id.Trim(), @"^\d{17,20}$"); }
 
-        string UserId { get { string id = (s.DiscordUserId ?? "").Trim(); return IsUserId(id) ? id : null; } }
+        string UserId
+        {
+            get
+            {
+                string signed = License.DiscordId;
+                if (IsUserId(signed)) return signed;
+                string id = (P.DiscordUserId ?? "").Trim();
+                return IsUserId(id) ? id : null;
+            }
+        }
 
         public bool On(Ping k)
         {
+
+            if (!License.Pro) return false;
             string link = Link;
             if (!IsLink(link) || Dead(link)) return false;
+            var p = P;
             switch (k)
             {
-                case Ping.Problem: return s.DiscordProblems;
-                case Ping.Rarity: return s.DiscordRarity;
-                case Ping.Property: return s.DiscordProperty;
-                case Ping.Summary: return s.DiscordSummary;
-                case Ping.Level: return s.DiscordLevel;
-                case Ping.Boss: return s.DiscordBoss;
-                case Ping.GlobalBoss: return s.DiscordGlobalBoss;
+                case Ping.Problem: return p.DiscordProblems;
+                case Ping.Rarity: return p.DiscordRarity;
+                case Ping.Property: return p.DiscordProperty;
+                case Ping.Summary: return p.DiscordSummary;
+                case Ping.Level: return p.DiscordLevel;
+                case Ping.Boss: return p.DiscordBoss;
+                case Ping.GlobalBoss: return p.DiscordGlobalBoss;
+                case Ping.Shop: return p.ShopPing;
+                case Ping.Shipment: return p.DiscordShipment;
+                case Ping.BigWin: return p.DiscordBigWin;
+                case Ping.Daily: return p.DiscordDaily;
                 default: return true;
             }
         }
 
         public event Action<Ping, string, string> Moment;
 
-        public void Post(Ping k, string title, string text, Func<byte[]> shot, int color = Gold, bool mention = false)
+        public static event Action<Ping, string, string, string> Any;
+
+        void Raise(Ping k, string title, string text)
+        {
+            var a = Any;
+            if (a != null) try { a(k, title, text, s.Account ?? ""); } catch (Exception) { }
+        }
+
+        public void Post(Ping k, string title, string text, Func<byte[]> shot, int color = Gold, bool mention = false, Action sent = null)
         {
 
-            if (k == Ping.Rarity || k == Ping.Property || k == Ping.Level || k == Ping.Boss || k == Ping.GlobalBoss)
+            if (k == Ping.Rarity || k == Ping.Property || k == Ping.Level || k == Ping.Boss || k == Ping.GlobalBoss || k == Ping.BigWin)
             {
                 var m = Moment;
                 if (m != null) try { m(k, title, text); } catch (Exception) { }
             }
+            if (k != Ping.Problem) Raise(k, title, text);
             if (!On(k)) return;
             var now = DateTime.UtcNow;
             lock (gate)
             {
                 Batch b;
-                if (batches.TryGetValue(k, out b))
+                if (batches.TryGetValue(k, out b) && !closing)
                 {
                     if (b.Lines.Count > 0 || now - b.Last < Gap)
                     {
@@ -137,11 +167,12 @@ namespace IdleMafiaBot
                 }
             }
             byte[] jpg = Take(shot);
-            lock (gate) Enqueue(new Msg { Kind = k, Title = title, Text = text, Jpg = jpg, Color = color, Mention = mention });
+            lock (gate) Enqueue(new Msg { Kind = k, Title = title, Text = text, Jpg = jpg, Color = color, Mention = mention, Sent = sent });
         }
 
         public void Problem(string key, string title, string text, Func<byte[]> shot, bool small = false, int minutes = 60, int color = Red, bool mention = false)
         {
+            Raise(Ping.Problem, title, text);
             if (!On(Ping.Problem)) return;
             var now = DateTime.UtcNow;
             lock (gate)
@@ -156,19 +187,22 @@ namespace IdleMafiaBot
             Post(Ping.Problem, title, text, shot, color, mention);
         }
 
-        public const string StatsLinkHere = "That's your stats link (Stats in our Discord, below). Paste a webhook link of your own channel here.";
+        public const string NeedsProText = "Messages in your own channel need Pro. Your link stays saved.";
+
+        public const string StatsLinkHere = "That's your /link link (Our Discord, right). Paste a webhook link of your own channel here.";
 
         public void Test(string link, Func<byte[]> shot, Action<string> done)
         {
             link = (link ?? "").Trim();
+            if (!License.Pro) { done(NeedsProText); return; }
             if (!IsLink(link)) { done(link.Length == 0 ? "Paste your webhook link first." : "That isn't a Discord webhook link. It starts with https://discord.com/api/webhooks/"); return; }
-            if (link == (s.StatsLink ?? "").Trim()) { done(StatsLinkHere); return; }
+            if (link == (P.StatsLink ?? "").Trim()) { done(StatsLinkHere); return; }
             var t = new Thread(() =>
             {
                 var m = new Msg
                 {
                     Kind = Ping.Test, Link = link, Color = Gold, Jpg = Take(shot), Mention = true,
-                    Title = "✅ Idle Mafia Bot is connected",
+                    Title = "✅ Idle Mafia Macro is connected",
                     Text = "Its messages will show up here. It sends them only to this channel.",
                 };
                 done(Send(m));
@@ -191,6 +225,20 @@ namespace IdleMafiaBot
                 Thread.Sleep(100);
             }
         }
+
+        volatile bool closing;
+
+        public void Close()
+        {
+            lock (gate)
+            {
+                closing = true;
+                if (thread != null) Due(DateTime.UtcNow, true);
+            }
+            wake.Set();
+        }
+
+        internal bool Sending { get { lock (gate) return thread != null; } }
 
         void Enqueue(Msg m)
         {
@@ -241,8 +289,9 @@ namespace IdleMafiaBot
                 Msg m = null;
                 lock (gate)
                 {
-                    if (queue.Count == 0) Due(DateTime.UtcNow, false);
+                    if (queue.Count == 0) Due(DateTime.UtcNow, closing);
                     if (queue.Count > 0) { m = queue.Dequeue(); sending = true; }
+                    else if (closing) { thread = null; return; }
                 }
                 if (m == null) { wake.WaitOne(1000); continue; }
                 try { Send(m); }
@@ -274,6 +323,7 @@ namespace IdleMafiaBot
                         if (deadLink == link) deadLink = null;
                         if (failing) { failing = false; if (m.Kind != Ping.Test) log("Discord: sending works again"); }
                         SetTrouble(link, null);
+                        if (m.Sent != null) try { m.Sent(); } catch (Exception) { }
                         return "";
                     }
                     if (retryMs < 0) break;
@@ -286,7 +336,7 @@ namespace IdleMafiaBot
                     if (!failing) log("Discord: couldn't send \"" + Plain(m.Title) + "\" - " + why);
                     failing = true;
                     SetTrouble(link, Dead(link) ? "Discord turned this link down (deleted, or not copied whole). Paste a new one, or send a test."
-                                                : "The last message didn't go out: " + why.TrimEnd('.') + ". It tries again with the next one.");
+                                                : "The last message didn't go out. " + why.TrimEnd('.') + ". It tries again with the next one.");
                 }
                 return why;
             }
@@ -305,7 +355,8 @@ namespace IdleMafiaBot
                 write("--" + boundary + "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n" + Payload(m) + "\r\n");
                 if (m.Jpg != null)
                 {
-                    write("--" + boundary + "\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"game.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n");
+                    write("--" + boundary + "\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"" + FileName(m.Jpg) + "\"\r\nContent-Type: "
+                        + (IsPng(m.Jpg) ? "image/png" : "image/jpeg") + "\r\n\r\n");
                     body.Write(m.Jpg, 0, m.Jpg.Length);
                     write("\r\n");
                 }
@@ -342,6 +393,7 @@ namespace IdleMafiaBot
                         if (m.Kind != Ping.Test && !Dead(link))
                         {
                             deadLink = link; deadAt = DateTime.UtcNow;
+                            License.LinksDead(link);
                             log("Discord: the webhook link doesn't work any more (deleted in Discord?) - no messages for an hour, or until it's changed or a test goes through");
                         }
                         return "Discord says this link doesn't work (deleted, or not copied whole).";
@@ -360,20 +412,24 @@ namespace IdleMafiaBot
         {
             var sb = new StringBuilder();
             string id = m.Mention ? UserId : null;
-            if (id != null) sb.Append("{\"username\":\"Idle Mafia Bot\",\"content\":\"<@").Append(id).Append(">\",\"allowed_mentions\":{\"users\":[\"").Append(id).Append("\"]},\"embeds\":[{");
-            else sb.Append("{\"username\":\"Idle Mafia Bot\",\"allowed_mentions\":{\"parse\":[]},\"embeds\":[{");
+            if (id != null) sb.Append("{\"username\":\"Idle Mafia Macro\",\"content\":\"<@").Append(id).Append(">\",\"allowed_mentions\":{\"users\":[\"").Append(id).Append("\"]},\"embeds\":[{");
+            else sb.Append("{\"username\":\"Idle Mafia Macro\",\"allowed_mentions\":{\"parse\":[]},\"embeds\":[{");
             sb.Append("\"title\":").Append(Json(Cut(m.Title, 250)));
             if (!string.IsNullOrEmpty(m.Text)) sb.Append(",\"description\":").Append(Json(Cut(m.Text, 3500)));
             sb.Append(",\"color\":").Append(m.Color.ToString(CultureInfo.InvariantCulture));
-            if (m.Jpg != null) sb.Append(",\"image\":{\"url\":\"attachment://game.jpg\"}");
+            if (m.Jpg != null) sb.Append(",\"image\":{\"url\":\"attachment://").Append(FileName(m.Jpg)).Append("\"}");
             string who = (s.Account ?? "").Trim();
-            sb.Append(",\"footer\":{\"text\":").Append(Json("Idle Mafia Bot " + Program.Version + (who.Length > 0 ? " - " + who : ""))).Append("}");
+            sb.Append(",\"footer\":{\"text\":").Append(Json("Idle Mafia Macro " + Program.Version + (who.Length > 0 ? " - " + who : ""))).Append("}");
             sb.Append(",\"timestamp\":\"").Append(DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture)).Append("\"");
             sb.Append("}]");
-            if (m.Jpg != null) sb.Append(",\"attachments\":[{\"id\":0,\"filename\":\"game.jpg\"}]");
+            if (m.Jpg != null) sb.Append(",\"attachments\":[{\"id\":0,\"filename\":\"").Append(FileName(m.Jpg)).Append("\"}]");
             sb.Append("}");
             return sb.ToString();
         }
+
+        static bool IsPng(byte[] b) { return b != null && b.Length > 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47; }
+
+        static string FileName(byte[] b) { return IsPng(b) ? "graph.png" : "game.jpg"; }
 
         static string Json(string t)
         {
@@ -436,12 +492,26 @@ namespace IdleMafiaBot
 
         public static byte[] ShotOfRoblox()
         {
+            string why;
+            return ShotOfRoblox(IntPtr.Zero, out why);
+        }
+
+        public static byte[] ShotOfRoblox(IntPtr pinned, out string why)
+        {
             var before = Native.RealPixels();
             try
             {
-                var w = new RobloxWindow();
-                if (!w.Find() || w.Minimized) return null;
-                using (var f = w.Capture()) return Jpg(f.Bitmap);
+                var w = new RobloxWindow { Pinned = pinned };
+                why = "Roblox isn't open on the PC, so there's nothing to show.";
+                if (!w.Find()) return null;
+                why = "Roblox is minimized on the PC, so there's nothing to show.";
+                if (w.Minimized) return null;
+                using (var f = w.Capture())
+                {
+                    var jpg = Jpg(f.Bitmap);
+                    why = (RobloxWindow.CoveredBy ?? "Another window") + " is over Roblox on the PC, so no picture was sent. It could show something private.";
+                    return jpg;
+                }
             }
             finally { Native.RestorePixels(before); }
         }

@@ -24,6 +24,12 @@ namespace IdleMafiaBot
             }
             return false;
         }
+
+        public bool IsLastWord(string name)
+        {
+            string last = Parse.Key(Regex.Match(name ?? "", @"\S+\s*$").Value);
+            return last.Length >= 3 && (Parse.Key(Title) == last || Parse.Key(TitleAgain) == last);
+        }
         public int Garrison = -1, GarrisonMax = -1, Available = -1;
         public OcrLine StationCrew, StationAll;
         public Point Close = Point.Empty;
@@ -83,11 +89,12 @@ namespace IdleMafiaBot
 
         internal string TerritoryToastDistrict(Frame f, out bool garrisonLost, out Point x) { string by; return TerritoryToastDistrict(f, out garrisonLost, out x, out by); }
 
-        internal string TerritoryToastDistrict(Frame f, out bool garrisonLost, out Point x, out string by)
+        internal string TerritoryToastDistrict(Frame f, out bool garrisonLost, out Point x, out string by) { string text; return TerritoryToastDistrict(f, out garrisonLost, out x, out by, out text); }
+
+        internal string TerritoryToastDistrict(Frame f, out bool garrisonLost, out Point x, out string by, out string text)
         {
             garrisonLost = false;
             by = "";
-            string text;
             x = TerritoryToastX(f, out text);
             if (x.IsEmpty || text == null) return null;
             var m = ToastWhat.Match(text.Trim());
@@ -112,7 +119,7 @@ namespace IdleMafiaBot
                 if (MatchDistrictWhole(string.Join(" ", words.Take(n)), out city, out number, out name)) return true;
 
             words = words.Where(w => !Regex.IsMatch(w, @"^[xX×]$")).ToArray();
-            for (int start = 1; start <= 2 && words.Length - start >= 2; start++)
+            for (int start = 1; start <= 4 && words.Length - start >= 2; start++)
                 for (int n = words.Length - start; n >= 2; n--)
                     if (MatchDistrictWhole(string.Join(" ", words.Skip(start).Take(n)), out city, out number, out name)) return true;
             return false;
@@ -179,27 +186,52 @@ namespace IdleMafiaBot
         static bool TerritoryBarNew(List<OcrLine> lines, Rectangle area, out OcrLine cityBox, out OcrLine districtBox)
         {
             cityBox = districtBox = null;
-            var mine = lines.FirstOrDefault(l => Parse.Key(l.Text) == "MYFAMIIY");
+            var mine = MyFamilyButton(lines);
             if (mine == null) return false;
             int h = Math.Max(8, mine.Box.Height);
             var row = lines.Where(l => Math.Abs(l.CenterY - mine.CenterY) < 2 * h).ToList();
             var first = row.Where(l => l.Box.Right < mine.Box.X).OrderBy(l => l.Box.X).FirstOrDefault();
 
+            var joined = new List<OcrLine>(lines);
+            foreach (var l in lines.Where(l => l.CenterY > area.Y + area.Height / 2))
+            {
+                var under = lines.FirstOrDefault(u => u != l && u.Box.Y > l.Box.Bottom - 2 && u.Box.Y - l.Box.Bottom < h && Math.Abs(u.CenterX - l.CenterX) < 3 * h && !TierWord(u.Text));
+                if (under != null) joined.Add(new OcrLine { Text = l.Text.Trim() + " " + under.Text.Trim(), Box = Rectangle.Union(l.Box, under.Box) });
+            }
+            lines = joined;
+
             if (first == null || Districts.Cities.Any(c => Parse.Key(first.Text).StartsWith(Parse.Key(c)))) return false;
 
             cityBox = lines.Where(l => l.CenterY > area.Y + area.Height / 2 && Districts.Cities.Any(c => View.Distance(Parse.Key(l.Text), Parse.Key(c)) <= 1)
-                                       && lines.Any(t => t != l && Parse.Key(t.Text).StartsWith("TIER") && t.Box.Y >= l.CenterY && t.Box.Y - l.Box.Bottom < 2 * h
+                                       && lines.Any(t => t != l && TierWord(t.Text) && t.Box.Y >= l.CenterY && t.Box.Y - l.Box.Bottom < 2 * h
                                                          && Math.Abs(t.CenterX - l.CenterX) < 3 * h))
                            .OrderByDescending(l => l.CenterY).FirstOrDefault();
+
+            if (cityBox == null)
+                cityBox = lines.Where(l => l.CenterY > area.Y + area.Height * 3 / 4 && l.CenterX < area.X + area.Width / 2 && Districts.Cities.Any(c => View.Distance(Parse.Key(l.Text), Parse.Key(c)) <= 1))
+                               .OrderByDescending(l => l.CenterY).FirstOrDefault();
             if (cityBox == null) return false;
             districtBox = Stacked(row, first, h);
             return true;
         }
 
+        static OcrLine MyFamilyButton(List<OcrLine> lines)
+        {
+            var own = lines.FirstOrDefault(l => Parse.Key(l.Text) == "MYFAMIIY");
+            if (own != null) return own;
+            var run = lines.FirstOrDefault(l => Parse.Key(l.Text).StartsWith("MYFAMIIYYOUR"));
+            if (run == null) return null;
+            string t = run.Text.Trim();
+            int w = run.Box.Width * Math.Min(t.Length, 9) / Math.Max(1, t.Length);
+            return new OcrLine { Text = "MY FAMILY", Box = new Rectangle(run.Box.X, run.Box.Y, Math.Max(10, w), run.Box.Height) };
+        }
+
+        internal static bool TierWord(string text) { return Regex.IsMatch(Parse.Key(text), "^TIE[RQP]"); }
+
         static bool TerritoryBarTyped(List<OcrLine> lines, Rectangle area, out OcrLine cityBox, out OcrLine districtBox)
         {
             cityBox = districtBox = null;
-            var mine = lines.FirstOrDefault(l => Parse.Key(l.Text) == "MYFAMIIY");
+            var mine = MyFamilyButton(lines);
             if (mine == null) return false;
             int h = Math.Max(8, mine.Box.Height);
             var row = lines.Where(l => Math.Abs(l.CenterY - mine.CenterY) < 2 * h).ToList();
@@ -250,7 +282,7 @@ namespace IdleMafiaBot
                 {
                     var lines = Ocr.Read(f, PageArea(f), PageScale(f), Prep.None);
                     if (lines.Any(l => Parse.Has(l.Text, "MATCHING"))) return true;
-                    mine = lines.FirstOrDefault(l => Parse.Key(l.Text) == "MYFAMIIY");
+                    mine = MyFamilyButton(lines);
                     if (mine == null) break;
                     if (MatchingUnder(f, mine)) return true;
                 }
@@ -287,7 +319,7 @@ namespace IdleMafiaBot
             return got;
         }
 
-        static bool FlagGold(Color c) { return c.R > 170 && c.G > 130 && c.G < 200 && c.B < 90 && c.R - c.B > 110; }
+        static bool FlagGold(Color c) { return c.R > 170 && c.G > 130 && c.G < 200 && c.B < 90 && c.R - c.B > 110 || EventOrange(c); }
 
         internal static bool RowFlagged(Frame f, Rectangle row, int limit)
         {
@@ -325,9 +357,17 @@ namespace IdleMafiaBot
         {
             LastDistrictGone = false;
             if (!OpenTab(Tab.Territory)) return false;
+
+            {
+                DistrictWindow open;
+                using (var f = Capture()) open = ReadDistrictWindow(f);
+                if (open != null && (open.Is(name) || open.IsLastWord(name))) return true;
+                if (open != null) { CloseDistrict(open); Wait(500); }
+            }
             OcrLine cityBox, districtBox;
-            if (!SelectCity(city, out cityBox, out districtBox)) return false;
-            if (!MyFamilyOn()) return false;
+
+            if (!SelectCity(city, out cityBox, out districtBox)) return LateDistrict(name);
+            if (!MyFamilyOn()) return LateDistrict(name);
             int h = Math.Max(8, cityBox.Box.Height);
 
             Click(districtBox.CenterX, districtBox.CenterY, 900);
@@ -369,39 +409,46 @@ namespace IdleMafiaBot
             using (var f = Capture()) took = TerritoryBar(f, out nowCity, out nowDistrict) && View.Distance(Parse.Key(NoNumber(Regex.Replace(nowDistrict.Text, @"\s*[Vv]$", ""))), Parse.Key(name)) <= 2;
             if (!took)
             {
-                log("Territory: picking " + name + " in the district list didn't take");
+
+                log("Territory: picking " + name + " in the district list didn't take - looking for it on the map");
                 CloseStrayDistrict();
-                return false;
+                using (var f = Capture())
+                {
+
+                    var still = Ocr.Read(f, PageArea(f), PageScale(f), Prep.None).Where(l => l.Box.Y > districtBox.Box.Bottom && l.Box.X < districtBox.Box.X + 8 * h)
+                                   .Count(l => { int no; string nm; return ListedDistrict(l.Text, city, out no, out nm); });
+                    if (still >= 2) Click(districtBox.CenterX, districtBox.CenterY, 900);
+                }
             }
 
             OcrLine label = null;
-            for (int look = 0; look < 3 && label == null; look++)
-            {
-                if (look > 0) Wait(700);
 
+            for (int look = 0; look < 6 && label == null; look++)
+            {
+                if (look > 0) Wait(900);
                 using (var f = Capture())
                 {
-                    var area = PageArea(f);
-                    int s = PageScale(f);
 
-                    var middle = Rectangle.Intersect(Rectangle.FromLTRB(area.Left + area.Width / 4, districtBox.Box.Bottom + 2 * h, area.Right - area.Width / 4, area.Bottom - area.Height / 6), area);
-                    var tries = new[] { Tuple.Create(area, s, Prep.None), Tuple.Create(area, s, Prep.WhiteText) }.ToList();
-                    if (middle.Width > 20 && middle.Height > 10)
-                        tries.AddRange(new[] { Tuple.Create(middle, s + 1, Prep.WhiteText), Tuple.Create(middle, s + 1, Prep.WhiteBright), Tuple.Create(middle, s + 2, Prep.None), Tuple.Create(middle, s + 2, Prep.WhiteBright) });
-                    foreach (var t in tries)
+                    var open = ReadDistrictWindow(f);
+                    if (open != null && (open.Is(name) || open.IsLastWord(name)) && (open.Garrison >= 0 || open.StationCrew != null || open.StationAll != null))
                     {
-                        label = Ocr.Read(f, t.Item1, t.Item2, t.Item3)
-                                   .Where(l => l.Box.Y > districtBox.Box.Bottom + 2 * h && View.Distance(Parse.Key(NoNumber(l.Text)), Parse.Key(name)) <= 2)
-                                   .OrderBy(l => View.Distance(Parse.Key(NoNumber(l.Text)), Parse.Key(name))).FirstOrDefault();
-                        if (label != null) break;
+                        log("Territory: " + name + "'s window opened by itself - using it");
+                        return true;
                     }
+                    label = MapLabel(f, name, districtBox.Box.Bottom + 2 * h, look >= 3 || !took);
                 }
             }
-            if (label == null) { log("Territory: " + name + " not seen on the map"); CloseStrayDistrict(); return false; }
+            if (label == null)
+            {
+                if (LateDistrict(name)) return true;
+                log("Territory: " + name + " not seen on the map");
+                CloseStrayDistrict();
+                return false;
+            }
             Click(label.CenterX, label.CenterY + 2 * label.Box.Height, 2000);
             DistrictWindow w;
             using (var f = Capture()) w = ReadDistrictWindow(f);
-            if (w == null || !w.Is(name))
+            if (w == null || !(w.Is(name) || w.IsLastWord(name)))
             {
                 log("Territory: " + name + "'s window didn't open" + (w != null ? " (" + w.Title + " did)" : ""));
                 if (w != null) CloseDistrict(w);
@@ -410,9 +457,50 @@ namespace IdleMafiaBot
             return true;
         }
 
+        internal OcrLine MapLabel(Frame f, string name, int top, bool closer)
+        {
+            var area = PageArea(f);
+            int s = PageScale(f);
+
+            var middle = Rectangle.Intersect(Rectangle.FromLTRB(area.Left + area.Width / 4, top, area.Right - area.Width / 4, area.Bottom - area.Height / 6), area);
+            var tries = new[] { Tuple.Create(area, s, Prep.None), Tuple.Create(area, s, Prep.WhiteText) }.ToList();
+            if (middle.Width > 20 && middle.Height > 10)
+                tries.AddRange(new[] { Tuple.Create(middle, s + 1, Prep.WhiteText), Tuple.Create(middle, s + 1, Prep.WhiteBright), Tuple.Create(middle, s + 2, Prep.None), Tuple.Create(middle, s + 2, Prep.WhiteBright) });
+
+            if (closer)
+                tries.AddRange(new[] { Tuple.Create(area, s + 1, Prep.WhiteText), Tuple.Create(area, s + 1, Prep.Contrast), Tuple.Create(area, s + 2, Prep.WhiteBright) });
+            foreach (var t in tries)
+            {
+                var label = Ocr.Read(f, t.Item1, t.Item2, t.Item3)
+                               .Where(l => l.Box.Y > top && View.Distance(Parse.Key(NoNumber(l.Text)), Parse.Key(name)) <= 2)
+                               .OrderBy(l => View.Distance(Parse.Key(NoNumber(l.Text)), Parse.Key(name))).FirstOrDefault();
+                if (label != null) return label;
+            }
+            return null;
+        }
+
         static string NoNumber(string text) { return Regex.Replace(text ?? "", @"^\W*\d{1,3}\W*\s+(?=[A-Za-z])", ""); }
 
         public bool LastDistrictGone;
+
+        bool LateDistrict(string name)
+        {
+            DistrictWindow late = null;
+            int end = Environment.TickCount + 6000;
+            do
+            {
+                using (var f = Capture()) late = ReadDistrictWindow(f);
+                if (late != null && !(late.Is(name) || late.IsLastWord(name))) { CloseDistrict(late); return false; }
+                if (late != null && (late.Garrison >= 0 || late.StationCrew != null || late.StationAll != null))
+                {
+                    log("Territory: " + name + "'s window opened by itself - using it");
+                    return true;
+                }
+                Wait(600);
+            } while (end - Environment.TickCount > 0);
+            if (late != null) { log("Territory: " + name + "'s window opened by itself but didn't finish loading"); CloseDistrict(late); }
+            return false;
+        }
 
         void CloseStrayDistrict()
         {
@@ -423,7 +511,7 @@ namespace IdleMafiaBot
 
         public DistrictWindow ReadDistrictWindow(Frame f)
         {
-            var lines = Ocr.Read(f, PopupArea(f), PopupScale(f), Prep.None);
+            var lines = Ocr.Read(f, BigPopupArea(f), PopupScale(f), Prep.None);
             var held = lines.FirstOrDefault(l => Parse.Has(l.Text, "HELD BY"));
             var gar = lines.Select(l => Tuple.Create(l, GarrisonRx.Match(l.Text))).FirstOrDefault(t => t.Item2.Success);
             if (held == null && gar == null) return null;
@@ -447,7 +535,7 @@ namespace IdleMafiaBot
                     w.Title = title.Text.Trim();
                     w.Close = CloseMark(f, title);
 
-                    int th = title.Box.Height, more = title.Box.X <= PopupArea(f).X + 2 ? 2 * th : th / 2;
+                    int th = title.Box.Height, more = title.Box.X <= BigPopupArea(f).X + 2 ? 2 * th : th / 2;
                     var box = Rectangle.FromLTRB(title.Box.X - more, title.Box.Y - th / 4 - 2, title.Box.Right + th / 2, title.Box.Bottom + th / 4 + 2);
                     w.TitleAgain = Ocr.ReadText(f, Rectangle.Intersect(box, new Rectangle(0, 0, f.Width, f.Height)), PopupScale(f) + 1, Prep.Contrast).Trim();
 
@@ -474,7 +562,9 @@ namespace IdleMafiaBot
         {
 
             int th = Math.Max(8, title.Box.Height), x0 = title.Box.Right + 4 * th, y0 = Math.Max(0, title.CenterY - th * 3 / 4), y1 = Math.Min(f.Height, title.CenterY + th * 3 / 4);
-            Func<Color, bool> light = c => c.R >= 150 && c.G >= 150 && c.B >= 150 && Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B)) <= 25;
+
+            Func<Color, bool> light = c => c.R >= 140 && c.G >= 140 && c.B >= 140 && Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B)) <= 30
+                                           || c.G >= 140 && c.R >= 0.8 * c.G && c.R < c.G && c.B >= 0.7 * c.G && c.B < c.G;
 
             int minX = -1, maxX = -1;
             for (int x = Math.Max(x0, f.Width / 2); x < f.Width; x++)
@@ -524,11 +614,79 @@ namespace IdleMafiaBot
             int before = w.Garrison;
             NotDisconnected();
             if (OnlyNavigate) RefuseInCheck(w.StationAll.Text);
+            var pressedAt = DateTime.UtcNow;
             Click(w.StationAll.CenterX, w.StationAll.CenterY, 1500);
-            using (var f = Capture()) w = ReadDistrictWindow(f);
-            if (w != null && before >= 0 && w.Garrison > before) return w.Garrison - before;
-            return w != null && w.Available == 0 ? Math.Max(1, w.Garrison - Math.Max(0, before)) : 0;
+
+            int told = StationedToldIn(ReadToast(2000, t => Parse.Has(t, "STATIONED") && Parse.Has(t, "HENCHMEN")));
+            if (told > 0) return told;
+            for (int look = 0; look < 4; look++)
+            {
+                if (look > 0) Wait(700);
+                DistrictWindow now;
+                using (var f = Capture()) now = ReadDistrictWindow(f);
+                if (now == null) continue;
+                w = now;
+                if (before >= 0 && w.Garrison > before) return w.Garrison - before;
+            }
+            if (ToastClosedSince(pressedAt, "STATIONED")) return Math.Max(1, w.Available);
+            return w.Available == 0 ? Math.Max(1, w.Garrison - Math.Max(0, before)) : 0;
         }
+
+        static readonly Regex StationedToldRx = new Regex(@"STATIONED\s+([0-9OoIl]{1,3})\s+OF\s+[0-9OoIl]{1,3}\s+AVAI", RegexOptions.IgnoreCase);
+
+        internal static int StationedToldIn(string toast)
+        {
+            var m = StationedToldRx.Match(toast ?? "");
+            int n;
+            return m.Success && int.TryParse(Parse.Digits(m.Groups[1].Value), out n) ? n : 0;
+        }
+
+        public int StationedCount()
+        {
+            if (!OpenTab(Tab.Crew)) return -1;
+            for (int look = 0; look < 3; look++)
+            {
+                if (look > 0) Wait(800);
+                CrewPage page;
+                using (var f = Capture()) page = ReadCrew(f);
+                if (page.Page && page.RecallAllCount >= 0) return page.RecallAllCount;
+            }
+            return -1;
+        }
+
+        public bool BotCheckUp()
+        {
+            using (var f = Capture()) return BotCheckIn(f);
+        }
+
+        public static bool BotCheckIn(Frame f)
+        {
+            return Ocr.Read(f, PopupArea(f), PopupScale(f), Prep.None).Any(l => Parse.Key(l.Text).StartsWith("BOTCHECK"));
+        }
+
+        public static Point BotCheckCross(Frame f)
+        {
+            var title = Ocr.Read(f, PopupArea(f), PopupScale(f), Prep.None).FirstOrDefault(l => Parse.Key(l.Text).StartsWith("BOTCHECK"));
+            if (title == null) return Point.Empty;
+            int th = Math.Max(8, title.Box.Height);
+            var area = Rectangle.FromLTRB(title.Box.Right + th, Math.Max(0, title.CenterY - th * 3 / 2), Math.Min(f.Width, title.Box.Right + Math.Max(4 * title.Box.Width, 12 * th)), title.CenterY + th * 3 / 2);
+            return CrossIn(f, area, th, false);
+        }
+
+        public bool CloseBotCheck()
+        {
+            for (int go = 0; go < 3; go++)
+            {
+                Point x;
+                using (var f = Capture()) x = BotCheckCross(f);
+                if (x.IsEmpty) { using (var f = Capture()) if (!BotCheckIn(f)) return true; return false; }
+                Click(x.X, x.Y, 900);
+                using (var f = Capture()) if (!BotCheckIn(f)) return true;
+            }
+            return false;
+        }
+
+        public Action BotCheckSeen;
 
         public void CloseDistrict(DistrictWindow w = null)
         {
@@ -539,6 +697,10 @@ namespace IdleMafiaBot
                 if (w == null) return;
 
                 if (w.Close.IsEmpty) { if (go > 0 || !CloseTerritoryToasts()) return; w = null; continue; }
+
+                bool covered;
+                using (var f = Capture()) covered = ToastOver(f, w.Close);
+                if (covered && go == 0 && CloseTerritoryToasts()) { w = null; continue; }
                 Click(w.Close.X, w.Close.Y, 900);
                 w = null;
             }

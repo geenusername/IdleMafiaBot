@@ -3,8 +3,11 @@ using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Threading;
+#if !LINUX
 using System.Windows;
+using System.Windows.Interop;
 using System.Windows.Media;
+#endif
 
 [assembly: AssemblyTitle("Idle Mafia Bot")]
 [assembly: AssemblyProduct("Idle Mafia Bot")]
@@ -16,11 +19,25 @@ namespace IdleMafiaBot
     static class Program
     {
 
-        public const string Version = "1.8.6";
+        public const string Version = "2.0.8";
 
+        public static bool Whale;
+
+#if REROLLER
+        public const bool Reroller = true;
+#else
+        public const bool Reroller = false;
+#endif
+        public static string Name { get { return Whale ? "Whale Hunter" : Reroller ? "Reroller" : "Idle Mafia Bot"; } }
+
+#if LINUX
+        static void Main(string[] args) { LinuxMain.Run(args); }
+#else
         [STAThread]
         static void Main(string[] args)
         {
+
+            Whale = Array.IndexOf(args, "--whale") >= 0;
             bool first;
             using (var one = new Mutex(true, "IdleMafiaBot.SingleInstance", out first))
             {
@@ -35,6 +52,8 @@ namespace IdleMafiaBot
 
                 try { File.Delete(Updater.OldCopy(Assembly.GetEntryAssembly().Location)); } catch (Exception) { }
 
+                if (Install.Offer(args, AppDomain.CurrentDomain.BaseDirectory) && Install.AskAndRun(Assembly.GetEntryAssembly().Location)) return;
+
                 string dpi = SetDpiAware();
 
                 CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
@@ -46,10 +65,8 @@ namespace IdleMafiaBot
 
                 System.Windows.Media.Animation.Timeline.DesiredFrameRateProperty.OverrideMetadata(typeof(System.Windows.Media.Animation.Timeline),
                     new FrameworkPropertyMetadata { DefaultValue = 30 });
-                var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
-                Bot bot = null;
-                UiWindow ui = null;
-                bool shown = false;
+                app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+                dpiLine = dpi;
                 var told = new System.Collections.Generic.HashSet<string>();
                 app.DispatcherUnhandledException += (s, e) =>
                 {
@@ -57,12 +74,20 @@ namespace IdleMafiaBot
 
                     if (DrawingFailed(e.Exception) && ui != null && ui.RestartAfterDrawingFailed(e.Exception)) return;
 
+                    if (UiWindow.FontTrouble(e.Exception) && UiWindow.PlainFonts())
+                    {
+                        if (bot != null) { bot.Log("The window's font couldn't be read (" + e.Exception.Message + ") - it uses Windows' fonts until the bot starts again"); bot.LogDetails(e.Exception.ToString()); }
+                        return;
+                    }
+
                     if (!told.Add(e.Exception.GetType().Name + ": " + e.Exception.Message)) return;
                     if (bot != null) { bot.Log("Problem in the window: " + e.Exception.Message); bot.LogDetails(e.Exception.ToString()); bot.NoteMemory(e.Exception); }
 
                     if (ui != null && ui.Closing) return;
 
                     if (CompositionTrouble(e.Exception)) return;
+
+                    if (!(e.Exception is OutOfMemoryException)) CrashReports.Record(e.Exception, "window", false);
                     MessageBox.Show(DrawingFailed(e.Exception) ? DrawingText : e.Exception.Message, "Idle Mafia Bot");
                 };
 
@@ -73,19 +98,20 @@ namespace IdleMafiaBot
                     bot.LogDetails(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  Idle Mafia Bot stopped because of an error"
                                    + (Thread.CurrentThread.Name != null ? " (" + Thread.CurrentThread.Name + " thread)" : "") + ": " + (ex != null ? ex.Message : "" + e.ExceptionObject));
                     if (ex != null) bot.LogDetails(ex.ToString());
+
+                    if (ex != null && !(ex is OutOfMemoryException)) CrashReports.Record(ex, "process", e.IsTerminating);
                 };
                 try
                 {
-                    string dir = AppDomain.CurrentDomain.BaseDirectory;
-                    var settings = Settings.Load(Path.Combine(dir, "IdleMafiaBot.ini"));
-                    app.Resources = (ResourceDictionary)UiWindow.LoadXaml(ThemeFile(settings.ThemeShown));
-                    bot = new Bot(settings, dir);
-                    if (dpi != null) bot.Log(dpi);
-                    ui = new UiWindow(settings, bot, dir, args);
+                    app.Resources = (ResourceDictionary)UiWindow.LoadXaml("Theme.xaml");
 
-                    if (settings.Unreadable != null)
-                        bot.Log("Couldn't read your settings file (" + settings.Unreadable + "). Nothing is saved over it this time. Close the bot and start it again.");
-                    ui.Window.ContentRendered += (s, e) => shown = true;
+                    if (Program.Whale)
+                    {
+                        app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                        if (!License.Gate(License.Whale, DataDir)) return;
+                        app.ShutdownMode = ShutdownMode.OnMainWindowClose;
+                    }
+                    Open(args);
                     app.Run(ui.Window);
                 }
                 catch (Exception e)
@@ -104,9 +130,102 @@ namespace IdleMafiaBot
                     if (DrawingFailed(e) && ui != null && ui.RestartAfterDrawingFailed(e)) return;
                     string what = shown ? "Idle Mafia Bot stopped because of an error" : "Idle Mafia Bot couldn't start";
                     if (bot != null) { bot.Log(what + ": " + e.Message); bot.LogDetails(e.ToString()); bot.NoteMemory(e); }
+                    if (!(e is OutOfMemoryException)) CrashReports.Record(e, "process", true);
                     MessageBox.Show(what + ":\n\n" + e, "Idle Mafia Bot");
                 }
             }
+        }
+
+        static Application app;
+        static Bot bot;
+        static UiWindow ui;
+        static bool shown;
+        static string dpiLine;
+
+        internal static string DataDir
+        {
+            get { return Whale ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, License.Whale.Folder) : AppDomain.CurrentDomain.BaseDirectory; }
+        }
+
+        static void Open(string[] args)
+        {
+            string dir = DataDir;
+            if (Whale) Directory.CreateDirectory(dir);
+            var settings = Settings.Load(Path.Combine(dir, "IdleMafiaBot.ini"));
+            var b = new Bot(settings, dir);
+            if (dpiLine != null) b.Log(dpiLine);
+
+            CrashReports.Init(Path.Combine(dir, "problems"), () => b.S, b.Log);
+            var u = new UiWindow(settings, b, dir, args);
+
+            if (settings.Unreadable != null)
+                b.Log("Couldn't read your settings file (" + settings.Unreadable + "). Nothing is saved over it this time. Close the bot and start it again.");
+            u.Window.ContentRendered += (s, e) => shown = true;
+            bot = b; ui = u;
+        }
+
+        internal static bool SwitchTo(bool whale, UiWindow from, string[] args)
+        {
+            var oldBot = bot; var oldUi = ui;
+            var w = from.Window;
+            bool was = Whale;
+            string what = whale ? "Whale Hunter" : "the free macro";
+            app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            try
+            {
+                Whale = whale;
+                app.Resources = (ResourceDictionary)UiWindow.LoadXaml("Theme.xaml");
+                Open(args);
+            }
+            catch (Exception e)
+            {
+                Whale = was;
+                try { app.Resources = (ResourceDictionary)UiWindow.LoadXaml("Theme.xaml"); } catch (Exception) { }
+                bot = oldBot; ui = oldUi;
+                app.ShutdownMode = ShutdownMode.OnMainWindowClose;
+                oldBot.Log("Couldn't open " + what + ": " + e.Message);
+                oldBot.LogDetails(e.ToString());
+                MessageBox.Show("Couldn't open " + what + ". " + e.Message, Name);
+                return false;
+            }
+            var n = ui.Window;
+            var place = w.WindowState == WindowState.Normal ? new Rect(w.Left, w.Top, w.Width, w.Height) : w.RestoreBounds;
+            var state = w.WindowState == WindowState.Maximized ? WindowState.Maximized : WindowState.Normal;
+
+            var oldHwnd = new WindowInteropHelper(w).Handle;
+            Native.NoTransitions(oldHwnd);
+            try { Native.UnregisterHotKey(oldHwnd, 1); } catch (Exception) { }
+            w.Topmost = true;
+            n.WindowStartupLocation = WindowStartupLocation.Manual;
+            n.Left = place.Left; n.Top = place.Top; n.Width = place.Width; n.Height = place.Height;
+            n.WindowState = state;
+            n.ShowActivated = false;
+            Native.NoTransitions(new WindowInteropHelper(n).EnsureHandle());
+            app.MainWindow = n;
+            bool swapped = false, drawn = false;
+            System.Windows.Threading.DispatcherTimer late = null, settle = null;
+            Action swap = () =>
+            {
+                if (swapped) return;
+                swapped = true;
+                if (late != null) late.Stop();
+                if (settle != null) settle.Stop();
+                n.Activate();
+                w.Topmost = false;
+                w.Close();
+                oldBot.Retire();
+                app.ShutdownMode = ShutdownMode.OnMainWindowClose;
+            };
+
+            settle = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+            settle.Tick += (a, b) => swap();
+            n.ContentRendered += (a, b) => { if (!drawn) { drawn = true; settle.Start(); } };
+
+            late = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+            late.Tick += (a, b) => swap();
+            late.Start();
+            n.Show();
+            return true;
         }
 
         internal static bool DrawingFailed(Exception e)
@@ -150,10 +269,6 @@ namespace IdleMafiaBot
             }
             catch (Exception) { return false; }
         }
-
-        internal static string ThemeFile(ThemeChoice theme)
-        {
-            return theme == ThemeChoice.Halloween ? "Theme.Halloween.xaml" : "Theme.xaml";
-        }
+#endif
     }
 }

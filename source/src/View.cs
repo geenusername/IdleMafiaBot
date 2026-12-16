@@ -56,7 +56,7 @@ namespace IdleMafiaBot
         public static string InLanguage(string language)
         {
             return "The game shows in " + language + ", and the bot only reads it in English. Set Roblox to English (roblox.com, Settings, "
-                 + "Account Info, Language: English), rejoin the game, then press Start again.";
+                 + "Account Info, Language, English), rejoin the game, then press Start again.";
         }
 
         public static readonly Dictionary<Tab, string> TabLabels = new Dictionary<Tab, string>
@@ -163,6 +163,7 @@ namespace IdleMafiaBot
                 if (l != null && l.Box.X < stripW * 2 / 3) v.Tabs[kv.Key] = l;
             }
             KeepInOrder(v, v.Tabs);
+            if (ReadTrace.On) foreach (var t in v.Tabs) ReadTrace.Result(f, t.Value.Box, "menu " + TabLabels[t.Key]);
             v.others.Clear();
             v.NoteOthers(left);
             if (v.Tabs.Count < 3)
@@ -198,7 +199,7 @@ namespace IdleMafiaBot
         static void ReadEventsBar(Frame f, View v, List<OcrLine> left, int scale)
         {
             int lowerHalf = v.Header.Bottom + (f.Height - v.Header.Bottom) / 2;
-            Func<OcrLine, bool> title = l => Parse.Key(l.Text).StartsWith("EVENT") && Parse.Key(l.Text).Length <= 7 && l.Box.X < v.stripW / 3 && l.CenterY > lowerHalf;
+            Func<OcrLine, bool> title = l => IsEventsTitle(l.Text) && l.Box.X < v.stripW / 3 && l.CenterY > lowerHalf;
             v.EventsBar = left.Where(title).OrderBy(l => l.CenterY).FirstOrDefault();
             var below = v.others.Where(y => y > lowerHalf).ToList();
             if (v.EventsBar == null && below.Count > 0)
@@ -212,7 +213,42 @@ namespace IdleMafiaBot
                         if (v.EventsBar != null) break;
                     }
             }
+
+            if (v.EventsBar == null)
+            {
+                int step = Math.Max(10, (int)v.menuStep);
+                var band = Rectangle.Intersect(new Rectangle(0, f.Height - step, v.stripW / 2, step), new Rectangle(0, 0, f.Width, f.Height));
+                if (band.Width > 10 && band.Height > 5 && band.Y > lowerHalf)
+                    foreach (var t in new[] { Tuple.Create(Math.Min(6, scale + 1), Prep.None), Tuple.Create(Math.Min(6, scale + 2), Prep.WhiteText) })
+                    {
+                        v.EventsBar = Ocr.Read(f, band, t.Item1, t.Item2).Where(title).FirstOrDefault();
+                        if (v.EventsBar != null) break;
+                    }
+            }
             v.EventsOpen = v.EventsBar != null && v.others.Any(y => y > v.EventsBar.CenterY);
+
+            if (v.EventsBar != null && !v.EventsOpen)
+            {
+                var bar = v.EventsBar;
+                double step = Math.Max(10, v.menuStep);
+                v.EventsOpen = left.Any(l => l != bar && l.Box.Y > bar.Box.Bottom && l.CenterY < bar.CenterY + 4 * step && l.Box.X < v.stripW * 2 / 3
+                                             && System.Text.RegularExpressions.Regex.IsMatch(l.Text, "[A-Za-z]{4}") && !v.Tabs.Values.Contains(l) && !IsTabLabel(l.Text));
+            }
+        }
+
+        internal static bool IsEventsTitle(string text)
+        {
+            string k = Parse.Key(text);
+            if (k.StartsWith("EVENT") && k.Length <= 7) return true;
+            var words = (text ?? "").Trim().Split(new[] { ' ' }, 2, StringSplitOptions.RemoveEmptyEntries);
+            string badge = words.Length == 2 ? Parse.Key(words[1]) : "";
+            return words.Length == 2 && Parse.Key(words[0]) == "EVENTS" && badge.Length <= 3 && !badge.StartsWith("H");
+        }
+
+        static bool IsTabLabel(string text)
+        {
+            string k = Parse.Key(text);
+            return TabLabels.Values.Any(t => { string tk = Parse.Key(t); return k.EndsWith(tk) && k.Length <= tk.Length + 2; });
         }
 
         static readonly int[] DefaultOrder = TabLabels.Keys.Select(t => (int)t).ToArray();
@@ -287,12 +323,14 @@ namespace IdleMafiaBot
         public OcrLine EventsBar;
         public bool EventsOpen;
 
+        double Foot { get { return EventsBar != null && !EventsOpen ? Math.Min(Height, EventsBar.Box.Top) : Height; } }
+
         void NoteOthers(List<OcrLine> lines)
         {
             foreach (var l in lines)
             {
                 string k = Parse.Key(l.Text);
-                if (l.Box.X < stripW * 2 / 3 && (k.Contains("BRIEFCASE") || k.Contains("GIOBAIBOSS")) && !others.Contains(l.CenterY)) others.Add(l.CenterY);
+                if (l.Box.X < stripW * 2 / 3 && (k.Contains("BRIEFCASE") || k.Contains("GIOBAIBOSS") || (k.Contains("CRACK") && k.Contains("SAFE"))) && !others.Contains(l.CenterY)) others.Add(l.CenterY);
             }
         }
 
@@ -351,7 +389,8 @@ namespace IdleMafiaBot
             }
 
             var last = before.Value;
-            int below = (int)Math.Floor(((Height - 0.45 * menuStep) - last.CenterY) / menuStep);
+
+            int below = (int)Math.Floor(((Foot - 0.45 * menuStep) - last.CenterY) / menuStep);
             if (below <= 0) return new Place { Spot = Spot.Down, Why = "below " + TabLabels[before.Key] };
             int drawn = 0;
             for (int k = 1; k <= below; k++) if (ButtonAt(f, (int)Math.Round(last.CenterY + k * menuStep))) drawn++; else break;
@@ -380,11 +419,21 @@ namespace IdleMafiaBot
                 if (p.Spot != Spot.Up && p.Spot != Spot.Down) return p;
                 var edge = dir > 0 ? Tabs.OrderBy(kv => Rank(kv.Key)).Last() : Tabs.OrderBy(kv => Rank(kv.Key)).First();
                 int y = ButtonBeyond(f, edge.Value, dir);
+
+                bool noRoom = dir > 0 && edge.Value.CenterY + 0.45 * menuStep >= Foot - 1;
+                if (y < 0 && noRoom) return new Place { Spot = Spot.Down, Why = "nothing in sight below " + TabLabels[edge.Key] };
                 if (y < 0) return new Place { Spot = Spot.Absent, Why = dir > 0 ? "the list ends after " + TabLabels[edge.Key] : "the list starts with " + TabLabels[edge.Key] };
                 int half = (int)(menuStep / 2);
                 var area = dir > 0 ? Rectangle.FromLTRB(0, edge.Value.CenterY + half, stripW, Math.Min(Height, (int)Math.Round(edge.Value.CenterY + 1.5 * menuStep)))
                                    : Rectangle.FromLTRB(0, Math.Max(Menu.Top, (int)Math.Round(edge.Value.CenterY - 1.5 * menuStep)), stripW, edge.Value.CenterY - half);
-                if (!ReadAgain(f, area))
+
+                double mid = edge.Value.CenterY + dir * menuStep;
+
+                double foot = EventsBar != null && !EventsOpen ? Math.Min(Height, EventsBar.Box.Top - 0.25 * menuStep) : Height;
+                bool cut = dir < 0 ? mid < Menu.Top + 0.3 * menuStep : mid > foot - 0.3 * menuStep;
+                if (cut && !ReadAgain(f, area))
+                    return new Place { Spot = dir > 0 ? Spot.Down : Spot.Up, Why = "a button cut off " + (dir > 0 ? "below " : "above ") + TabLabels[edge.Key] };
+                if (!cut && !ReadAgain(f, area))
                     return new Place { Spot = Spot.Hidden, Area = area, Why = "a button " + (dir > 0 ? "after " : "before ") + TabLabels[edge.Key] + " whose label doesn't read" };
 
             }
@@ -459,14 +508,16 @@ namespace IdleMafiaBot
         public bool? Badge(Frame f, Tab t)
         {
             OcrLine l;
-            if (!Tabs.TryGetValue(t, out l) || !ButtonAt(f, l.CenterY)) return null;
+
+            int edge = Math.Max(4, (int)Math.Round(20 * MenuScale));
+            if (!Tabs.TryGetValue(t, out l) || !(ButtonPixel(f.Pixel(edge, l.CenterY)) || Game.GoldIsh(f, edge, l.CenterY))) return null;
             int x0 = Math.Max(l.Box.Right + 2, (int)Math.Round(200 * MenuScale)), x1 = Math.Min(f.Width - 1, (int)Math.Round(244 * MenuScale));
             int h = Math.Max(4, (int)Math.Round(12 * MenuScale)), red = 0;
             for (int y = Math.Max(0, l.CenterY - h); y <= Math.Min(f.Height - 1, l.CenterY + h); y++)
                 for (int x = x0; x <= x1; x++)
                 {
                     var c = f.Pixel(x, y);
-                    if (c.R >= 140 && c.R - c.G >= 50 && c.R - c.B >= 50) red++;
+                    if (c.R >= 140 && c.R - c.G >= 50 && c.R - c.B >= 50 && !Game.EventOrange(c)) red++;
                 }
             return red >= Math.Max(10, (int)(70 * MenuScale * MenuScale));
         }
@@ -474,7 +525,7 @@ namespace IdleMafiaBot
         static bool ButtonPixel(Color c)
         {
             int max = Math.Max(c.R, Math.Max(c.G, c.B)), min = Math.Min(c.R, Math.Min(c.G, c.B));
-            return max - min <= 14 && (c.R + c.G + c.B) / 3 >= 32;
+            return max - min <= 14 && (c.R + c.G + c.B) / 3 >= 32 || Game.EventFace(c) || Game.EventEdge(c);
         }
 
         public Dictionary<Tab, int> MenuSignature() { return Tabs.ToDictionary(kv => kv.Key, kv => kv.Value.CenterY); }
@@ -496,7 +547,7 @@ namespace IdleMafiaBot
 
         static int ProbeAt(Frame f, View v)
         {
-            int edge = int.MaxValue;
+            int edge = int.MaxValue, need = Math.Max(3, (int)Math.Round(12 * v.HeaderScale));
             foreach (var l in new[] { v.Stamina, v.Health })
             {
                 if (l.Text == "") continue;
@@ -505,7 +556,7 @@ namespace IdleMafiaBot
                 int stop = x - (int)Math.Round(60 * v.HeaderScale), run = 0;
                 for (; x > stop && x > 0; x--)
                     if (!f.Near(x, l.CenterY, Game.HEADER_BG, 4)) run = 0;
-                    else if (++run == 3) { edge = Math.Min(edge, x + 2); break; }
+                    else if (++run == need) { edge = Math.Min(edge, x + need - 1); break; }
             }
             if (edge != int.MaxValue) return edge - (int)Math.Round(8 * v.HeaderScale);
 
@@ -564,7 +615,25 @@ namespace IdleMafiaBot
             int left = Math.Max(10, (int)Math.Round(20 * MenuScale));
             int right = Tabs.TryGetValue(t, out l) ? l.Box.Right + Math.Max(3, l.Box.Height / 2) : (int)Math.Round(200 * MenuScale);
             int y = p.Value.Y;
-            return (Game.GoldIsh(f, left, y) && Game.GoldIsh(f, left + 3, y)) || (Game.GoldIsh(f, right, y) && Game.GoldIsh(f, right + 3, y));
+            if ((MenuGold(f, left, y) && MenuGold(f, left + 3, y)) || (MenuGold(f, right, y) && MenuGold(f, right + 3, y))) return true;
+
+            if (l == null) return false;
+            int edge = -1, run = Math.Max(6, (int)Math.Round(5 * MenuScale));
+            for (int x = l.Box.X - 1, black = 0; x >= 0; x--)
+            {
+                var c = f.Pixel(x, y);
+                if (Math.Max(c.R, Math.Max(c.G, c.B)) < 40) { if (++black >= run) { edge = x + run; break; } }
+                else black = 0;
+            }
+            if (edge <= left || edge + 8 >= l.Box.X) return false;
+            return MenuGold(f, edge + 4, y) && MenuGold(f, edge + 7, y);
+        }
+
+        static bool MenuGold(Frame f, int x, int y)
+        {
+            if (Game.GoldIsh(f, x, y)) return true;
+            var c = f.Pixel(x, y);
+            return c.R >= 190 && c.G >= 150 && c.B <= 140 && c.R - c.B >= 85 && c.G - c.B >= 55;
         }
 
         public Tab? Selected(Frame f)

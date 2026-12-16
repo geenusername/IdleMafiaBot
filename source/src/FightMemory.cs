@@ -29,7 +29,16 @@ namespace IdleMafiaBot
 
         public int Count { get { lock (gate) return fights.Count; } }
 
-        static string Key(string name) { return Parse.Key(name); }
+        static string Key(string name) { return Parse.Key(Game.PlayerName(name)); }
+
+        string KeyFor(string name)
+        {
+            string k = Key(name);
+            if (k.Length < 6 || fights.ContainsKey(k)) return k;
+            return fights.Keys.FirstOrDefault(x => x.Length >= 6 && Math.Abs(x.Length - k.Length) <= 2 && x != k
+                       && (x.StartsWith(k, StringComparison.Ordinal) || x.EndsWith(k, StringComparison.Ordinal)
+                           || k.StartsWith(x, StringComparison.Ordinal) || k.EndsWith(x, StringComparison.Ordinal))) ?? k;
+        }
 
         public void Add(string name, bool won, double took, DateTime at) { Add(name, won, took, 0, -1, at); }
 
@@ -38,13 +47,13 @@ namespace IdleMafiaBot
         public void Add(string name, bool won, double took, int respect, int defense, Rolls roll, DateTime at)
         {
             if (roll != null && roll.TheirDefense > 0) defense = roll.TheirDefense;
-            string k = Key(name);
-            if (k.Length < 3) return;
+            if (Key(name).Length < 3) return;
             lock (gate)
             {
+                string k = KeyFor(name);
                 List<Fight> list;
                 if (!fights.TryGetValue(k, out list)) fights[k] = list = new List<Fight>();
-                names[k] = name.Trim();
+                names[k] = Game.PlayerName(name);
                 list.Add(new Fight { At = at, Won = won, Took = won ? took : -1, Respect = respect, Defense = defense,
                                      Attack = roll == null ? -1 : roll.OwnAttack, OwnRoll = roll == null ? -1 : roll.OwnRoll, OtherRoll = roll == null ? -1 : roll.TheirRoll });
                 if (list.Count > PerPlayer) list.RemoveRange(0, list.Count - PerPlayer);
@@ -85,9 +94,10 @@ namespace IdleMafiaBot
 
         public bool Forget(string name)
         {
-            string k = Key(name);
             lock (gate)
             {
+
+                string k = KeyFor(name);
                 if (!fights.Remove(k)) return false;
                 names.Remove(k);
                 Save();
@@ -203,11 +213,11 @@ namespace IdleMafiaBot
                     if (p.Length > 6 && !int.TryParse(p[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out attack)) attack = -1;
                     if (p.Length > 7 && !int.TryParse(p[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out ownRoll)) ownRoll = -1;
                     if (p.Length > 8 && !int.TryParse(p[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out otherRoll)) otherRoll = -1;
-                    string k = Key(p[0]);
-                    if (k.Length < 3) continue;
+                    if (Key(p[0]).Length < 3) continue;
+                    string k = KeyFor(p[0]);
                     List<Fight> list;
                     if (!fights.TryGetValue(k, out list)) fights[k] = list = new List<Fight>();
-                    names[k] = p[0];
+                    if (!names.ContainsKey(k)) names[k] = Game.PlayerName(p[0]);
                     list.Add(new Fight { At = at, Won = p[2] == "W", Took = took, Respect = respect, Defense = defense, Attack = attack, OwnRoll = ownRoll, OtherRoll = otherRoll });
                 }
                 foreach (var list in fights.Values) list.Sort((a, b) => a.At.CompareTo(b.At));

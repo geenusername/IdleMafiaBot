@@ -132,8 +132,8 @@ namespace IdleMafiaBot
         static readonly Crew Henchmen = new Crew("Crew", "#E0709A", "IcoCrew");
         static readonly Crew Don = new Crew("Bot", "#E8E2D0", "IcoFedora");
 
-        static readonly string[] Pages = { "Overview", "Jobs", "Settings" };
-        static readonly string[] Titles = { "Home", "Tasks", "Settings" };
+        static readonly string[] Pages = { "Overview", "Jobs", "Stats", "Settings" };
+        static readonly string[] Titles = { "Home", "Tasks", "Statistics", "Settings" };
         static readonly string[] RarityBrushes = { "RarityCommon", "RarityUncommon", "RarityRare", "RarityEpic", "RarityLegendary", "RarityMythic", "RaritySecret", "RarityForbidden" };
         const string ClosestPerk = "Closest to its next level";
 
@@ -183,8 +183,7 @@ namespace IdleMafiaBot
             try
             {
                 var asm = Assembly.GetExecutingAssembly();
-                string iconName = s.ThemeShown == ThemeChoice.Halloween ? "IdleMafiaBot.ui.app_halloween.ico" : "IdleMafiaBot.ui.app.ico";
-                var ico = asm.GetManifestResourceStream(iconName) ?? asm.GetManifestResourceStream("IdleMafiaBot.ui.app.ico");
+                var ico = asm.GetManifestResourceStream(Program.Whale ? "IdleMafiaBot.ui.app_whale.ico" : "IdleMafiaBot.ui.app.ico");
                 if (ico != null) Window.Icon = System.Windows.Media.Imaging.BitmapFrame.Create(ico, System.Windows.Media.Imaging.BitmapCreateOptions.None, System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
             }
             catch (Exception) { }
@@ -198,11 +197,18 @@ namespace IdleMafiaBot
                 UseAeroCaptionButtons = false,
             });
 
+            CenterOptionRows();
+            TitleCase();
             WirePages();
             WireSettings();
             WireButtons();
+            WireToolsLines();
             WireTiles();
             WirePresets();
+            WirePlayHours();
+            WireSearch();
+            WireSimple();
+            WirePlayWhich();
             El<ItemsControl>("Feed").ItemsSource = feed;
             WireFeedFilter();
             WireHome();
@@ -216,11 +222,6 @@ namespace IdleMafiaBot
             El<ItemsControl>("KeptList").ItemsSource = keptRows;
             Pulse("RunGlow");
             Pulse("NowGlow");
-            WireHalloween();
-            WireHalloweenArt();
-            WireSpiderGrab();
-            WireHalloweenHaunts();
-            Window.Loaded += (a, b) => Window.Dispatcher.BeginInvoke(new Action(CalmIdleAnimations), System.Windows.Threading.DispatcherPriority.Background);
 
             bot.Logged += line => Ui(() => AddFeed(line));
             bot.StateChanged += st => Ui(() => ShowState(st));
@@ -231,11 +232,13 @@ namespace IdleMafiaBot
 
             bot.AccountChanged += name => Ui(() =>
             {
-                if (accountShown != null && !string.Equals(Profile.Key(accountShown), Profile.Key(name), StringComparison.OrdinalIgnoreCase)) ForgetAccount();
+                if (accountShown != null && !string.Equals(Profile.Key(accountShown), Profile.Key(name), StringComparison.OrdinalIgnoreCase)) { ForgetAccount(); ClearHeader(name); }
                 accountShown = name;
                 UsePayers(bot.Memory);
                 RefreshControls(); UpdateDerived(); jobsDirty = true; RefreshJobs(); AccountSeen(name); ShowCrew(null);
+                ShowOptionsAccount();
             });
+            bot.InstancesChanged += list => Ui(() => ShowInstances(list));
             bot.InfoChanged += (k, v) => { if (k == "ocr") Ui(() => ShowOcr(v)); };
             bot.FamilyRead += fi => Ui(() => ShowFamily(fi));
             bot.CrewRead += ci => Ui(() => ShowCrew(ci));
@@ -244,33 +247,51 @@ namespace IdleMafiaBot
             bot.ProfileRead += p => Ui(() => CheckDone(p));
             bot.ProfileChanged += p => Ui(() => { if (profileOf == Profile.Key(p.Name)) { profile = p; UpdateCheckWhen(); if (ReviewShowing) RefreshReview(); } });
 
-            Window.Title = "Idle Mafia Bot " + Program.Version;
+            Window.Title = Program.Name + " " + Program.Version;
             El<TextBlock>("VersionText").Text = "version " + Program.Version;
             El<TextBlock>("SupportVersion").Text = "version " + Program.Version;
             El<TextBlock>("WelcomeVersion").Text = "Version " + Program.Version;
-            ShowWelcome(!s.WelcomeSeen);
-            ShowRules(!args.Contains("--demo") || args.Contains("--rules"));
+            ShowWelcome(false);
+            ShowRules((!args.Contains("--demo") || args.Contains("--rules")) && !args.Contains("--switched"));
+
+            El<Grid>("Picker").Visibility = !Program.Whale && !Program.Reroller && !args.Contains("--picked") && (!args.Contains("--demo") || args.Contains("--rules")) ? Visibility.Visible : Visibility.Collapsed;
+            El<Border>("PickRerollCard").Visibility = !Program.Reroller && System.IO.File.Exists(RerollerExe) ? Visibility.Visible : Visibility.Collapsed;
+
+            El<Button>("BtnSwitch").Visibility = !Program.Reroller || System.IO.File.Exists(FreeExe) ? Visibility.Visible : Visibility.Collapsed;
 
             Window.SourceInitialized += (a, b) =>
             {
                 var hwnd = new WindowInteropHelper(Window).Handle;
                 HwndSource.FromHwnd(hwnd).AddHook(WndProc);
-                if (!Native.RegisterHotKey(hwnd, 1, 0, 0x75)) AddFeed(DateTime.Now.ToString("HH:mm:ss") + "  F6 is taken by another program. Use the Start button.");
+                if (!Native.RegisterHotKey(hwnd, 1, 0, 0x75) && !args.Contains("--demo")) AddFeed(DateTime.Now.ToString("HH:mm:ss") + "  F6 is taken by another program. Use the Start button.");
             };
 
             if (Application.Current != null)
-                Application.Current.SessionEnding += (a, b) => closedBy = "Windows (" + (b.ReasonSessionEnding == ReasonSessionEnding.Logoff ? "signing out" : "shutting down, or closing the program that started the bot") + ")";
+                Application.Current.SessionEnding += (a, b) => closedBy = "Windows (" + (b.ReasonSessionEnding == ReasonSessionEnding.Logoff ? "signing out" : "shutting down, or closing the program that started the macro") + ")";
             Window.Closing += (a, b) =>
             {
+
+                if (!Closing && !closeAfterStop && CloseWaitsForBot(closedBy, bot.Running && !bot.CheckOrScan, bot.OwnRollRuns))
+                {
+                    b.Cancel = true;
+                    closeAfterStop = true;
+                    Window.Hide();
+                    if (!bot.StopPressed) bot.Stop();
+                    var until = DateTime.UtcNow.AddSeconds(25);
+                    var wait = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+                    wait.Tick += (c, d) => { if (bot.Running && DateTime.UtcNow < until) return; wait.Stop(); if (!Closing) Window.Close(); };
+                    wait.Start();
+                    return;
+                }
                 Closing = true;
                 bot.Log("Window closed " + (closedBy != null ? "by " + closedBy : "by another program or Windows (not its Close button)"));
                 bool wasRunning = bot.Running;
-                bot.Stop();
+                bot.Stop(true);
                 bot.FoldTotals(false);
                 Save();
 
                 if (ClosedMessage(wasRunning, closedBy))
-                    bot.Discord.Problem("closed", "\U0001F6D1 The bot was closed", "By " + (closedBy ?? "another program or Windows") + ".", Discord.ShotOfRoblox, false, 0);
+                    bot.Discord.Problem("closed", "\U0001F6D1 The macro was closed", "By " + (closedBy ?? "another program or Windows") + ".", Discord.ShotOfRoblox, false, 0);
 
                 bot.Discord.Flush((closedBy ?? "").StartsWith("you") ? 800 : 4000);
 
@@ -286,9 +307,9 @@ namespace IdleMafiaBot
 
             if (!demo && Program.InTempFolder(dir))
             {
-                ShowWarning("Unzip the bot first", "The bot runs from a temporary folder, so its settings and log will be lost. Close it, right-click the zip, "
+                ShowWarning("Unzip the macro first", "The macro runs from a temporary folder, so its settings and log will be lost. Close it, right-click the zip, "
                             + "pick Extract All, and start IdleMafiaBot.exe from the folder that makes.", false);
-                bot.Log("The bot runs from a temporary folder (inside the zip?) - unzip the download (right-click > Extract All) and start it from there, or its settings get lost");
+                bot.Log("The macro runs from a temporary folder (inside the zip?) - unzip the download (right-click > Extract All) and start it from there, or its settings get lost");
             }
 
             System.Threading.ThreadPool.QueueUserWorkItem(_ =>
@@ -304,12 +325,14 @@ namespace IdleMafiaBot
             });
 
             bool rerollOnly = args.Contains("--rerollonly");
+
+            bool turnsAgain = start && args.Contains("--restarted") && args.Contains("--turns");
             if ((start || rerollOnly) && args.Contains("--restarted"))
-                Window.Loaded += (a, b) => { if (!bot.Running) { if (rerollOnly) bot.StartRerollOnly(); else bot.Start(); } };
+                Window.Loaded += (a, b) => { if (!bot.Running) { if (rerollOnly) bot.StartRerollOnly(); else if (turnsAgain) bot.StartAllWhenSeen(); else bot.Start(); } };
             Window.ContentRendered += (a, b) =>
             {
                 shownAt = DateTime.UtcNow;
-                if (scan) bot.RequestScan(); else if (check) bot.RequestCheck(); else if (rerollOnly && !bot.Running) bot.StartRerollOnly(); else if (start && !bot.Running) bot.Start();
+                if (scan) bot.RequestScan(); else if (check) bot.RequestCheck(); else if (rerollOnly && !bot.Running) bot.StartRerollOnly(); else if (start && !turnsAgain && !bot.Running && !PlayHours.HoldsStart(s, DateTime.Now, presets)) bot.Start();
                 ShowState(bot.Running ? (check ? "Checking" : "Starting") : "Stopped");
             };
             if (exit) bot.StateChanged += st => { if (st == "Stopped") Ui(() => { closedBy = "--exit (the run is over)"; Window.Close(); }); };
@@ -323,17 +346,163 @@ namespace IdleMafiaBot
             El<RadioButton>("TotSpanSession").Checked += (a, b) => UpdateTotals();
             El<RadioButton>("TotSpanAll").Checked += (a, b) => UpdateTotals();
             UpdateTotals();
+            WireStatsPage();
             UpdateCheckWhen();
             UpdateProblems();
 
             Window.Activated += (a, b) => UpdateProblems();
+            WirePhoneCard();
+            WirePro();
+            WireDiscordSignIn();
+            ShowSetupFirst();
             if (demo) Demo();
             else
             {
                 bot.Stats.Begin();
+                bot.Board.Begin();
                 WireRemote();
                 bot.Remote.Begin();
+                WirePhone();
+                WirePresence();
             }
+        }
+
+        static readonly string[] ProParts = { "PhoneSwitch", "sw_PlayHours", "BtnBigPayersSave" };
+        readonly Dictionary<FrameworkElement, ProBadge> proBadges = new Dictionary<FrameworkElement, ProBadge>();
+        readonly Dictionary<FrameworkElement, object> proTips = new Dictionary<FrameworkElement, object>();
+
+        void WirePro()
+        {
+            bool demo = args.Contains("--demo");
+
+            if (demo && !License.ProOverride.HasValue) License.ProOverride = !args.Contains("--nopro");
+            foreach (var n in ProParts)
+            {
+                var el = El<FrameworkElement>(n);
+                proTips[el] = el.ToolTip;
+                el.PreviewMouseLeftButtonDown += (a, b) => { if (!License.Pro) { b.Handled = true; ShowProBox(); } };
+                ProBadgeOn(el, n.StartsWith("Btn") ? ProBadge.Corner : ProBadge.Tile);
+            }
+            ProBadgeOn(El<FrameworkElement>("RailStats"), ProBadge.Tab);
+            El<Button>("BtnStatsUnlock").Click += (a, b) => ShowProBox();
+            El<Button>("BtnDiscordPro").Click += (a, b) => ShowProBox();
+            El<TextBlock>("StatsLockedPrice").Text = License.ProPrice + "\n" + License.ProWhaleLine;
+            Action changed = () => Ui(() => { if (!Closing) ShowPro(true); });
+            License.ProChanged += changed;
+            Window.Closed += (a, b) => License.ProChanged -= changed;
+            if (!demo) License.ProStart(AppDomain.CurrentDomain.BaseDirectory, bot.Log);
+            ShowPro(false);
+        }
+
+        void ShowPro(bool wake)
+        {
+            bool on = License.Pro;
+            SyncProBadges();
+            foreach (var n in ProParts)
+            {
+                var el = El<FrameworkElement>(n);
+                object tip;
+                proTips.TryGetValue(el, out tip);
+                el.ToolTip = on ? tip : License.NeedsPro + ". " + (tip as string ?? "");
+                el.Opacity = on ? 1 : 0.72;
+            }
+            El<FrameworkElement>("RailStats").ToolTip = on ? null : License.NeedsPro;
+            var locked = El<FrameworkElement>("StatsLocked");
+            locked.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+
+            foreach (UIElement c in ((Panel)locked.Parent).Children)
+                if (c != locked)
+                {
+                    c.Visibility = Visibility.Visible;
+                    c.Opacity = on ? 1 : 0.35;
+                    c.IsHitTestVisible = on;
+                    c.Effect = on ? null : new System.Windows.Media.Effects.BlurEffect { Radius = 5 };
+                }
+            El<FrameworkElement>("DiscordProRow").Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+            El<FrameworkElement>("DiscordOwnBody").Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+            El<FrameworkElement>("DiscordWhenWrap").Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+            if (wake && on && Pages[shownPage] == "Stats") ShowStats(true);
+            if (args.Contains("--demo")) return;
+            if (wake)
+            {
+                bot.Phone.Wake(); bot.Remote.Wake();
+                ShowPhone();
+            }
+        }
+
+        bool BadgeShown(FrameworkElement el) { return !License.Pro && el.IsVisible && !Covered; }
+
+        void SyncProBadges()
+        {
+            foreach (var kv in proBadges) kv.Value.Visibility = BadgeShown(kv.Key) ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        bool coversWatched;
+
+        void ProBadgeOn(FrameworkElement el, int kind)
+        {
+            if (!coversWatched)
+            {
+                coversWatched = true;
+                foreach (var cover in new[] { "Picker", "Rules", "Welcome", "PlayWhich", "SetupPop" })
+                    El<Grid>(cover).IsVisibleChanged += (a, e) => SyncProBadges();
+            }
+            Action add = () =>
+            {
+                if (proBadges.ContainsKey(el) || !el.IsVisible) return;
+                var layer = System.Windows.Documents.AdornerLayer.GetAdornerLayer(el);
+                if (layer == null) return;
+                var b = new ProBadge(el, kind, Res("GoldGrad"));
+                layer.Add(b);
+                proBadges[el] = b;
+            };
+            DependencyPropertyChangedEventHandler seen = (a, e) =>
+            {
+                add();
+                ProBadge b;
+                if (proBadges.TryGetValue(el, out b)) b.Visibility = BadgeShown(el) ? Visibility.Visible : Visibility.Collapsed;
+            };
+            el.IsVisibleChanged += seen;
+            el.Loaded += (a, e) => seen(el, new DependencyPropertyChangedEventArgs());
+        }
+
+        void ShowProBox()
+        {
+            if (args.Contains("--demo")) return;
+            try { if (License.KeyBox.Ask(License.ProPlan, AppDomain.CurrentDomain.BaseDirectory, Window, null) != null) bot.Log("Pro: unlocked on this PC"); }
+            catch (Exception e) { bot.Log("Pro: the key box couldn't open (" + e.Message + ")"); }
+            ShowPro(false);
+        }
+
+        void WirePresence()
+        {
+            var me = bot;
+            DiscordPresence.On = () => s.DiscordPresence;
+            DiscordPresence.Line = () => me.PresenceLine();
+            DiscordPresence.Log = me.Log;
+            DiscordPresence.Changed = () => Ui(ShowPresence);
+            var sw = Window.FindName("sw_DiscordPresence") as CheckBox;
+            if (sw != null)
+            {
+                RoutedEventHandler changed = (a, b) => { DiscordPresence.Wake(); ShowPresence(); };
+                sw.Checked += changed;
+                sw.Unchecked += changed;
+            }
+            bot.StateChanged += st => DiscordPresence.Wake();
+            ShowPresence();
+            DiscordPresence.Begin();
+        }
+
+        void ShowPresence()
+        {
+            var hint = Window.FindName("PresenceHint") as TextBlock;
+            if (hint == null) return;
+            string st = DiscordPresence.State;
+            hint.Text = !s.DiscordPresence ? "Off."
+                : st == "no app id" ? "On, but this version can't show it yet."
+                : st == "shown" ? "On. Your Discord shows it now."
+                : st == "connected" ? "On. It shows while the macro plays."
+                : "On. It shows while the macro plays, with Discord open.";
         }
 
         public static object LoadXaml(string name)
@@ -341,6 +510,9 @@ namespace IdleMafiaBot
             using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("IdleMafiaBot.ui." + name))
             {
                 if (stream == null) throw new InvalidOperationException("Missing UI file " + name);
+
+                if (Program.Whale)
+                    using (var r = new System.IO.StreamReader(stream)) return XamlReader.Parse(WhaleLook.Recolour(r.ReadToEnd()));
                 return XamlReader.Load(stream);
             }
         }
@@ -358,417 +530,10 @@ namespace IdleMafiaBot
 
         void Pulse(string name)
         {
+
+            if (Program.Whale) { El<Ellipse>(name).Opacity = 0.2; return; }
             var anim = new DoubleAnimation(0.08, 0.35, TimeSpan.FromSeconds(1.1)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever };
             El<Ellipse>(name).BeginAnimation(UIElement.OpacityProperty, anim);
-        }
-
-        readonly Random hauntRand = new Random();
-        readonly HashSet<string> batsFlying = new HashSet<string>();
-        System.Windows.Threading.DispatcherTimer batTimer;
-        readonly Dictionary<string, System.Windows.Media.Imaging.BitmapFrame> artCache = new Dictionary<string, System.Windows.Media.Imaging.BitmapFrame>();
-
-        System.Windows.Media.Imaging.BitmapFrame Art(string name)
-        {
-            System.Windows.Media.Imaging.BitmapFrame f;
-            if (artCache.TryGetValue(name, out f)) return f;
-            try
-            {
-                var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("IdleMafiaBot.ui." + name);
-                if (s != null)
-                {
-                    f = System.Windows.Media.Imaging.BitmapFrame.Create(s, System.Windows.Media.Imaging.BitmapCreateOptions.None, System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
-                    artCache[name] = f;
-                }
-            }
-            catch (Exception) { }
-            return f;
-        }
-
-        void SetArt(string element, string art)
-        {
-            try
-            {
-                var img = El<System.Windows.Controls.Image>(element);
-                var f = Art(art);
-                if (f != null) img.Source = f;
-            }
-            catch (Exception) { }
-        }
-
-        void WireHalloweenArt()
-        {
-            if (s.ThemeShown != ThemeChoice.Halloween) return;
-            Ui(() =>
-            {
-                SetArt("ImgBack", "bg_halloween_back.png");
-                SetArt("ImgMid", "bg_halloween_mid.png");
-                SetArt("ImgTomb", "tombstone_halloween.png");
-                SetArt("ImgFog", "fog_halloween.png");
-                SetArt("Bat1", "bat_halloween.png");
-                SetArt("Bat2", "bat_halloween.png");
-                SetArt("Bat3", "bat_halloween.png");
-                SetArt("GhostBack", "ghost_halloween.png");
-                SetArt("GhostHero", "ghost_halloween.png");
-                SetArt("HImgBack", "bg_halloween_back.png");
-                SetArt("HImgMid", "bg_halloween_mid.png");
-            });
-        }
-
-        void CalmIdleAnimations()
-        {
-            try
-            {
-                if (s.ThemeShown == ThemeChoice.Halloween) { StopOpacity(Window.FindName("SkyWinBack") as UIElement); FogInSteps(); return; }
-                StopOpacity(Window.FindName("MoonGlow") as UIElement);
-                StopOpacity(Window.FindName("HauntedLabel") as UIElement);
-                foreach (var n in new[] { "ImgFog", "GhostBack", "GhostHero", "Spider" })
-                    StopTransformAnim(Window.FindName(n) as FrameworkElement);
-            }
-            catch (Exception) { }
-        }
-
-        System.Windows.Threading.DispatcherTimer fogTimer;
-
-        void FogInSteps()
-        {
-            var fog = Window.FindName("ImgFog") as FrameworkElement;
-            var move = fog == null ? null : fog.RenderTransform as TranslateTransform;
-            if (move == null) return;
-            StopTransformAnim(fog);
-            var from = DateTime.UtcNow;
-            fogTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
-            fogTimer.Tick += (a, b) => move.X = Math.Round(-60 * Math.Cos(Math.PI * (DateTime.UtcNow - from).TotalSeconds / 23));
-            fogTimer.Start();
-            Window.Closed += (a, b) => { try { fogTimer.Stop(); } catch (Exception) { } };
-        }
-
-        static void StopOpacity(UIElement el)
-        {
-            if (el != null) el.BeginAnimation(UIElement.OpacityProperty, null);
-        }
-
-        static void StopTransformAnim(FrameworkElement el)
-        {
-            var t = el == null ? null : el.RenderTransform;
-            if (t is TranslateTransform)
-            {
-                var tt = (TranslateTransform)t;
-                tt.BeginAnimation(TranslateTransform.XProperty, null);
-                tt.BeginAnimation(TranslateTransform.YProperty, null);
-            }
-            else if (t is RotateTransform) ((RotateTransform)t).BeginAnimation(RotateTransform.AngleProperty, null);
-            else if (t is TransformGroup)
-                foreach (var c in ((TransformGroup)t).Children) if (c is RotateTransform) ((RotateTransform)c).BeginAnimation(RotateTransform.AngleProperty, null);
-        }
-
-        void WireHalloween()
-        {
-            if (s.ThemeShown != ThemeChoice.Halloween) return;
-            batTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1.2) };
-            batTimer.Tick += (a, b) =>
-            {
-                try
-                {
-                    batTimer.Interval = TimeSpan.FromSeconds(2.5 + hauntRand.NextDouble() * 3.5);
-                    FlyBat();
-                }
-                catch (Exception) { }
-            };
-            batTimer.Start();
-            Window.Closed += (a, b) => { try { if (batTimer != null) batTimer.Stop(); } catch (Exception) { } };
-            Ui(() => FlyBat());
-        }
-
-        void FlyBat()
-        {
-            var names = new[] { "Bat1", "Bat2", "Bat3" };
-            var free = names.Where(n => !batsFlying.Contains(n)).ToList();
-            if (free.Count == 0) return;
-            string name = free[hauntRand.Next(free.Count)];
-            FrameworkElement el;
-            try { el = El<FrameworkElement>(name); }
-            catch (Exception) { return; }
-            bool leftToRight = hauntRand.Next(2) == 0;
-            double fromX = leftToRight ? 1660 : -160, toX = leftToRight ? -160 : 1660;
-            double top = 15 + hauntRand.NextDouble() * 130;
-            double secs = 9 + hauntRand.NextDouble() * 11;
-            double wobble = 10 + hauntRand.NextDouble() * 14;
-            el.Dispatcher.BeginInvoke(new Action(() =>
-            {
-                try
-                {
-                    batsFlying.Add(name);
-                    Canvas.SetLeft(el, fromX);
-                    Canvas.SetTop(el, top);
-                    var sb = new Storyboard();
-                    var fly = new DoubleAnimation(fromX, toX, new Duration(TimeSpan.FromSeconds(secs)));
-                    Storyboard.SetTarget(fly, el);
-                    Storyboard.SetTargetProperty(fly, new PropertyPath("(Canvas.Left)"));
-                    var wob = new DoubleAnimation(-wobble, wobble, new Duration(TimeSpan.FromSeconds(1.4 + hauntRand.NextDouble())));
-                    wob.AutoReverse = true;
-                    wob.RepeatBehavior = new RepeatBehavior(Math.Max(2, (int)(secs / 2.4)));
-                    wob.EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut };
-                    Storyboard.SetTarget(wob, el);
-                    Storyboard.SetTargetProperty(wob, new PropertyPath("RenderTransform.(TranslateTransform.Y)"));
-                    sb.Children.Add(fly);
-                    sb.Children.Add(wob);
-                    sb.Completed += (a2, b2) => batsFlying.Remove(name);
-                    sb.Begin();
-                }
-                catch (Exception) { batsFlying.Remove(name); }
-            }));
-        }
-
-        Path spiderEl;
-        Line webLine;
-        TranslateTransform spiderDrag;
-        ScaleTransform spiderStretch;
-        System.Windows.Threading.DispatcherTimer spiderCycle;
-
-        void StartSpiderCycle()
-        {
-            try
-            {
-                if (spiderCycle != null) spiderCycle.Stop();
-                spiderCycle = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(5 + hauntRand.NextDouble() * 4) };
-                spiderCycle.Tick += (a, b) => { try { spiderCycle.Stop(); } catch (Exception) { } SpiderDive(); };
-                spiderCycle.Start();
-            }
-            catch (Exception) { }
-        }
-
-        void SpiderDive()
-        {
-            try
-            {
-                if (spiderEl == null) { StartSpiderCycle(); return; }
-                bool deep = hauntRand.Next(100) < 20;
-                double target = deep ? CashSpiderTop() : 128;
-                AnimateSpiderTop(target, deep ? 4.5 : 3.0, () => HoldSpider(deep));
-            }
-            catch (Exception) { StartSpiderCycle(); }
-        }
-
-        void HoldSpider(bool deep)
-        {
-            try
-            {
-                var hold = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(deep ? 2.2 : 1.2) };
-                hold.Tick += (a, b) => { try { hold.Stop(); } catch (Exception) { } AnimateSpiderTop(70, deep ? 3.0 : 2.5, () => StartSpiderCycle()); };
-                hold.Start();
-            }
-            catch (Exception) { StartSpiderCycle(); }
-        }
-
-        void AnimateSpiderTop(double to, double secs, Action done)
-        {
-            try
-            {
-                var an = new DoubleAnimation(to, new Duration(TimeSpan.FromSeconds(secs)));
-                an.EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut };
-                Storyboard.SetTarget(an, spiderEl);
-                Storyboard.SetTargetProperty(an, new PropertyPath("(Canvas.Top)"));
-                var sb = new Storyboard();
-                sb.Children.Add(an);
-                sb.Completed += (a, b) => { WebFollows(false); if (done != null) done(); };
-                WebFollows(true);
-                sb.Begin();
-            }
-            catch (Exception) { WebFollows(false); if (done != null) done(); }
-        }
-
-        bool webFollowing;
-
-        void WebFollows(bool on)
-        {
-            if (on == webFollowing) return;
-            webFollowing = on;
-            if (on) System.Windows.Media.CompositionTarget.Rendering += FollowSpider;
-            else { System.Windows.Media.CompositionTarget.Rendering -= FollowSpider; WebToSpider(); }
-        }
-
-        void FollowSpider(object sender, EventArgs e) { WebToSpider(); }
-
-        void WebToSpider()
-        {
-            try
-            {
-                if (spiderEl == null || webLine == null || spiderDrag == null) return;
-                double top = (double)spiderEl.GetValue(Canvas.TopProperty);
-                webLine.X2 = 60 + spiderDrag.X * 0.9;
-                webLine.Y2 = top + spiderDrag.Y + 4;
-            }
-            catch (Exception) { }
-        }
-
-        double CashSpiderTop()
-        {
-            try
-            {
-                var page = El<FrameworkElement>("PageOverview");
-                var cash = El<TextBlock>("CashText");
-                if (page.Visibility != Visibility.Visible || cash.ActualHeight <= 0) return 320;
-                var c = cash.TransformToAncestor(Window).Transform(new Point(cash.ActualWidth / 2, cash.ActualHeight / 2));
-                var sp = spiderEl.TransformToAncestor(Window).Transform(new Point(0, 0));
-                return Math.Max(150, Math.Min(600, c.Y - sp.Y - 13));
-            }
-            catch (Exception) { return 320; }
-        }
-
-        void WireSpiderGrab()
-        {
-            if (s.ThemeShown != ThemeChoice.Halloween) return;
-            try
-            {
-                spiderEl = El<Path>("Spider");
-                webLine = El<Line>("WebLine");
-                spiderDrag = (TranslateTransform)Window.FindName("SpiderDrag");
-                spiderStretch = (ScaleTransform)Window.FindName("SpiderStretch");
-            }
-            catch (Exception) { return; }
-            WebToSpider();
-            StartSpiderCycle();
-
-        }
-
-        FrameworkElement hauntFlash;
-        Canvas trailLayer;
-        readonly List<System.Windows.Controls.Image> trailPool = new List<System.Windows.Controls.Image>();
-        int trailNext;
-        DateTime trailLast;
-        FrameworkElement eyeL, eyeR;
-        TranslateTransform eyeLMove, eyeRMove;
-        ScaleTransform eyeLBlink, eyeRBlink;
-
-        void WireHalloweenHaunts()
-        {
-            if (s.ThemeShown != ThemeChoice.Halloween) return;
-            try { hauntFlash = El<FrameworkElement>("Lightning"); }
-            catch (Exception) { hauntFlash = null; }
-            try { trailLayer = El<Canvas>("TrailLayer"); }
-            catch (Exception) { trailLayer = null; }
-            try
-            {
-                eyeL = El<FrameworkElement>("EyeL");
-                eyeR = El<FrameworkElement>("EyeR");
-                eyeLMove = (TranslateTransform)Window.FindName("EyeLMove");
-                eyeRMove = (TranslateTransform)Window.FindName("EyeRMove");
-                eyeLBlink = (ScaleTransform)Window.FindName("EyeLBlink");
-                eyeRBlink = (ScaleTransform)Window.FindName("EyeRBlink");
-            }
-            catch (Exception) { eyeL = eyeR = null; }
-            if (trailLayer != null)
-            {
-                var bat = Art("bat_halloween.png");
-                for (int i = 0; i < 8; i++)
-                {
-                    var img = new System.Windows.Controls.Image { Width = 14, Stretch = Stretch.Uniform, Opacity = 0, IsHitTestVisible = false };
-                    if (bat != null) img.Source = bat;
-                    trailLayer.Children.Add(img);
-                    trailPool.Add(img);
-                }
-            }
-            Window.PreviewMouseMove += (a, e) =>
-            {
-                try
-                {
-                    if (s.ThemeShown != ThemeChoice.Halloween) return;
-                    var at = e.GetPosition(Window);
-                    if (eyeL != null && eyeL.Visibility == Visibility.Visible)
-                    {
-                        var c = eyeL.TransformToAncestor(Window).Transform(new Point(4.5, 5.5));
-                        double dx = Math.Max(-7, Math.Min(7, (at.X - c.X) / 45));
-                        double dy = Math.Max(-7, Math.Min(7, (at.Y - c.Y) / 45));
-                        eyeLMove.X = eyeRMove.X = dx;
-                        eyeLMove.Y = eyeRMove.Y = dy;
-                    }
-                    if (trailPool.Count > 0 && (DateTime.UtcNow - trailLast).TotalMilliseconds >= 220)
-                    {
-                        trailLast = DateTime.UtcNow;
-                        var img = trailPool[trailNext++ % trailPool.Count];
-                        var lp = e.GetPosition(trailLayer);
-                        Canvas.SetLeft(img, lp.X - 7 + hauntRand.Next(-6, 7));
-                        Canvas.SetTop(img, lp.Y - 6 + hauntRand.Next(-4, 5));
-                        var sb = new Storyboard();
-                        var fade = new DoubleAnimation(0.5, 0, new Duration(TimeSpan.FromSeconds(0.6)));
-                        Storyboard.SetTarget(fade, img);
-                        Storyboard.SetTargetProperty(fade, new PropertyPath("Opacity"));
-                        var rise = new DoubleAnimation(0, -16, new Duration(TimeSpan.FromSeconds(0.6)));
-                        Storyboard.SetTarget(rise, img);
-                        Storyboard.SetTargetProperty(rise, new PropertyPath("RenderTransform.(TranslateTransform.Y)"));
-                        img.RenderTransform = new TranslateTransform();
-                        sb.Children.Add(fade);
-                        sb.Children.Add(rise);
-                        sb.Begin();
-                    }
-                }
-                catch (Exception) { }
-            };
-            ScheduleLightning();
-            ScheduleBlink();
-        }
-
-        void ScheduleLightning()
-        {
-            try
-            {
-                var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(90 + hauntRand.NextDouble() * 150) };
-                t.Tick += (a, b) => { try { t.Stop(); } catch (Exception) { } LightningStrike(); ScheduleLightning(); };
-                t.Start();
-            }
-            catch (Exception) { }
-        }
-
-        void LightningStrike()
-        {
-            try
-            {
-                if (hauntFlash == null) return;
-                var sb = new Storyboard();
-                var flash = new DoubleAnimationUsingKeyFrames { RepeatBehavior = new RepeatBehavior(1) };
-                Storyboard.SetTarget(flash, hauntFlash);
-                Storyboard.SetTargetProperty(flash, new PropertyPath("Opacity"));
-                flash.KeyFrames.Add(new DiscreteDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
-                flash.KeyFrames.Add(new LinearDoubleKeyFrame(0.28, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(0.06))));
-                flash.KeyFrames.Add(new DiscreteDoubleKeyFrame(0.04, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(0.14))));
-                flash.KeyFrames.Add(new LinearDoubleKeyFrame(0.2, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(0.2))));
-                flash.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(0.5))));
-                sb.Children.Add(flash);
-                sb.Begin();
-            }
-            catch (Exception) { }
-        }
-
-        void ScheduleBlink()
-        {
-            try
-            {
-                var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(3.5 + hauntRand.NextDouble() * 4.5) };
-                t.Tick += (a, b) =>
-                {
-                    try { t.Stop(); } catch (Exception) { }
-                    try
-                    {
-                        if (eyeLBlink != null && eyeL != null && eyeL.Visibility == Visibility.Visible)
-                        {
-                            var sb = new Storyboard();
-                            foreach (var tr in new ScaleTransform[] { eyeLBlink, eyeRBlink })
-                            {
-                                var an = new DoubleAnimation(1, 0.08, new Duration(TimeSpan.FromSeconds(0.09))) { AutoReverse = true };
-                                an.RepeatBehavior = new RepeatBehavior(2);
-                                Storyboard.SetTarget(an, tr);
-                                Storyboard.SetTargetProperty(an, new PropertyPath("ScaleY"));
-                                sb.Children.Add(an);
-                            }
-                            sb.Begin();
-                        }
-                    }
-                    catch (Exception) { }
-                    ScheduleBlink();
-                };
-                t.Start();
-            }
-            catch (Exception) { }
         }
 
         void WirePages()
@@ -789,6 +554,9 @@ namespace IdleMafiaBot
         {
             var all = new List<FrameworkElement>();
             Collect(Window, all);
+            var simplePage = Page(El<StackPanel>("TasksSimpleView"));
+            if (simplePage != null) simplePage.SizeChanged += (a, b) => FitFillsSoon();
+            El<StackPanel>("TasksSimpleView").IsVisibleChanged += (a, b) => FitFillsSoon();
             foreach (var e in all)
             {
                 var fold = e as ToggleButton;
@@ -862,7 +630,7 @@ namespace IdleMafiaBot
             return d as ScrollViewer;
         }
 
-        static bool Shown(FrameworkElement e, ScrollViewer page)
+        static bool Shown(FrameworkElement e, FrameworkElement page)
         {
             for (DependencyObject d = e; d != null; d = LogicalTreeHelper.GetParent(d))
             {
@@ -910,6 +678,30 @@ namespace IdleMafiaBot
                 double h = Math.Max(page.ViewportHeight - top - (content != null ? content.Margin.Bottom : 0), rows + FillMinList);
                 if (double.IsNaN(g.Height) || Math.Abs(g.Height - h) > 0.5) g.Height = h;
             }
+            FitSimpleTiles();
+        }
+
+        void FitSimpleTiles()
+        {
+            var sv = El<StackPanel>("TasksSimpleView");
+            var page = Page(sv);
+            if (page == null || !Shown(sv, page) || page.ViewportHeight <= 0 || sv.Children.Count < 2) return;
+            var grid = (Panel)sv.Children[0];
+            var hint = (FrameworkElement)sv.Children[1];
+            var content = page.Content as FrameworkElement;
+            double top = sv.TranslatePoint(new Point(0, 0), page).Y + page.VerticalOffset;
+            var first = (FrameworkElement)grid.Children[0];
+            double margins = first.Margin.Top + first.Margin.Bottom;
+            double room = page.ViewportHeight - top - (content != null ? content.Margin.Bottom : 0) - hint.ActualHeight - hint.Margin.Top - 6;
+            double each = Math.Max(128, Math.Min(320, Math.Floor(room / 2 - margins)));
+            foreach (FrameworkElement t in grid.Children)
+            {
+                if (double.IsNaN(t.Height) || Math.Abs(t.Height - each) > 0.5) t.Height = each;
+                var tile = t as CheckBox;
+                var badge = tile == null ? null : Part<Border>(tile, "Badge");
+                var ico = tile == null ? null : Part<System.Windows.Shapes.Path>(tile, "Ico");
+                if (badge != null && ico != null && badge.Width != 52) { badge.Width = badge.Height = 52; badge.CornerRadius = new CornerRadius(14); ico.Width = ico.Height = 26; }
+            }
         }
 
         void ShowPage(int page)
@@ -926,6 +718,64 @@ namespace IdleMafiaBot
             FitStrip();
             FitFillsSoon();
             if (Pages[page] == "Settings") UpdateProblems();
+            if (Pages[page] == "Stats") ShowStats(true);
+        }
+
+        void CenterOptionRows()
+        {
+            var all = new List<FrameworkElement>();
+            Collect(El<StackPanel>("OptionsBody"), all);
+            var scope = NameScope.GetNameScope(Window);
+            foreach (var g in all.OfType<UniformGrid>().ToList())
+            {
+                var kids = g.Children.OfType<FrameworkElement>().ToList();
+                if (kids.Count == 0 || !kids.All(k => k is CheckBox || (k is Border && ((Border)k).Child is CheckBox))) continue;
+                var parent = g.Parent as Panel;
+                if (parent == null) continue;
+                var c = new CenterRows { Columns = g.Columns > 0 ? g.Columns : 3, Margin = g.Margin, Visibility = g.Visibility };
+                g.Children.Clear();
+                foreach (var k in kids) c.Children.Add(k);
+                int at = parent.Children.IndexOf(g);
+                parent.Children.RemoveAt(at);
+                parent.Children.Insert(at, c);
+                if (!string.IsNullOrEmpty(g.Name) && scope != null) { scope.UnregisterName(g.Name); c.Name = g.Name; scope.RegisterName(c.Name, c); }
+            }
+        }
+
+        void TitleCase()
+        {
+            var all = new List<FrameworkElement>();
+            Collect(Window, all);
+            var tile = Window.FindResource("TaskTile"); var opt = Window.FindResource("OptTile"); var hint = Window.FindResource("Hint");
+            foreach (var cb in all.OfType<CheckBox>().Where(c => (c.Style == tile || c.Style == opt) && c.Content is string)) cb.Content = Caps((string)cb.Content);
+            var body = new List<FrameworkElement>();
+            Collect(El<StackPanel>("OptionsBody"), body);
+            Collect(El<ScrollViewer>("PageSettings"), body);
+            foreach (var r in body.OfType<RadioButton>().Where(r => r.Content is string)) r.Content = Caps((string)r.Content);
+            foreach (var b in body.OfType<TextBlock>().Where(b => b.Style != hint && b.IsHitTestVisible && b.FontSize >= 14 && !string.IsNullOrEmpty(b.Text) && b.Text.Length <= 40 && !b.Text.TrimEnd().EndsWith(".")))
+                b.Text = Caps(b.Text);
+
+            var tp = System.ComponentModel.DependencyPropertyDescriptor.FromProperty(TextBlock.TextProperty, typeof(TextBlock));
+            foreach (var b in all.OfType<TextBlock>().Where(b => (b.Style == hint || b.TextWrapping != TextWrapping.NoWrap) && !b.Inlines.OfType<System.Windows.Documents.Hyperlink>().Any()))
+            {
+                var tb = b;
+                tb.Text = Sentences(tb.Text);
+                tp.AddValueChanged(tb, (s, e) => { var n = Sentences(tb.Text); if (n != tb.Text) tb.Text = n; });
+            }
+        }
+
+        internal static string Sentences(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return s;
+            return System.Text.RegularExpressions.Regex.Replace(s, @"(?<=[a-z0-9)""'%][.!?])(?<!(?:^|\n|, )[0-9]+\.) (?=[A-Z0-9""(])", "\n");
+        }
+
+        internal static string Caps(string s)
+        {
+            var ch = s.ToCharArray();
+            for (int i = 0; i < ch.Length; i++)
+                if ((i == 0 || ch[i - 1] == ' ' || ch[i - 1] == '"' || ch[i - 1] == '(' || ch[i - 1] == '-') && char.IsLower(ch[i])) ch[i] = char.ToUpperInvariant(ch[i]);
+            return new string(ch);
         }
 
         string optionsOpen;
@@ -963,8 +813,8 @@ namespace IdleMafiaBot
             El<Button>("BtnStartBig").Click += (a, b) => Toggle();
             Pulse("HomeNowGlow");
 
-            var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-            timer.Tick += (a, b) => UpdateTileStatus();
+            var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(Program.Whale ? 5 : 1) };
+            timer.Tick += (a, b) => { if (Closing) timer.Stop(); else { UpdateTileStatus(); PlayHoursTick(); } };
             timer.Start();
             Window.Loaded += (a, b) => UpdateTileStatus();
         }
@@ -972,35 +822,79 @@ namespace IdleMafiaBot
         static void UseDecoFont()
         {
             if (Application.Current == null) return;
+
             try
             {
-                string folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "IdleMafiaBot-fonts");
-                string file = System.IO.Path.Combine(folder, "AbrilFatface-Regular.ttf");
-                using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("IdleMafiaBot.ui.AbrilFatface-Regular.ttf"))
+                foreach (string k in new[] { "Deco", "Serif", "Sans", "Display" })
+                    if (!themeFonts.ContainsKey(k) && Application.Current.Resources[k] != null) themeFonts[k] = Application.Current.Resources[k];
+
+                string folder = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IdleMafiaBot", "fonts");
+                try { System.IO.Directory.CreateDirectory(folder); }
+                catch (Exception) { folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "IdleMafiaBot-fonts"); }
+                var have = new List<string>();
+                foreach (string name in new[] { "LilitaOne-Regular.ttf", "Nunito-Bold.ttf", "Nunito-ExtraBold.ttf" })
                 {
-                    if (s == null) return;
-                    if (!System.IO.File.Exists(file) || new System.IO.FileInfo(file).Length != s.Length)
+                    string file = System.IO.Path.Combine(folder, name);
+                    using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("IdleMafiaBot.ui." + name))
                     {
-                        System.IO.Directory.CreateDirectory(folder);
-                        using (var f = System.IO.File.Create(file)) s.CopyTo(f);
+                        if (s == null) continue;
+                        if (!System.IO.File.Exists(file) || new System.IO.FileInfo(file).Length != s.Length)
+                        {
+                            System.IO.Directory.CreateDirectory(folder);
+                            using (var f = System.IO.File.Create(file)) s.CopyTo(f);
+                        }
+                        have.Add(name);
                     }
                 }
-                Application.Current.Resources["Deco"] = new FontFamily(new Uri(folder + System.IO.Path.DirectorySeparatorChar), "./#Abril Fatface");
+                var uri = new Uri(folder + System.IO.Path.DirectorySeparatorChar);
+                if (have.Contains("LilitaOne-Regular.ttf"))
+                {
+                    var game = new FontFamily(uri, "./#Lilita One, Segoe UI Black");
+                    Application.Current.Resources["Deco"] = game;
+                    Application.Current.Resources["Serif"] = game;
+                }
+                if (have.Contains("Nunito-Bold.ttf"))
+                {
+                    var body = new FontFamily(uri, "./#Nunito, Segoe UI");
+                    Application.Current.Resources["Sans"] = body;
+                    Application.Current.Resources["Display"] = body;
+                }
             }
             catch (Exception) { }
         }
 
-        internal void ShowMoment(Ping k, string title, string text)
+        static readonly Dictionary<string, object> themeFonts = new Dictionary<string, object>();
+
+        internal static bool FontTrouble(Exception e)
+        {
+            for (; e != null; e = e.InnerException)
+                if ((e is System.IO.IOException || e is System.Runtime.InteropServices.COMException)
+                    && ((e.StackTrace ?? "").Contains("MS.Internal.Text.TextInterface") || (e.StackTrace ?? "").Contains("GlyphTypeface"))) return true;
+            return false;
+        }
+
+        internal static bool PlainFonts()
+        {
+            if (Application.Current == null || themeFonts.Count == 0) return false;
+            bool any = false;
+            foreach (var kv in themeFonts)
+                if (!ReferenceEquals(Application.Current.Resources[kv.Key], kv.Value)) { Application.Current.Resources[kv.Key] = kv.Value; any = true; }
+            return any;
+        }
+
+        internal void ShowMoment(Ping k, string title, string text) { ShowMoment(k, title, text, null, null); }
+
+        void ShowMoment(Ping k, string title, string text, string iconKey, Brush accentBrush)
         {
             var box = El<StackPanel>("Toasts");
             string head = Regex.Replace(title ?? "", @"^[^\p{L}\p{N}]+", "").Trim();
             string rarity = new[] { "Forbidden", "Secret", "Mythic", "Legendary", "Epic", "Rare" }.FirstOrDefault(r => head.Contains(r));
-            Brush accent = k == Ping.Rarity && rarity != null ? Res("Rarity" + rarity) : k == Ping.Level ? Res("Xp") : Res("Gold");
-            string icon = k == Ping.Boss || k == Ping.GlobalBoss ? "IcoCrown" : k == Ping.Property ? "IcoHome" : k == Ping.Level ? "IcoStar" : "IcoCrew";
+            Brush accent = accentBrush ?? (k == Ping.Rarity && rarity != null ? Res("Rarity" + rarity) : k == Ping.Level ? Res("Xp") : Res("Gold"));
+            string icon = iconKey ?? (k == Ping.Boss || k == Ping.GlobalBoss ? "IcoCrown" : k == Ping.Property ? "IcoHome" : k == Ping.Level ? "IcoStar" : k == Ping.BigWin ? "IcoBag" : "IcoCrew");
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            var badge = new Border { Width = 40, Height = 40, CornerRadius = new CornerRadius(20), Background = accent, VerticalAlignment = VerticalAlignment.Top };
+            var badge = new Border { Width = 42, Height = 42, CornerRadius = new CornerRadius(21), Background = accent, BorderBrush = Brushes.Black, BorderThickness = new Thickness(2.5), VerticalAlignment = VerticalAlignment.Top };
             badge.Child = new Path { Data = (Geometry)Window.FindResource(icon), Stroke = Res("OnGold"), StrokeThickness = 2, Width = 20, Height = 20,
                                      Stretch = Stretch.Uniform, StrokeLineJoin = PenLineJoin.Round, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
             var words = new StackPanel { Margin = new Thickness(14, 0, 0, 0) };
@@ -1013,7 +907,7 @@ namespace IdleMafiaBot
             bg.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#33291A"), 0));
             bg.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#18160F"), 1));
             var slide = new TranslateTransform(380, 0);
-            var card = new Border { Background = bg, BorderBrush = accent, BorderThickness = new Thickness(1.2), CornerRadius = new CornerRadius(12),
+            var card = new Border { Background = bg, BorderBrush = Brushes.Black, BorderThickness = new Thickness(2.5, 2.5, 2.5, 6), CornerRadius = new CornerRadius(16),
                                     Padding = new Thickness(14, 12, 16, 12), Margin = new Thickness(0, 0, 0, 10), Child = grid, RenderTransform = slide, Opacity = 0 };
             box.Children.Insert(0, card);
             while (box.Children.Count > 3) box.Children.RemoveAt(box.Children.Count - 1);
@@ -1044,10 +938,13 @@ namespace IdleMafiaBot
 
         void UpdateTileStatus()
         {
+            ReadOverlay.Follow(s.ShowReads);
             foreach (var t in tiles)
             {
                 var line = Part<TextBlock>(t, "Status");
                 if (line == null) continue;
+
+                if (t.Name.StartsWith("grp_") && line.TextWrapping != TextWrapping.Wrap) { line.TextWrapping = TextWrapping.Wrap; line.TextTrimming = TextTrimming.None; line.FontSize = 13; }
                 string text = t.IsChecked == true ? TileLine(TileKey(t)) : "";
                 if (line.Text != text) line.Text = text;
             }
@@ -1055,9 +952,13 @@ namespace IdleMafiaBot
             {
                 var count = Part<TextBlock>(g.Item1, "Count");
                 if (count == null) continue;
-                string text = g.Item2.Count(t => t.IsChecked == true) + " of " + g.Item2.Count + " on";
+
+                var seen = g.Item2.Where(t => Shown(t, g.Item1)).ToList();
+                string text = seen.Count == 0 ? "" : seen.Count(t => t.IsChecked == true) + " of " + seen.Count + " on";
                 if (count.Text != text) count.Text = text;
             }
+            SyncBundles();
+            ShowQuickStarts();
             GlowTiles();
             ShowPresetNow();
         }
@@ -1071,22 +972,26 @@ namespace IdleMafiaBot
                 case "Heists": return known(Shown("FavorsText")) ? Shown("FavorsText").Replace(" left", "") + " favors" + (Shown("FavorsText").EndsWith(" left") ? " left" : "") : "";
                 case "Bosses": return known(Shown("BossName")) ? Shown("BossName") + (Shown("BossWhen").Length > 0 ? ", " + Shown("BossWhen") : "") : "";
                 case "Fights": return bot.Count.Fights + " this session";
-                case "WhaleHunt": return "Up to " + s.WhaleHitsNow + " hits";
-                case "CrewFill": return known(Shown("CrewCount")) ? Shown("CrewCount") + " henchmen" : "";
-                case "Reroll": return RollMode();
-                case "TrainCrew": return s.TrainOrder == TrainOrder.Evenly ? "Everyone evenly" : "The best first";
+                case "Crew": return OnCount(CrewSwitches) + (known(Shown("CrewCount")) ? ", " + Shown("CrewCount") : "");
+                case "Animals": return animalLine;
                 case "FamilyWatch": return Shown("FamName") != "Your family" ? Shown("FamName") : "";
-                case "GameStats": { var gs = bot.LastGameStats; return gs != null && gs.Level > 0 ? "Level " + gs.Level + (gs.Respect >= 0 ? ", " + gs.Respect.ToString("N0") + " respect" : "") : ""; }
                 case "Takedown": return known(Shown("TdFree")) ? Shown("TdFree") + " free attacks" : "";
                 case "GiveStamina": return s.StaminaPerk.Trim().Length == 0 ? "Closest perk" : s.StaminaPerk.Trim();
                 case "DefendTerritory": return known(Shown("FamTerritories")) ? Shown("FamTerritories") + " districts" : "";
+                case "Fortify": return s.FortifyDistrict.Trim().Length > 0 ? s.FortifyDistrict.Trim() : "Pick a district";
+                case "VaultDonate": return VaultLine(s);
                 case "Properties": return known(Shown("SafeIncome")) ? Shown("SafeIncome") + " an hour" : "";
                 case "Bank": return Shown("BankText");
-                case "SafehouseUpgrade": return known(Shown("SafeLevel")) ? "Level " + Shown("SafeLevel") : "";
+                case "SafehouseUpgrade": return safeNext;
+                case "GameStats": return "Every 3 hours";
+                case "MarketRelist": return "Every " + s.MarketMinutes + " min";
                 case "SpendPoints": return Shown("PointsText").Length > 0 ? Shown("PointsText") : "On " + Game.StatNames[Math.Max(0, Math.Min(Game.StatNames.Length - 1, s.PointsStat))];
-                case "ShopBuy": { int n = Enumerable.Range(0, 8).Count(i => s.ShopWants(i)); return n + (n == 1 ? " rarity" : " rarities"); }
+                case "ShopBuy": return (s.ShopCashMax > 0 ? "Up to " + SafehouseInfo.Money(s.ShopCashMax) : "Any price") + (s.ShopGoldMax > 0 ? ", gold too" : "");
                 case "Operations": return ops.Count > 0 ? ops[0].Left : "";
-                default: return "";
+                case "Rewards": return OnCount(RewardSwitches);
+                case "ShowReads": return ReadOverlay.Problem ?? "";
+                case "PlayHours": return PlayHours.On(s) ? PlayHours.Show(s.PlayFrom) + " to " + PlayHours.Show(s.PlayTo) : "";
+                default: return key.StartsWith("grp_") ? GroupLine(GroupSwitches(key.Substring(4))) : "";
             }
         }
 
@@ -1098,14 +1003,17 @@ namespace IdleMafiaBot
             { "family", new[] { "sw_FamilyWatch" } }, { "game stats", new[] { "sw_GameStats" } }, { "takedown", new[] { "sw_Takedown" } }, { "give stamina", new[] { "sw_GiveStamina" } },
             { "properties", new[] { "sw_Properties" } }, { "bank", new[] { "sw_Bank" } }, { "safehouse upgrade", new[] { "sw_SafehouseUpgrade" } },
             { "skill points", new[] { "sw_SpendPoints" } }, { "playtime rewards", new[] { "sw_Playtime" } }, { "contracts", new[] { "sw_Contracts" } },
-            { "operations", new[] { "sw_Operations" } }, { "briefcases", new[] { "sw_Briefcases" } }, { "global boss", new[] { "sw_GlobalBoss" } }, { "events", new[] { "sw_Events" } },
+            { "operations", new[] { "sw_Operations" } }, { "briefcases", new[] { "sw_Briefcases" } }, { "crack the safe", new[] { "sw_CrackSafe" } }, { "tournament", new[] { "sw_Tournament" } }, { "trick or treat", new[] { "sw_TrickOrTreat" } }, { "global boss", new[] { "sw_GlobalBoss" } }, { "events", new[] { "sw_Events" } },
+            { "animals", new[] { "sw_Animals" } }, { "relist", new[] { "sw_MarketRelist" } }, { "fortify", new[] { "sw_Fortify" } }, { "vault", new[] { "sw_VaultDonate" } },
             { "gear", new[] { "sw_EquipBest", "sw_Crates", "sw_ShopBuy" } }, { "gear back", new[] { "sw_EquipBest" } },
         };
 
         void GlowTiles()
         {
-            string[] lit;
-            if (doingTask == null || !TaskTiles.TryGetValue(doingTask, out lit)) lit = new string[0];
+            string[] switches;
+            if (doingTask == null || !TaskTiles.TryGetValue(doingTask, out switches)) switches = new string[0];
+            var lit = switches.Select(n => RewardSwitches.Contains(n) ? "tile_Rewards" : FoldedInto.ContainsKey(n) ? FoldedInto[n] : n)
+                .Concat(TaskGroups.Where(g => g.Value.Any(switches.Contains)).Select(g => "grp_" + g.Key)).ToList();
             foreach (var t in tiles)
             {
                 var glow = Part<Border>(t, "Glow");
@@ -1113,7 +1021,7 @@ namespace IdleMafiaBot
                 bool on = lit.Contains(t.Name) && t.IsChecked == true;
                 if (on == (glow.Visibility == Visibility.Visible)) continue;
                 glow.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
-                glow.BeginAnimation(UIElement.OpacityProperty, on
+                glow.BeginAnimation(UIElement.OpacityProperty, on && !Program.Whale
                     ? new DoubleAnimation(0.35, 1, TimeSpan.FromSeconds(0.9)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever }
                     : null);
             }
@@ -1124,8 +1032,11 @@ namespace IdleMafiaBot
             foreach (var p in El<StackPanel>("OptionsBody").Children.OfType<FrameworkElement>())
                 p.Visibility = p.Name == "Opt_" + key ? Visibility.Visible : Visibility.Collapsed;
             if (key == "Properties") PropertyChoices();
+            if (key == "RecruitOn" && recruitFill != null) recruitFill();
             El<TextBlock>("OptionsTitle").Text = title;
             El<Path>("OptionsIcon").Data = icon;
+            optionsOpen = key;
+            ShowOptionsAccount();
             El<ScrollViewer>("OptionsScroll").ScrollToTop();
             var layer = El<Grid>("OptionsLayer");
 
@@ -1137,9 +1048,18 @@ namespace IdleMafiaBot
             var slide = new TranslateTransform(0, 18);
             El<Border>("OptionsPanel").RenderTransform = slide;
             slide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(18, 0, TimeSpan.FromMilliseconds(240)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
-            optionsOpen = key;
+            ShowWhatMatters();
             if (key == "Jobs") { jobsDirty = true; RefreshJobs(); }
             if (key == "Fights") RefreshBigPayers();
+        }
+
+        void ShowOptionsAccount()
+        {
+            string who = (s.Account ?? "").Trim();
+            string text = optionsOpen == "Rejoin" || optionsOpen == "PlayHours" ? "Every account" : who.Length > 0 ? "Account " + who : "";
+            var t = El<TextBlock>("OptionsAccount");
+            t.Text = text;
+            t.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         internal void CloseOptions()
@@ -1149,6 +1069,346 @@ namespace IdleMafiaBot
             var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(130));
             fade.Completed += (a, b) => { if (optionsOpen == null) layer.Visibility = Visibility.Collapsed; };
             layer.BeginAnimation(UIElement.OpacityProperty, fade);
+        }
+
+        static readonly KeyValuePair<string, string[]>[] TaskGroups =
+        {
+            new KeyValuePair<string, string[]>("Energy", new[] { "sw_Jobs", "sw_Heists" }),
+            new KeyValuePair<string, string[]>("Stamina", new[] { "sw_Bosses", "sw_Fights", "sw_WhaleHunt", "sw_GlobalBoss" }),
+            new KeyValuePair<string, string[]>("Crew", new[] { "sw_CrewFill", "tile_Reroll", "sw_TrainCrew", "sw_EquipBest", "sw_Animals" }),
+            new KeyValuePair<string, string[]>("Family", new[] { "sw_FamilyWatch", "sw_Takedown", "sw_GiveStamina", "sw_DefendTerritory", "sw_Fortify", "sw_VaultDonate", "sw_GameStats" }),
+            new KeyValuePair<string, string[]>("Cash", new[] { "sw_Properties", "sw_SafehouseUpgrade", "sw_Bank", "sw_SpendPoints", "sw_ShopBuy", "sw_MarketRelist" }),
+            new KeyValuePair<string, string[]>("Rewards", new[] { "sw_Playtime", "sw_Contracts", "sw_Briefcases", "sw_CrackSafe", "sw_Tournament", "sw_Crates", "sw_Operations" }),
+        };
+
+        static readonly string[] AllTasks = TaskGroups.SelectMany(g => g.Value).Concat(new[] { "sw_Events" }).ToArray();
+
+        static readonly string[] RewardSwitches = { "sw_Playtime", "sw_Contracts", "sw_Briefcases", "sw_CrackSafe", "sw_Tournament", "sw_Crates" };
+
+        static readonly Dictionary<string, string> FoldedInto = new Dictionary<string, string>
+        {
+            { "sw_WhaleHunt", "sw_Fights" }, { "sw_Events", "tile_Rewards" },
+            { "sw_CrewFill", "tile_Crew" }, { "tile_Reroll", "tile_Crew" }, { "sw_TrainCrew", "tile_Crew" }, { "sw_EquipBest", "tile_Crew" },
+        };
+
+        static readonly string[] CrewSwitches = { "sw_CrewFill", "tile_Reroll", "sw_TrainCrew", "sw_EquipBest" };
+        const string CrewTile = "CrewTile";
+
+        static readonly string[] Starter = { "sw_Jobs", "sw_Heists", "sw_Bosses", "sw_GlobalBoss", "sw_CrewFill", "sw_FamilyWatch", "sw_Takedown",
+            "sw_GiveStamina", "sw_Properties", "sw_Bank", "sw_SafehouseUpgrade", "sw_SpendPoints", "sw_Playtime", "sw_Contracts", "sw_Briefcases", "sw_CrackSafe", "sw_Tournament",
+            "sw_Crates", "sw_EquipBest", "sw_Events", "sw_Operations", "sw_Animals" };
+
+        static readonly Tuple<string, string, string[]>[] QuickStarts =
+        {
+            Tuple.Create("New account", "Jobs, heists, bosses and rewards. Spends money on properties, the safehouse, hires, crew slots, animals and operations. No training, shop, rerolls or player fights (a new macro has training and the shop on).", Starter),
+            Tuple.Create("Level up", "The most XP. Spends money on properties, the safehouse, hires, crew slots, animals, operations, training and the shop. No rerolls or player fights. Stamina stays for bosses instead of perks.",
+                         Starter.Where(n => n != "sw_GiveStamina").Concat(new[] { "sw_TrainCrew", "sw_ShopBuy" }).ToArray()),
+            Tuple.Create("Make money", "The most cash. Attacks players and hits big wins again. Spends money on properties, the safehouse, hires, crew slots, animals and operations. No training, shop or rerolls.",
+                         Starter.Where(n => n != "sw_GiveStamina").Concat(new[] { "sw_Fights", "sw_WhaleHunt" }).ToArray()),
+            Tuple.Create("Everything", "Every task on, also rerolls, player fights and defending districts. Spends money on properties, the safehouse, hires, crew slots, rerolls, training, the shop, animals and operations.",
+                         AllTasks),
+        };
+
+        Settings fresh;
+        bool syncingBundles;
+        string quickShown;
+
+        void WireSimple()
+        {
+            fresh = new Settings();
+            foreach (var g in TaskGroups)
+            {
+                string key = g.Key;
+                var members = g.Value;
+                var tile = El<CheckBox>("grp_" + key);
+                tile.Checked += (a, b) => { if (!syncingBundles) SwitchAll(key, members, true); };
+                tile.Unchecked += (a, b) => { if (!syncingBundles) SwitchAll(key, members, false); };
+                tile.ApplyTemplate();
+                var more = tile.Template.FindName("MoreBtn", tile) as Button;
+                if (more != null) more.ToolTip = "Its tasks one by one";
+                if (more != null) more.Click += (a, b) => { b.Handled = true; ShowTasksView(false); ShowCard("grpcard_" + key); };
+            }
+            var rewards = El<CheckBox>("tile_Rewards");
+            rewards.Checked += (a, b) => { if (!syncingBundles) SwitchAll(FreeRewards, RewardSwitches, true); };
+            rewards.Unchecked += (a, b) => { if (!syncingBundles) SwitchAll(FreeRewards, RewardSwitches, false); };
+            var crew = El<CheckBox>("tile_Crew");
+            crew.Checked += (a, b) => { if (!syncingBundles) SwitchAll(CrewTile, CrewSwitches, true); };
+            crew.Unchecked += (a, b) => { if (!syncingBundles) SwitchAll(CrewTile, CrewSwitches, false); };
+            El<RadioButton>("TasksView_Simple").Checked += (a, b) => ShowTasksView(true);
+            El<RadioButton>("TasksView_Full").Checked += (a, b) => ShowTasksView(false);
+            ShowTasksView(s.TasksSimple);
+            WhaleWindow();
+            RerollerWindow();
+            SyncBundles();
+            ShowQuickStarts();
+        }
+
+        void WhaleWindow()
+        {
+            if (!Program.Whale) return;
+            ShowTasksView(false);
+
+            if (!s.WhaleEventsSet)
+            {
+                s.GlobalBoss = s.Briefcases = s.CrackSafe = true;
+                s.WhaleEventsSet = true;
+                foreach (var n in new[] { "sw_GlobalBoss", "sw_Briefcases", "sw_CrackSafe" }) El<CheckBox>(n).IsChecked = true;
+            }
+
+            if (!s.WhaleWaitSet)
+            {
+                s.Jobs = s.Operations = s.Playtime = s.Contracts = s.Crates = true;
+                s.WhaleWaitSet = true;
+                foreach (var n in new[] { "sw_Jobs", "sw_Operations", "sw_Playtime", "sw_Contracts", "sw_Crates" }) El<CheckBox>(n).IsChecked = true;
+            }
+
+            if (!s.WhaleHuntSet)
+            {
+                s.SpendPoints = s.EquipBest = true;
+                s.WhaleHuntSet = true;
+                El<CheckBox>("sw_SpendPoints").IsChecked = true;
+                El<CheckBox>("sw_EquipBest").IsChecked = true;
+                El<ComboBox>("cmb_PointsStat").SelectedIndex = 1;
+            }
+            var eq = El<CheckBox>("sw_EquipBest");
+            eq.SetResourceReference(FrameworkElement.StyleProperty, "TaskTile");
+            eq.Tag = Window.FindResource("IcoShield");
+            eq.Content = "Equip Best Gear";
+            eq.ToolTip = "AUTO EQUIP BEST on the crew page every few hours, so every fight has your strongest gear. Only while it waits for stamina.";
+            eq.Visibility = Visibility.Visible;
+            El<CheckBox>("sw_SpendPoints").ToolTip = "On the stat you pick. Max Stamina means more fights.";
+            var accent = El<CheckBox>("sw_GlobalBoss").TryFindResource("TileAccent");
+
+            var ev = (FrameworkElement)El<CheckBox>("sw_Events").Parent;
+            var opts = (Panel)ev.Parent;
+            int at = opts.Children.IndexOf(ev);
+            for (int i = Math.Max(0, at - 1); i <= Math.Min(opts.Children.Count - 1, at + 1); i++) opts.Children[i].Visibility = Visibility.Collapsed;
+            El<CheckBox>("tile_Rewards").ToolTip = "Lucky Briefcases and Crack the Safe come first. Playtime rewards, contract tasks, the Tournament and crates only while it waits for stamina.";
+
+            foreach (var n in new[] { "sw_Jobs", "sw_Operations" }) El<CheckBox>(n).Uid = "";
+            El<CheckBox>("sw_Jobs").ToolTip = "The most XP jobs with the energy. Only while it waits for stamina, so no fight is lost.";
+            El<CheckBox>("sw_Operations").ToolTip = "Collected and started again in every free slot, the most XP per hour. Only while it waits for stamina.";
+            El<CheckBox>("sw_GlobalBoss").ToolTip = "While one is up it comes first and every stamina point goes on it. The hunt waits until it's down.";
+            Func<string, string[], FrameworkElement> group = (title, names) =>
+            {
+                var row = new UniformGrid { Columns = names.Length, Rows = 1 };
+                foreach (var n in names)
+                {
+                    var t = El<CheckBox>(n);
+                    t.Resources["TileAccent"] = t.TryFindResource("TileAccent") ?? accent;
+                    if (n != "sw_GlobalBoss" && accent != null) t.Resources["TileAccent"] = accent;
+                    ((Panel)t.Parent).Children.Remove(t);
+                    row.Children.Add(t);
+                }
+                var g = new HeaderedContentControl { Header = title, Content = row, Margin = new Thickness(0, 0, 2, 12) };
+                g.SetResourceReference(FrameworkElement.StyleProperty, "TaskGroup");
+                return g;
+            };
+            var full = El<StackPanel>("TasksFullView");
+            foreach (UIElement c in full.Children) c.Visibility = Visibility.Collapsed;
+            full.Children.Insert(0, group("While it waits", new[] { "sw_GlobalBoss", "tile_Rewards", "sw_Jobs", "sw_Operations" }));
+            full.Children.Insert(0, group("Hunting", new[] { "sw_Fights", "sw_Animals", "sw_Bank", "sw_SpendPoints", "sw_EquipBest" }));
+            El<TextBlock>("LogoText").Text = Program.Name;
+
+            var logo = El<Grid>("LogoIcon");
+            try
+            {
+                using (var ico = Assembly.GetExecutingAssembly().GetManifestResourceStream("IdleMafiaBot.ui.app_whale.ico"))
+                {
+                    var dec = new System.Windows.Media.Imaging.IconBitmapDecoder(ico, System.Windows.Media.Imaging.BitmapCreateOptions.None, System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+                    var big = dec.Frames.OrderByDescending(fr => fr.PixelWidth).First();
+                    logo.Children.Clear();
+                    var img = new Image { Source = big, Stretch = Stretch.Uniform };
+                    RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                    logo.Children.Add(img);
+                }
+            }
+            catch (Exception) { }
+
+            UniformGrid counters = null;
+            foreach (var n in new[] { "TotJobs", "TotHelps", "TotBoss" })
+                for (DependencyObject d = El<FrameworkElement>(n); d != null; d = LogicalTreeHelper.GetParent(d))
+                    if (d is ContentControl) { ((ContentControl)d).Visibility = Visibility.Collapsed; counters = LogicalTreeHelper.GetParent(d) as UniformGrid; break; }
+            if (counters != null) counters.Columns = 3;
+            for (DependencyObject d = El<FrameworkElement>("TotRewards"); d != null; d = LogicalTreeHelper.GetParent(d))
+                if (d is ContentControl) { ((ContentControl)d).Tag = Window.FindResource("IcoBag"); break; }
+            El<FrameworkElement>("WhaleOnlyOpts").Visibility = Visibility.Visible;
+            El<FrameworkElement>("sw_AnimalPremium").Visibility = Visibility.Visible;
+
+            El<FrameworkElement>("sw_WarTargetsOnly").Visibility = Visibility.Collapsed;
+            ((FrameworkElement)((FrameworkElement)El<FrameworkElement>("QuickPresets").Parent).Parent).Visibility = Visibility.Collapsed;
+        }
+
+        void RerollerWindow()
+        {
+            if (!Program.Reroller) return;
+            ShowTasksView(false);
+            var full = El<StackPanel>("TasksFullView");
+            foreach (UIElement c in full.Children) c.Visibility = Visibility.Collapsed;
+            var card = new Border { Margin = new Thickness(0, 0, 2, 12) };
+            card.SetResourceReference(FrameworkElement.StyleProperty, "Card");
+            var p = new StackPanel();
+            var title = new TextBlock { Text = "Reroll to Forbidden", Margin = new Thickness(0, 0, 0, 8) };
+            title.SetResourceReference(FrameworkElement.StyleProperty, "CardTitle");
+            p.Children.Add(title);
+            var hint = new TextBlock { Margin = new Thickness(0, 0, 0, 12),
+                Text = "Elite rerolls until your whole crew is Forbidden." };
+            hint.SetResourceReference(FrameworkElement.StyleProperty, "Hint");
+            p.Children.Add(hint);
+            var values = Settings.RerollerAmounts.ToList();
+            if (!values.Contains(s.RerollerLimit)) { values.Add(s.RerollerLimit); values.Sort(); }
+            var combo = new ComboBox { Height = 36, Width = 300, HorizontalAlignment = HorizontalAlignment.Left, ToolTip = "Taken out of the bank each time the cash runs out" };
+            foreach (var v in values) combo.Items.Add("Take " + SafehouseInfo.Money(v) + " out of the bank");
+            combo.SelectedIndex = values.IndexOf(s.RerollerLimit);
+            combo.SelectionChanged += (a, b) => { if (combo.SelectedIndex >= 0) { s.RerollerLimit = values[combo.SelectedIndex]; Save(); } };
+            p.Children.Add(combo);
+
+            foreach (var sw in new[] { Tuple.Create("Do jobs on full energy", "RerollerJobs"), Tuple.Create("Give stamina gifts on full stamina", "RerollerGifts") })
+            {
+                var f = typeof(Settings).GetField(sw.Item2);
+                var box = new CheckBox { Content = sw.Item1, Margin = new Thickness(0, 12, 0, 0), IsChecked = (bool)f.GetValue(s), HorizontalAlignment = HorizontalAlignment.Left, Width = 300 };
+                box.SetResourceReference(FrameworkElement.StyleProperty, "Switch");
+                box.Checked += (a, b) => { f.SetValue(s, true); Save(); };
+                box.Unchecked += (a, b) => { f.SetValue(s, false); Save(); };
+                p.Children.Add(box);
+            }
+            var counts = new TextBlock { Margin = new Thickness(0, 14, 0, 0), FontSize = 15 };
+            counts.SetResourceReference(TextBlock.ForegroundProperty, "Text");
+            p.Children.Add(counts);
+            card.Child = p;
+            full.Children.Insert(0, card);
+            El<TextBlock>("LogoText").Text = Program.Name;
+
+            var logo = El<Grid>("LogoIcon");
+            logo.Children.Clear();
+
+            logo.Width = logo.Height = 26;
+            logo.Margin = new Thickness(0, 6, 10, 0);
+            logo.Children.Add(new System.Windows.Shapes.Path { Stretch = Stretch.Uniform,
+                Stroke = new SolidColorBrush(Color.FromRgb(0xE3, 0xB5, 0x3C)), StrokeThickness = 2.6,
+                StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round,
+                Data = (Geometry)Window.FindResource("IcoReroll") });
+            foreach (var n in new[] { "BtnUpdate", "UpdateStatus" }) El<FrameworkElement>(n).Visibility = Visibility.Collapsed;
+            ((FrameworkElement)((FrameworkElement)El<FrameworkElement>("QuickPresets").Parent).Parent).Visibility = Visibility.Collapsed;
+            CrewInfo crew = null;
+            bot.CrewRead += i => crew = i;
+            int startRolls = bot.Count.Rerolls;
+            bool was = false;
+            var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            timer.Tick += (a, b) =>
+            {
+                if (Closing) { timer.Stop(); return; }
+                if (bot.RerollOnly && !was) startRolls = bot.Count.Rerolls;
+                was = bot.RerollOnly;
+                var c = crew;
+                string forb = c != null && c.Henchmen > 0 ? "   ·   " + c.ByRarity[7] + " of " + Math.Max(0, c.Henchmen - 1) + " Forbidden" : "";
+                counts.Text = (bot.Count.Rerolls - startRolls) + " rerolls this Start   ·   spent " + SafehouseInfo.Money((long)Math.Max(0, bot.RerollerSpent)) + forb;
+            };
+            timer.Start();
+        }
+
+        internal void ShowTasksView(bool simple)
+        {
+            Show("TasksSimpleView", simple);
+            Show("TasksFullView", !simple);
+            var rb = El<RadioButton>(simple ? "TasksView_Simple" : "TasksView_Full");
+            if (rb.IsChecked != true) rb.IsChecked = true;
+            if (s.TasksSimple != simple) { s.TasksSimple = simple; Save(); }
+
+            Window.Dispatcher.BeginInvoke(new Action(UpdateTileStatus), System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+
+        void ShowCard(string name)
+        {
+            var card = El<FrameworkElement>(name);
+            Window.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                card.BringIntoView();
+                card.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.35, 1, TimeSpan.FromMilliseconds(380)) { RepeatBehavior = new RepeatBehavior(2) });
+            }), System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+
+        const string FreeRewards = "FreeRewards";
+
+        void SwitchAll(string key, string[] members, bool on)
+        {
+            if (!on) s.GroupsOff = Settings.GroupsOffWith(s.GroupsOff, key, members.Where(IsOn).Select(SwitchField));
+            var was = on ? Settings.GroupOff(s.GroupsOff, key) : new List<string>();
+            var pick = !on ? members.ToList() : members.Where(n => was.Contains(SwitchField(n))).ToList();
+            if (pick.Count == 0) pick = members.Where(n => (bool)typeof(Settings).GetField(SwitchField(n)).GetValue(fresh)).ToList();
+            if (pick.Count == 0) pick = members.ToList();
+            foreach (var n in pick) El<CheckBox>(n).IsChecked = on;
+            Save();
+            bot.Log("Tasks: " + string.Join(", ", pick.Select(n => El<CheckBox>(n).Content)) + (on ? " on" : " off"));
+            SyncBundles();
+        }
+
+        void SyncBundles()
+        {
+            if (fresh == null) return;
+            syncingBundles = true;
+            try
+            {
+                foreach (var g in TaskGroups)
+                {
+                    var tile = El<CheckBox>("grp_" + g.Key);
+                    Lit(tile, g.Value);
+                    var on = g.Value.Where(IsOn).Select(n => Convert.ToString(El<CheckBox>(n).Content)).ToList();
+                    string tip = on.Count == 0 ? "All off. A click turns them back on." : "On are " + string.Join(", ", on) + ". A click turns them all off.";
+                    if (!Equals(tile.ToolTip, tip)) tile.ToolTip = tip;
+                }
+                Lit(El<CheckBox>("tile_Rewards"), RewardSwitches);
+                Lit(El<CheckBox>("tile_Crew"), CrewSwitches);
+            }
+            finally { syncingBundles = false; }
+        }
+
+        void Lit(CheckBox tile, string[] members) { bool any = members.Any(IsOn); if (tile.IsChecked != any) tile.IsChecked = any; }
+        bool IsOn(string name) { return El<CheckBox>(name).IsChecked == true; }
+        string OnCount(string[] members) { return members.Count(IsOn) + " of " + members.Length + " on"; }
+
+        string GroupLine(string[] members) { var on = members.Where(IsOn).Select(n => El<CheckBox>(n).Content).ToList(); return OnCount(members) + (on.Count > 0 ? "\n" + string.Join(", ", on) : ""); }
+        static string[] GroupSwitches(string key) { return TaskGroups.First(g => g.Key == key).Value; }
+
+        static string SwitchField(string name) { return name == "tile_Reroll" ? "CrewReroll" : name.Substring(name.IndexOf('_') + 1); }
+
+        static Preset QuickPreset(Tuple<string, string, string[]> q)
+        {
+            var p = new Preset { Name = q.Item1 };
+            foreach (var n in AllTasks)
+                p.Values.Add(new KeyValuePair<string, string>(SwitchField(n), q.Item3.Contains(n) ? "True" : "False"));
+            return p;
+        }
+
+        void ShowQuickStarts()
+        {
+            var now = QuickStarts.FirstOrDefault(q => QuickPreset(q).Matches(s));
+            string shown = now == null ? "" : now.Item1;
+            if (shown == quickShown) return;
+            quickShown = shown;
+            var box = El<WrapPanel>("QuickPresets");
+            box.Children.Clear();
+            foreach (var q in QuickStarts)
+            {
+                var p = QuickPreset(q);
+                bool on = q == now;
+                var b = new Button { Style = (Style)Window.FindResource("Btn"), Content = (on ? "✓ " : "") + q.Item1, Padding = new Thickness(14, 7, 14, 7),
+                                     Margin = new Thickness(0, 0, 8, 0), ToolTip = q.Item2 };
+                if (on) b.Foreground = Res("Gold");
+                b.Click += (a, e) => UseQuickStart(p);
+                box.Children.Add(b);
+            }
+        }
+
+        void UseQuickStart(Preset p)
+        {
+            p.ApplyTo(s);
+            s.RerollsFirst = false;
+            Save();
+            RefreshControls();
+            bot.Log("Quick start: " + p.Name);
+            SyncBundles();
+            ShowQuickStarts();
         }
 
         List<Preset> presets;
@@ -1205,19 +1465,17 @@ namespace IdleMafiaBot
                 row.Children.Add(words);
                 var buttons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
                 Grid.SetColumn(buttons, 1);
-                var use = new Button { Style = (Style)Window.FindResource(on ? "Btn" : "PrimaryBtn"), Content = "Use", Padding = new Thickness(16, 8, 16, 8), IsEnabled = !on };
+
+                var use = new Button { Style = (Style)Window.FindResource(on ? "Btn" : "PrimaryBtn"), Content = "Use", Padding = new Thickness(16, 8, 16, 8), IsEnabled = !p.Matches(s, true) };
                 use.Click += (a, b) => UsePreset(preset);
                 var copy = new Button { Style = (Style)Window.FindResource("Btn"), Content = "Copy code", Padding = new Thickness(14, 8, 14, 8), Margin = new Thickness(8, 0, 0, 0),
-                                        ToolTip = "Copies this preset's code: in our Discord, /preset share and paste it" };
+                                        ToolTip = "Copies this preset's code. In our Discord type /preset share and paste it" };
                 copy.Click += (a, b) =>
                 {
 
-                    try { Clipboard.SetText(preset.Code()); PresetSays("\"" + preset.Name + "\" copied. In our Discord type /preset share and paste it: others press Get code, then \"Add a shared code\"."); }
+                    try { Clipboard.SetText(preset.Code()); PresetSays("\"" + preset.Name + "\" copied. In our Discord type /preset share and paste it. Others press Get code, then \"Add a shared code\"."); }
                     catch (Exception) { PresetSays("Couldn't copy it. Try again."); }
                 };
-                var share = new Button { Style = (Style)Window.FindResource("Btn"), Content = "Share", Padding = new Thickness(14, 8, 14, 8), Margin = new Thickness(8, 0, 0, 0),
-                                         ToolTip = "Posts this preset as a card in our Discord, with Add to my bot for others (needs Remote control from Discord)" };
-                share.Click += (a, b) => SharePreset(preset);
                 bool asked = deleteAsked == p.Name;
                 var del = new Button { Style = (Style)Window.FindResource("GhostBtn"), Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(6, 0, 0, 0),
                                        Content = new TextBlock { Text = asked ? "Sure? Delete" : "Delete", FontWeight = FontWeights.SemiBold, Foreground = asked ? Res("BloodRed") : Res("Text2") } };
@@ -1238,21 +1496,282 @@ namespace IdleMafiaBot
                     use.Style = (Style)Window.FindResource("Btn");
                 }
                 buttons.Children.Add(use);
-                buttons.Children.Add(share);
                 buttons.Children.Add(copy);
                 buttons.Children.Add(del);
                 row.Children.Add(buttons);
                 list.Children.Add(new Border { Style = (Style)Window.FindResource("OptLine"), Child = row });
             }
             ShowPresetNow();
+            ShowPlayHours();
         }
 
-        void SharePreset(Preset p)
+        internal sealed class SearchHit
         {
-            string why = bot.Remote.Share(p.Code());
-            if (why == "off") PresetSays("To share with one click, switch on Stats in our Discord and Remote control from Discord (Settings). Or press Copy code and type /preset share in our Discord.");
-            else if (why != null) PresetSays("\"" + p.Name + "\" is too big to share this way. Press Copy code and type /preset share in our Discord.");
-            else { PresetSays("Sharing \"" + p.Name + "\" in our Discord... (up to 15 seconds)"); bot.Log("Preset: sharing " + p.Name + " in our Discord"); }
+            public string Title, Hint, Where, Page, Key, KeyTitle;
+            public FrameworkElement El;
+            public Geometry Icon;
+            public bool Tile;
+        }
+
+        List<SearchHit> searchIndex;
+
+        static readonly string[] OwnOffOptions = { "FightsOpts", "RerollOpts", "HireOpts" };
+
+        void WireSearch()
+        {
+            var box = El<TextBox>("SearchBox");
+            box.TextChanged += (a, b) =>
+            {
+                El<TextBlock>("SearchHint").Visibility = box.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+                ShowSearch(box.Text);
+            };
+            box.GotKeyboardFocus += (a, b) => { if (box.Text.Trim().Length > 0) ShowSearch(box.Text); };
+            box.PreviewKeyDown += (a, b) =>
+            {
+                if (b.Key == Key.Escape) { box.Text = ""; El<System.Windows.Controls.Primitives.Popup>("SearchPop").IsOpen = false; b.Handled = true; }
+                else if (b.Key == Key.Enter) { var first = Search(box.Text).FirstOrDefault(); if (first != null) GoTo(first); b.Handled = true; }
+            };
+        }
+
+        internal List<SearchHit> SearchIndex()
+        {
+            if (searchIndex != null) return searchIndex;
+            var list = new List<SearchHit>();
+            object taskTile = Window.TryFindResource("TaskTile"), optTile = Window.TryFindResource("OptTile"), optLine = Window.TryFindResource("OptLine"),
+                   hint = Window.TryFindResource("Hint"), action = Window.TryFindResource("ActionTile"), groupStyle = Window.TryFindResource("TaskGroup");
+            Func<DependencyObject, string> group = d =>
+            {
+                for (; d != null; d = LogicalTreeHelper.GetParent(d))
+                {
+                    var h = d as HeaderedContentControl;
+                    if (h != null && h.Header is string) return (string)h.Header;
+                }
+                return "";
+            };
+
+            foreach (var page in new[] { "Jobs", "Settings" })
+            {
+                var all = new List<FrameworkElement>();
+                Collect(page == "Jobs" ? El<FrameworkElement>("TasksFullView") : El<FrameworkElement>("PageSettings"), all);
+                string pageName = page == "Jobs" ? "Tasks" : "Settings";
+                foreach (var e in all)
+                {
+                    var t = e as CheckBox;
+                    if (t != null && t.Style == taskTile && t.Name.Length > 0 && !t.Name.StartsWith("grp_") && t.Content is string)
+                    {
+                        string key = TileKey(t);
+                        bool opts = t.Uid == "1" && Window.FindName("Opt_" + key) != null;
+                        list.Add(new SearchHit { Title = (string)t.Content, Hint = t.ToolTip as string ?? "", Where = pageName + ", " + group(t), Page = page,
+                                                 Key = opts ? key : null, KeyTitle = (string)t.Content, El = t, Icon = t.Tag as Geometry, Tile = true });
+                        continue;
+                    }
+                    var b = e as Button;
+                    if (b != null && b.Style == action && b.Content is TextBlock && b.Visibility == Visibility.Visible)
+                    {
+                        list.Add(new SearchHit { Title = ((TextBlock)b.Content).Text, Hint = "", Where = pageName + ", Tools", Page = page, El = b, Tile = true });
+                        continue;
+                    }
+                    var g = e as HeaderedContentControl;
+                    if (page == "Settings" && g != null && g.Style == groupStyle && g.Header is string)
+                        list.Add(new SearchHit { Title = (string)g.Header, Hint = "", Where = "Settings", Page = page, El = g, Tile = true });
+                }
+            }
+
+            foreach (var p in El<StackPanel>("OptionsBody").Children.OfType<FrameworkElement>().Where(x => x.Name.StartsWith("Opt_")))
+            {
+                string key = p.Name.Substring(4);
+                var tile = (Window.FindName("sw_" + key) ?? Window.FindName("tile_" + key)) as CheckBox;
+                string title = tile != null ? tile.Content as string : key == "Presets" ? "Presets" : null;
+                if (title == null) continue;
+                var icon = tile != null ? tile.Tag as Geometry : Window.TryFindResource("IcoSliders") as Geometry;
+                var tileHit = list.FirstOrDefault(h => h.El == tile);
+                string where = tileHit != null ? tileHit.Page : "Jobs";
+                var all = new List<FrameworkElement>();
+                Collect(p, all);
+                foreach (var e in all)
+                {
+                    string words = null, more = "";
+                    var c = e as CheckBox;
+                    if (c != null && c.Style == optTile && c.Content is string) { words = (string)c.Content; more = c.ToolTip as string ?? ""; }
+                    var row = e as Border;
+                    if (row != null && row.Style == optLine)
+                    {
+                        var texts = new List<FrameworkElement>();
+                        Collect(row, texts);
+                        var plain = texts.OfType<TextBlock>().Where(x => x.Name.Length == 0 && !string.IsNullOrWhiteSpace(x.Text)).ToList();
+                        var label = plain.FirstOrDefault(x => x.Style != hint && x.FontSize >= 14);
+                        if (label != null)
+                        {
+                            words = label.Text;
+                            var h = plain.FirstOrDefault(x => x.Style == hint);
+                            more = h != null ? h.Text : "";
+                        }
+                    }
+                    if (words == null) continue;
+                    list.Add(new SearchHit { Title = words, Hint = more, Where = title, Page = where, Key = key, KeyTitle = title, El = e, Icon = icon });
+                }
+            }
+            return searchIndex = list;
+        }
+
+        internal List<SearchHit> Search(string typed)
+        {
+            var words = (typed ?? "").ToLowerInvariant().Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length == 0 || words.Sum(w => w.Length) < 2) return new List<SearchHit>();
+            Func<string, bool> all = t => words.All(w => t.ToLowerInvariant().Contains(w));
+            return SearchIndex()
+                .Where(h => all(h.Title + " " + h.Hint + " " + h.Where) && SearchShown(h))
+                .OrderBy(h => all(h.Title) ? 0 : all(h.Title + " " + h.Where) ? 1 : 2).ThenBy(h => h.Tile ? 0 : 1)
+                .GroupBy(h => h.Title + "|" + h.Where).Select(x => x.First())
+                .Take(12).ToList();
+        }
+
+        bool SearchShown(SearchHit h)
+        {
+            for (DependencyObject d = h.El; d != null; d = LogicalTreeHelper.GetParent(d))
+            {
+                var f = d as FrameworkElement;
+                if (f == null) continue;
+                if (f.Name.StartsWith("Opt_") || f.Name.StartsWith("Page") || f.Name == "TasksFullView") return true;
+                if (f.Visibility != Visibility.Visible && !TaskOptions.ContainsValue(f.Name) && Array.IndexOf(OwnOffOptions, f.Name) < 0) return false;
+            }
+            return true;
+        }
+
+        void ShowSearch(string typed)
+        {
+            var pop = El<System.Windows.Controls.Primitives.Popup>("SearchPop");
+            var list = El<StackPanel>("SearchList");
+            list.Children.Clear();
+            if (typed.Trim().Length == 0) { pop.IsOpen = false; return; }
+            var hits = Search(typed);
+            if (hits.Count == 0)
+                list.Children.Add(new TextBlock { Text = typed.Trim().Length < 2 ? "Type a little more" : "Nothing found", FontSize = 13, Foreground = Res("Text3"), Margin = new Thickness(10, 8, 10, 8) });
+            foreach (var h in hits)
+            {
+                var hit = h;
+                var words = new StackPanel();
+                words.Children.Add(new TextBlock { Text = h.Title, FontSize = 14, Foreground = Res("Text"), TextTrimming = TextTrimming.CharacterEllipsis });
+                words.Children.Add(new TextBlock { Text = h.Where, FontSize = 12, Foreground = Res("Text3"), TextTrimming = TextTrimming.CharacterEllipsis });
+                var row = new Border { Child = words, Padding = new Thickness(10, 6, 10, 6), CornerRadius = new CornerRadius(9), Background = Brushes.Transparent, Cursor = Cursors.Hand,
+                                       ToolTip = h.Hint.Length > 0 ? h.Hint : null };
+                row.MouseEnter += (a, b) => row.Background = new SolidColorBrush(Color.FromArgb(0x30, 0xD4, 0xAF, 0x37));
+                row.MouseLeave += (a, b) => row.Background = Brushes.Transparent;
+                row.MouseLeftButtonUp += (a, b) => GoTo(hit);
+                list.Children.Add(row);
+            }
+            pop.IsOpen = true;
+        }
+
+        internal void GoTo(SearchHit h)
+        {
+            El<System.Windows.Controls.Primitives.Popup>("SearchPop").IsOpen = false;
+            if (optionsOpen != null) CloseOptions();
+            El<RadioButton>("Rail" + h.Page).IsChecked = true;
+            if (h.Page == "Jobs" && El<FrameworkElement>("TasksFullView").Visibility != Visibility.Visible && (h.Tile || h.Key == null)) ShowTasksView(false);
+            FrameworkElement target = h.El;
+            if (h.Key != null) OpenOptions(h.Key, h.KeyTitle, h.Icon);
+            if (h.Tile && h.Key != null) target = null;
+            if (target == null) return;
+            Window.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                target.BringIntoView();
+                target.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.25, 1, TimeSpan.FromMilliseconds(380)) { RepeatBehavior = new RepeatBehavior(3) });
+            }), System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+
+        readonly PlayHours playHours = new PlayHours();
+        bool playHoursTurns;
+        bool playQuiet;
+
+        void WirePlayHours()
+        {
+            foreach (var name in new[] { "cmb_PlayFrom", "cmb_PlayTo", "cmb_PlayOther" })
+            {
+                var c = El<ComboBox>(name);
+                string field = name.Substring(4);
+                c.SelectionChanged += (a, b) =>
+                {
+                    var it = c.SelectedItem as ComboBoxItem;
+                    if (playQuiet || it == null) return;
+                    typeof(Settings).GetField(field).SetValue(s, (string)it.Tag);
+                    Save();
+                    PlayHoursTick();
+                };
+            }
+            ShowPlayHours();
+        }
+
+        void ShowPlayHours()
+        {
+            if (!(Window.FindName("cmb_PlayOther") is ComboBox)) return;
+            playQuiet = true;
+            try
+            {
+                foreach (var f in new[] { "PlayFrom", "PlayTo" })
+                {
+                    string now = PlayHours.Show((string)typeof(Settings).GetField(f).GetValue(s));
+                    var times = PlayHours.Times.ToList();
+                    if (PlayHours.Minutes(now) >= 0 && !times.Contains(now)) { times.Add(now); times.Sort(StringComparer.Ordinal); }
+                    Fill(El<ComboBox>("cmb_" + f), times.Select(x => Tuple.Create(x, x)), now);
+                }
+                var other = new List<Tuple<string, string>> { Tuple.Create("", "Stop") };
+                other.AddRange((presets ?? new List<Preset>()).Select(p => Tuple.Create(p.Name, p.Name)));
+                string picked = (s.PlayOther ?? "").Trim();
+                var known = other.FirstOrDefault(o => o.Item1.Length > 0 && Preset.SameName(o.Item1, picked));
+                if (picked.Length > 0 && known == null) other.Add(Tuple.Create(picked, picked + " (not saved)"));
+                Fill(El<ComboBox>("cmb_PlayOther"), other, known != null ? known.Item1 : picked);
+            }
+            finally { playQuiet = false; }
+        }
+
+        static void Fill(ComboBox c, IEnumerable<Tuple<string, string>> items, string pick)
+        {
+            var list = items.ToList();
+            bool same = c.Items.Count == list.Count && list.Select((x, i) => c.Items[i] is ComboBoxItem && Equals(((ComboBoxItem)c.Items[i]).Tag, x.Item1)
+                                                                             && Equals(((ComboBoxItem)c.Items[i]).Content, x.Item2)).All(x => x);
+            if (!same)
+            {
+                c.Items.Clear();
+                foreach (var x in list) c.Items.Add(new ComboBoxItem { Content = x.Item2, Tag = x.Item1 });
+            }
+            c.SelectedIndex = Math.Max(0, list.FindIndex(x => x.Item1 == pick));
+        }
+
+        void PlayHoursTick()
+        {
+            if (Program.Reroller || Program.Whale) return;
+            if (!Covered && !args.Contains("--demo"))
+            {
+                var st = playHours.Tick(s, DateTime.Now, bot.Running, presets, args.Contains("--restarted"));
+                if (st.Changed) { Save(); RefreshControls(); ShowPresets(); }
+                if (st.Log != null) bot.Log(st.Log);
+                if (st.Stop && bot.Running)
+                {
+                    playHoursTurns = bot.InTurns;
+                    bot.Stop(); ShowState("Stopping");
+                }
+                else if (st.Start && !bot.Running)
+                {
+                    var seen = bot.InstancesSeen ?? new List<Instance>();
+                    if (playHoursTurns && seen.Count(i => i.Name != null) > 1) { Save(); bot.StartAll(seen); }
+                    else bot.Start();
+                    ShowState("Starting");
+                }
+            }
+            string line = PlayHours.Line(s, DateTime.Now, bot.Running, presets);
+
+            var held = bot.ProHeldBack;
+            string heldLine = bot.Running && held != null && held.Count > 0 ? "Plays 2 accounts. " + string.Join(", ", held) + (held.Count == 1 ? " waits" : " wait") + " for Pro" : "";
+            foreach (var name in new[] { "HomeHours", "PlayHoursNow" })
+            {
+                var t = El<TextBlock>(name);
+                string want = name == "HomeHours" && heldLine.Length > 0 ? (line.Length > 0 ? line + "\n" : "") + heldLine : line;
+                if (t.Text != want) t.Text = want;
+                if (name == "HomeHours") { var hv = want.Length > 0 ? Visibility.Visible : Visibility.Collapsed; if (t.Visibility != hv) t.Visibility = hv; continue; }
+                var v = line.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                if (t.Visibility != v) t.Visibility = v;
+            }
         }
 
         bool SavePresets()
@@ -1297,7 +1816,8 @@ namespace IdleMafiaBot
             Save();
             RefreshControls();
             deleteAsked = null;
-            PresetSays("Using \"" + p.Name + "\"." + (skipped > 0 ? " " + skipped + " of its settings didn't fit this version and stay as they were." : ""));
+            string left = LeavesLine(p);
+            PresetSays("Using \"" + p.Name + "\"." + (skipped > 0 ? " " + skipped + " of its settings didn't fit this version and stay as they were." : "") + (left.Length > 0 ? " " + left : ""));
             bot.Log("Preset: using " + p.Name + (skipped > 0 ? " (" + skipped + " settings left as they were)" : ""));
             ShowPresets();
         }
@@ -1305,13 +1825,12 @@ namespace IdleMafiaBot
         List<string> PresetTasks(Preset p, bool on)
         {
             var names = new List<string>();
-            foreach (var t in tiles)
+            foreach (var n in AllTasks)
             {
-                string field = t.Name == "tile_Reroll" ? "CrewReroll" : TileKey(t);
-                string v = p.Value(field);
+                string v = p.Value(SwitchField(n));
                 if (v == null) continue;
                 bool isOn = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase);
-                if (isOn == on) names.Add(Convert.ToString(t.Content));
+                if (isOn == on) names.Add(Convert.ToString(El<CheckBox>(n).Content));
             }
             return names;
         }
@@ -1330,12 +1849,93 @@ namespace IdleMafiaBot
             El<TextBlock>("PresetPreviewTitle").Text = "Add \"" + p.Name + "\"?" + (taken ? " It replaces your preset of that name." : "");
             var on = PresetTasks(p, true);
             var off = PresetTasks(p, false);
-            El<TextBlock>("PresetPreviewOn").Text = "On: " + (on.Count == 0 ? "nothing" : string.Join(", ", on));
-            El<TextBlock>("PresetPreviewOff").Text = "Off: " + (off.Count == 0 ? "nothing" : string.Join(", ", off));
+            El<TextBlock>("PresetPreviewOn").Text = "Turns on " + (on.Count == 0 ? "nothing" : string.Join(", ", on));
+            El<TextBlock>("PresetPreviewOff").Text = "Turns off " + (off.Count == 0 ? "nothing" : string.Join(", ", off));
+
+            var money = PresetMoney(p);
+            El<TextBlock>("PresetPreviewMoney").Text = string.Join("\n", money);
+            Show("PresetPreviewMoney", money.Count > 0);
+            El<TextBlock>("PresetPreviewLeft").Text = LeavesLine(p);
+            Show("PresetPreviewLeft", LeavesLine(p).Length > 0);
             preview.Visibility = Visibility.Visible;
-            PresetSays(p.Newer > 0 ? "This code is from a newer version of the bot: " + p.Newer + (p.Newer == 1 ? " setting" : " settings")
-                                     + " in it won't work here. Update the bot (Settings → Check for updates) to get the whole preset."
+            PresetSays(p.Newer > 0 ? "This code is from a newer version of the macro. " + p.Newer + (p.Newer == 1 ? " setting" : " settings")
+                                     + " in it won't work here. Update the macro (Settings → Check for updates) to get the whole preset."
                                    : "Your Discord links and your account stay as they are.");
+        }
+
+        static readonly Tuple<string, Func<Settings, string>>[] MoneySettings =
+        {
+            Tuple.Create<string, Func<Settings, string>>("Shop cash", x => ShopCashName(x.ShopCashMax)),
+            Tuple.Create<string, Func<Settings, string>>("Shop gold", x => ShopGoldName(x.ShopGoldMax)),
+            Tuple.Create<string, Func<Settings, string>>("Shop bank", x => !x.ShopWithdraw ? "Don't use the bank" : x.ShopBankFrom == (int)Rarity.Mythic ? "Mythic and up" : "Secret and up"),
+            Tuple.Create<string, Func<Settings, string>>("Hire with", x => x.CrewRollType == CrewRoll.Street ? "Street $10K" : x.CrewRollType == CrewRoll.Professional ? "Pro $10M" : "Elite $10B"),
+            Tuple.Create<string, Func<Settings, string>>("During Recruitment Luck", x => x.CrewLuckRoll == LuckRoll.Same ? "Same" : x.CrewLuckRoll == LuckRoll.Professional ? "Pro $10M" : "Elite $10B"),
+            Tuple.Create<string, Func<Settings, string>>("After the best rarity", x => x.CrewRerollStats > 0 ? "Until every one is perfect" : "Stop at the best rarity"),
+            Tuple.Create<string, Func<Settings, string>>("Buy new crew slots", x => x.CrewSlots ? "On" : "Off"),
+            Tuple.Create<string, Func<Settings, string>>("Auto Roll", x => x.CrewAutoRoll ? RollLimitName(x.AutoRollLimit) : "Off"),
+            Tuple.Create<string, Func<Settings, string>>("Start my own heist", x => x.StartHeists ? x.StartHeist : "Off"),
+            Tuple.Create<string, Func<Settings, string>>("Buy animal food", x => x.AnimalBuyFood ? "On" : "Off"),
+            Tuple.Create<string, Func<Settings, string>>("Buy animal crates", x => x.AnimalBuyCrates ? "On" : "Off"),
+            Tuple.Create<string, Func<Settings, string>>("Animal shop", x => AnimalPriceName(x.AnimalMaxPrice)),
+            Tuple.Create<string, Func<Settings, string>>("Which property to build", x => (x.PropertyOnly ?? "").Trim().Length == 0 ? "Best one" : x.PropertyOnly.Trim()),
+            Tuple.Create<string, Func<Settings, string>>("Lots for gold properties", x => x.GoldLots.ToString(CultureInfo.InvariantCulture)),
+            Tuple.Create<string, Func<Settings, string>>("Donate to the vault", x => x.VaultDonate ? VaultLine(x) : "Off"),
+        };
+
+        List<string> PresetMoney(Preset p)
+        {
+            var then = new Settings();
+            foreach (var f in typeof(Settings).GetFields(BindingFlags.Public | BindingFlags.Instance)) f.SetValue(then, f.GetValue(s));
+            p.ApplyTo(then);
+            return MoneySettings.Where(m => m.Item2(then) != m.Item2(s)).Select(m => m.Item1 + " → " + m.Item2(then)).ToList();
+        }
+
+        string LeavesLine(Preset p)
+        {
+            var whole = new List<string>();
+            var parts = new List<string>();
+            foreach (var f in Preset.Fields())
+            {
+                if (p.Value(f.Name) != null) continue;
+                bool task;
+                string name = TaskOf(f, out task);
+                var list = task ? whole : parts;
+                if (name != null && !list.Contains(name)) list.Add(name);
+            }
+            parts.RemoveAll(whole.Contains);
+            if (whole.Count + parts.Count == 0) return "";
+            return "Leaves " + AndList(whole) + (whole.Count > 0 && parts.Count > 0 ? ", and " : "")
+                 + (parts.Count > 0 ? "some options of " + AndList(parts) : "") + " as they are.";
+        }
+
+        static string AndList(List<string> l)
+        {
+            return l.Count <= 1 ? string.Join("", l) : string.Join(", ", l.Take(l.Count - 1)) + " and " + l[l.Count - 1];
+        }
+
+        string TaskOf(FieldInfo f, out bool task)
+        {
+            var own = AllTasks.FirstOrDefault(n => SwitchField(n) == f.Name);
+            task = own != null;
+            if (own != null) return Convert.ToString(El<CheckBox>(own).Content);
+            if (f.Name == "RerollsFirst") return Convert.ToString(El<CheckBox>("tile_Reroll").Content);
+            string box = f.Name.StartsWith("PointsStop") ? "txt_PointsStop" : f.Name == "ShopWithdraw" ? "cmb_ShopBankFrom" : f.Name == "StartHeists" ? "cmb_StartHeist" : null;
+            var names = box != null ? new[] { box } : new[] { "sw_", "num_", "cmb_", "txt_" }.Select(pre => pre + f.Name)
+                .Concat(f.FieldType.IsEnum ? Enum.GetNames(f.FieldType).Select(v => "seg_" + f.Name + "_" + v) : Enumerable.Empty<string>());
+            var c = names.Select(n => Window.FindName(n) as FrameworkElement).FirstOrDefault(e => e != null);
+            if (c == null || c.Visibility == Visibility.Collapsed) return null;
+            for (DependencyObject d = c; d != null; d = LogicalTreeHelper.GetParent(d))
+            {
+                var e = d as FrameworkElement;
+                if (e == null) continue;
+                if (e.Name == "WhaleOnlyOpts" && e.Visibility == Visibility.Collapsed) return null;
+                if (e.Name.StartsWith("Opt_"))
+                {
+                    var tile = tiles.FirstOrDefault(t => TileKey(t) == e.Name.Substring(4));
+                    return tile == null ? null : Convert.ToString(tile.Content);
+                }
+            }
+            return null;
         }
 
         void AddPasted(bool use)
@@ -1354,6 +1954,7 @@ namespace IdleMafiaBot
         void WireSettings()
         {
             s.MarketMinutes = Math.Max(Settings.MarketMinutesLeast, Math.Min(60, s.MarketMinutes));
+            s.FightWinChance = Settings.WinChanceStep(s.FightWinChance);
             foreach (var f in typeof(Settings).GetFields(BindingFlags.Public | BindingFlags.Instance))
             {
                 var field = f;
@@ -1368,18 +1969,19 @@ namespace IdleMafiaBot
                 if (holder != null && f.FieldType == typeof(int)) holder.Content = Stepper(field, (string)holder.Tag);
 
                 var values = f.FieldType.IsEnum ? Enum.GetNames(f.FieldType).Select(n => (object)Enum.Parse(f.FieldType, n))
-                           : f.FieldType == typeof(int) ? Enumerable.Range(0, 10).Select(n => (object)n) : Enumerable.Empty<object>();
+                           : f.FieldType == typeof(int) ? Enumerable.Range(0, 10).Concat(Settings.WinChances).Distinct().Select(n => (object)n) : Enumerable.Empty<object>();
                 foreach (var v in values)
                 {
                     var value = v;
                     var seg = Window.FindName("seg_" + f.Name + "_" + v) as RadioButton;
                     if (seg == null) continue;
-                    seg.IsChecked = Equals(f.Name == "Theme" ? s.ThemeShown : f.GetValue(s), v);
+                    seg.IsChecked = Equals(f.GetValue(s), v);
                     seg.Checked += (a, b) => Set(field, value);
                 }
             }
 
-            Combo("cmb_PointsStat", Game.StatNames, s.PointsStat, i => s.PointsStat = i);
+            Combo("cmb_PointsStat", Game.StatNames, s.PointsStat, i => { s.PointsStat = i; ShowPointsStop(); });
+            PointsStopBox();
 
             perkChoices = new List<string> { ClosestPerk };
             perkChoices.AddRange(Game.StaminaPerkNames);
@@ -1396,13 +1998,90 @@ namespace IdleMafiaBot
             if (!whaleValues.Contains(s.WhaleCash)) { whaleValues.Add(s.WhaleCash); whaleValues.Sort(); }
             Combo("cmb_WhaleCash", whaleValues.Select(WhaleName).ToList(), whaleValues.IndexOf(s.WhaleCash), i => s.WhaleCash = whaleValues[i]);
 
+            var picksBox = El<TextBox>("GarrisonPicksBox");
+            picksBox.Text = string.Join(Environment.NewLine, Bot.NeverAttackEntries(s.GarrisonPicks));
+            Action picksSay = () =>
+            {
+                El<TextBlock>("GarrisonPicksHint").Visibility = picksBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+                var unknown = new List<string>();
+                var got = Bot.GarrisonPicks(picksBox.Text, unknown);
+                string said = got.Count > 0 ? string.Join(", ", got.Select((t, i) => (i + 1) + ". " + t.Item3 + " (" + t.Item1 + ")")) : "";
+                if (unknown.Count > 0) said += (said.Length > 0 ? " - " : "") + "not a district " + string.Join(", ", unknown);
+                if (Bot.NeverAttackEntries(picksBox.Text).Count - unknown.Count > 5) said += " - only the first 5 count";
+                El<TextBlock>("GarrisonPicksCheck").Text = said;
+            };
+            picksSay();
+            picksBox.TextChanged += (a, b) =>
+            {
+                picksSay();
+                string v = string.Join(";", Bot.NeverAttackEntries(picksBox.Text));
+                if (v != (s.GarrisonPicks ?? "")) { s.GarrisonPicks = v; Save(); }
+            };
+
+            var never = El<TextBox>("NeverAttackBox");
+            never.Text = string.Join(Environment.NewLine, Bot.NeverAttackEntries(s.NeverAttack));
+            El<TextBlock>("NeverAttackHint").Visibility = never.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            never.TextChanged += (a, b) =>
+            {
+                El<TextBlock>("NeverAttackHint").Visibility = never.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+                string v = string.Join(";", Bot.NeverAttackEntries(never.Text));
+                if (v != (s.NeverAttack ?? "")) { s.NeverAttack = v; Save(); }
+            };
+
+            var first = El<TextBox>("AttackFirstBox");
+            first.Text = string.Join(Environment.NewLine, Bot.NeverAttackEntries(s.AttackFirst));
+            El<TextBlock>("AttackFirstHint").Visibility = first.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            first.TextChanged += (a, b) =>
+            {
+                El<TextBlock>("AttackFirstHint").Visibility = first.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+                string v = string.Join(";", Bot.NeverAttackEntries(first.Text));
+                if (v != (s.AttackFirst ?? "")) { s.AttackFirst = v; Save(); }
+            };
+
+            var spare = El<TextBox>("NeverDefendBox");
+            spare.Text = string.Join(Environment.NewLine, Bot.NeverAttackEntries(s.NeverDefend));
+            El<TextBlock>("NeverDefendHint").Visibility = spare.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            spare.TextChanged += (a, b) =>
+            {
+                El<TextBlock>("NeverDefendHint").Visibility = spare.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+                string v = string.Join(";", Bot.NeverAttackEntries(spare.Text));
+                if (v != (s.NeverDefend ?? "")) { s.NeverDefend = v; Save(); }
+            };
+
+            var helpOnly = El<TextBox>("OnlyHelpBox");
+            helpOnly.Text = string.Join(Environment.NewLine, Bot.NeverAttackEntries(s.OnlyHelp));
+            El<TextBlock>("OnlyHelpHint").Visibility = helpOnly.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            helpOnly.TextChanged += (a, b) =>
+            {
+                El<TextBlock>("OnlyHelpHint").Visibility = helpOnly.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+                string v = string.Join(";", Bot.NeverAttackEntries(helpOnly.Text));
+                if (v != (s.OnlyHelp ?? "")) { s.OnlyHelp = v; Save(); }
+            };
+
             payerValues = Settings.WhaleAmounts.ToList();
             if (!payerValues.Contains(s.BigPayerCash)) { payerValues.Add(s.BigPayerCash); payerValues.Sort(); }
             Combo("cmb_BigPayerCash", payerValues.Select(PayerName).ToList(), payerValues.IndexOf(s.BigPayerCash), i => s.BigPayerCash = payerValues[i]);
+            El<Button>("BtnBigPayersSave").Click += (a, b) => SaveBigPayers();
 
             rollValues = Settings.AutoRollLimits.ToList();
             if (!rollValues.Contains(s.AutoRollLimit)) { rollValues.Add(s.AutoRollLimit); rollValues.Sort(); }
             Combo("cmb_AutoRollLimit", rollValues.Select(RollLimitName).ToList(), rollValues.IndexOf(s.AutoRollLimit), i => s.AutoRollLimit = rollValues[i]);
+
+            animalValues = Settings.AnimalMaxPrices.ToList();
+            if (!animalValues.Contains(s.AnimalMaxPrice)) { animalValues.Add(s.AnimalMaxPrice); animalValues.Sort(); }
+            Combo("cmb_AnimalMaxPrice", animalValues.Select(AnimalPriceName).ToList(), animalValues.IndexOf(s.AnimalMaxPrice), i => s.AnimalMaxPrice = animalValues[i]);
+
+            ShopPick("cmb_ShopCashMax", Settings.ShopCashMaxes.Concat(new[] { ShopCashCustom }), () => s.ShopCashMax, ShopCashPick, ShopCashName);
+            var shopTxt = El<TextBox>("txt_ShopCash");
+            shopTxt.LostKeyboardFocus += (a, b) => CommitShopCash(shopTxt.Text);
+            shopTxt.KeyDown += (a, b) => { if (b.Key == Key.Enter) { b.Handled = true; CommitShopCash(shopTxt.Text); } };
+            ShopPick("cmb_ShopGoldMax", Settings.ShopGoldMaxes, () => s.ShopGoldMax, v => s.ShopGoldMax = (int)v, ShopGoldName);
+            ShopPick("cmb_ShopBankFrom", new long[] { 0, (int)Rarity.Mythic, (int)Rarity.Secret }, () => s.ShopWithdraw ? s.ShopBankFrom : 0,
+                     v => { s.ShopWithdraw = v > 0; if (v > 0) s.ShopBankFrom = (int)v; },
+                     v => v <= 0 ? "Don't use the bank" : v == (int)Rarity.Mythic ? "Mythic and up" : "Secret and up");
+            ShopPick("cmb_ShopPing", new long[] { 0, (int)Rarity.Mythic, (int)Rarity.Secret }, () => s.ShopPing ? s.ShopPingFrom : 0,
+                     v => { s.ShopPing = v > 0; if (v > 0) s.ShopPingFrom = (int)v; },
+                     v => v <= 0 ? "No messages" : v == (int)Rarity.Mythic ? "Mythic and up" : "Secret and up");
 
             bankAtValues = Settings.BankAts.Where(v => v > 0).ToList();
             if (s.BankAt > 0 && !bankAtValues.Contains(s.BankAt)) { bankAtValues.Add(s.BankAt); bankAtValues.Sort(); }
@@ -1420,19 +2099,116 @@ namespace IdleMafiaBot
             };
             ShowBankMode();
 
-            Combo("cmb_StartHeist", new[] { "Off" }.Concat(Game.HeistNames).ToList(), HeistChoice(),
+            Combo("cmb_StartHeist", new[] { "Off" }.Concat(Game.HeistNames.Select((n, i) => n + " (" + Money(Game.HeistStakes[i]) + " stake)")).ToList(), HeistChoice(),
                   i => { s.StartHeists = i > 0; if (i > 0) s.StartHeist = Game.HeistNames[i - 1]; });
 
             Combo("cmb_PropertyOnly", new List<string>(), 0, i => { if (!fillingProperties && i >= 0 && i < propertyChoices.Count && propertyChoices[i] != null) s.PropertyOnly = i == 0 ? "" : propertyChoices[i]; });
             PropertyChoices();
 
-            El<HeaderedContentControl>("MarketCard").Visibility = Settings.MarketRelistShown ? Visibility.Visible : Visibility.Collapsed;
+            fortifyCities = new[] { PickCity }.Concat(Districts.Cities).ToList();
+            Combo("cmb_FortifyCity", fortifyCities, Math.Max(0, fortifyCities.IndexOf(s.FortifyCity)), i =>
+            {
+                if (fillingFortify) return;
+                string c = i == 0 ? "" : fortifyCities[i];
+                if (c != s.FortifyCity) { s.FortifyCity = c; s.FortifyDistrict = ""; }
+                FortifyDistricts();
+            });
+            Combo("cmb_FortifyDistrict", new List<string>(), 0, i => { if (!fillingFortify && i >= 0 && i < fortifyDistricts.Count) s.FortifyDistrict = i == 0 ? "" : fortifyDistricts[i]; });
+            FortifyDistricts();
+            Combo("cmb_FortifyWhat", Game.FortifyNames.ToList(), Math.Max(0, Array.IndexOf(Game.FortifyNames, s.FortifyWhat)), i => s.FortifyWhat = Game.FortifyNames[i]);
+            Combo("cmb_FortifyEnergy", FortifyEnergyNames.ToList(), FortifyEnergyChoice(), i => s.FortifyEnergy = FortifyEnergyValues[i]);
 
-            var whens = new[] { "Problems", "Rarity", "Property", "Summary", "Level", "Boss", "GlobalBoss" }.Select(n => El<CheckBox>("sw_Discord" + n)).ToList();
+            ShopPick("cmb_VaultCash", Settings.VaultCashes.Concat(new[] { VaultCashCustom }), () => s.VaultCash, VaultCashPick, VaultCashName);
+            var vaultTxt = El<TextBox>("txt_VaultCash");
+            vaultTxt.LostKeyboardFocus += (a, b) => CommitVaultCash(vaultTxt.Text);
+            vaultTxt.KeyDown += (a, b) => { if (b.Key == Key.Enter) { b.Handled = true; CommitVaultCash(vaultTxt.Text); } };
+
+            Combo("cmb_OperationOnly", new[] { BestOperation }.Concat(Game.OpNames.Select(Game.OpLabel)).ToList(), OperationChoice(),
+                  i => s.OperationOnly = i == 0 ? "" : Game.OpNames[i - 1]);
+
+            El<FrameworkElement>("sw_MarketRelist").Visibility = Settings.MarketRelistShown ? Visibility.Visible : Visibility.Collapsed;
+
+            var whens = new[] { "Problems", "Rarity", "Property", "Summary", "Level", "Boss", "GlobalBoss", "Shipment", "BigWin", "Daily" }.Select(n => El<CheckBox>("sw_Discord" + n)).ToList();
             Action count = () => El<TextBlock>("DiscordWhenCount").Text = whens.Count(c => c.IsChecked == true) + " of " + whens.Count + " on";
             foreach (var c in whens) { c.Checked += (a, b) => count(); c.Unchecked += (a, b) => count(); }
             count();
             UpdateDerived();
+        }
+
+        const string PickCity = "Pick a city", PickDistrict = "Pick a district";
+        List<string> fortifyCities, fortifyDistricts = new List<string> { PickDistrict };
+        bool fillingFortify;
+        static readonly string[] FortifyEnergyNames = { "All of it", "Half (every other full bar)", "None" };
+        static readonly int[] FortifyEnergyValues = { 100, 50, 0 };
+
+        int FortifyEnergyChoice() { return s.FortifyEnergy >= 100 ? 0 : s.FortifyEnergy > 0 ? 1 : 2; }
+
+        const long VaultCashCustom = -1;
+
+        static string VaultCashName(long v) { return v < 0 ? "Choose amount…" : v == 0 ? "No cash" : SafehouseInfo.Money(v); }
+
+        static string VaultLine(Settings x)
+        {
+            var parts = new List<string>();
+            if (x.VaultCash > 0) parts.Add(SafehouseInfo.Money(x.VaultCash));
+            if (x.VaultGold > 0) parts.Add(x.VaultGold + " gold");
+            return parts.Count == 0 ? "Pick an amount" : string.Join(" and ", parts) + (x.VaultPer == VaultEvery.Week ? " a week" : " a day");
+        }
+
+        void VaultCashPick(long v)
+        {
+            if (v >= 0) s.VaultCash = v;
+            El<Border>("VaultCashOwnRow").Visibility = v < 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (v < 0) { El<TextBox>("txt_VaultCash").Text = ""; El<TextBox>("txt_VaultCash").Focus(); }
+        }
+
+        void CommitVaultCash(string text)
+        {
+            text = (text ?? "").Trim();
+            if (text.Length == 0) return;
+            double amt = OwnAmount(text);
+            if (amt < 1)
+            {
+                El<TextBlock>("VaultCashHint").Text = "Couldn't read that amount. Use something like 2.5T, 750B or 40M.";
+                return;
+            }
+            long v = (long)Math.Min(amt, 1e15);
+            s.VaultCash = v;
+            El<TextBlock>("VaultCashHint").Text = "Type any amount, like 2.5T, 750B or 40M, then press Enter.";
+            var c = shopChoices.First(x => x.Box == "cmb_VaultCash");
+            if (!c.Values.Contains(v))
+            {
+                c.Values.Add(v);
+                c.Values.Sort(ShopOrder);
+                El<ComboBox>(c.Box).Items.Insert(c.Values.IndexOf(v), c.Name(v));
+            }
+            El<ComboBox>(c.Box).SelectedIndex = c.Values.IndexOf(v);
+        }
+
+        void FortifyDistricts()
+        {
+            fillingFortify = true;
+            try
+            {
+                El<ComboBox>("cmb_FortifyCity").SelectedIndex = Math.Max(0, fortifyCities.IndexOf(s.FortifyCity));
+                string[] names;
+                fortifyDistricts = new List<string> { PickDistrict };
+                if (Districts.ByCity.TryGetValue(s.FortifyCity ?? "", out names)) fortifyDistricts.AddRange(names.OrderBy(n => n));
+                if (s.FortifyDistrict.Trim().Length > 0 && !fortifyDistricts.Contains(s.FortifyDistrict)) fortifyDistricts.Add(s.FortifyDistrict);
+                var c = El<ComboBox>("cmb_FortifyDistrict");
+                c.Items.Clear();
+                foreach (var n in fortifyDistricts) c.Items.Add(n);
+                c.SelectedIndex = Math.Max(0, fortifyDistricts.IndexOf(s.FortifyDistrict));
+                c.IsEnabled = fortifyDistricts.Count > 1;
+            }
+            finally { fillingFortify = false; }
+        }
+
+        const string BestOperation = "Best XP per hour (automatic)";
+
+        int OperationChoice()
+        {
+            return 1 + Array.FindIndex(Game.OpNames, n => Game.SameOp(n, s.OperationOnly ?? ""));
         }
 
         const string BestProperty = "Best one (automatic)";
@@ -1529,6 +2305,84 @@ namespace IdleMafiaBot
         List<long> whaleValues;
         List<long> payerValues;
         List<long> rollValues;
+
+        const long ShopCashCustom = -1;
+
+        static string ShopCashName(long v)
+        {
+            if (v < 0) return "Choose max…";
+            string m = "Up to " + SafehouseInfo.Money(v);
+            return v <= 0 ? "Any price" : m + (v <= 1000000 ? " (cheap items)" : v <= 100000000 ? " (Rare and below)" : v <= 1000000000 ? " (Legendary and below)"
+                 : v <= 50000000000 ? " (Mythic and below)" : v <= 1000000000000 ? " (the cheapest Secrets)" : v <= 5000000000000 ? " (cheap Secrets)" : v <= 20000000000000 ? " (most Secrets)" : " (all Secrets)");
+        }
+
+        static string ShopGoldName(long v)
+        {
+            return v <= 0 ? "Don't buy with gold" : "Up to " + v + " gold" + (v <= 10 ? " (Military Crates)" : v <= 20 ? " (Epic and below)" : v <= 40 ? " (Legendary and below)"
+                 : v <= 500 ? " (Mythic and below)" : v <= 1000 ? " (Secret and below)" : " (everything)");
+        }
+
+        sealed class ShopChoice { public string Box; public List<long> Values; public Func<long> Get; public Func<long, string> Name; }
+        readonly List<ShopChoice> shopChoices = new List<ShopChoice>();
+
+        static int ShopOrder(long a, long b) { return (a < 0 ? 0.5 : a).CompareTo(b < 0 ? 0.5 : b); }
+
+        void ShopCashPick(long v)
+        {
+            if (v >= 0) s.ShopCashMax = v;
+            El<Border>("ShopCashOwnRow").Visibility = v < 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (v < 0) { El<TextBox>("txt_ShopCash").Text = ""; El<TextBox>("txt_ShopCash").Focus(); }
+        }
+
+        void CommitShopCash(string text)
+        {
+            text = (text ?? "").Trim();
+            if (text.Length == 0) return;
+            double amt = OwnAmount(text);
+            if (amt < 1)
+            {
+                El<TextBlock>("ShopCashHint").Text = "Couldn't read that price - use something like 2.5T, 750B or 40M.";
+                return;
+            }
+            long v = (long)Math.Min(amt, 1e15);
+            s.ShopCashMax = v;
+            El<TextBlock>("ShopCashHint").Text = "Type any price, like 2.5T, 750B or 40M, then press Enter.";
+            var c = shopChoices.First(x => x.Box == "cmb_ShopCashMax");
+            if (!c.Values.Contains(v))
+            {
+                c.Values.Add(v);
+                c.Values.Sort(ShopOrder);
+                El<ComboBox>(c.Box).Items.Insert(c.Values.IndexOf(v), c.Name(v));
+            }
+            El<ComboBox>(c.Box).SelectedIndex = c.Values.IndexOf(v);
+        }
+
+        static double OwnAmount(string text)
+        {
+            var m = Regex.Match((text ?? "").Trim(), @"^\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s?([KMBT])?$", RegexOptions.IgnoreCase);
+            double amt;
+            if (!m.Success || !double.TryParse(m.Groups[1].Value.Replace(",", ""), NumberStyles.Float, CultureInfo.InvariantCulture, out amt)) return -1;
+            switch (m.Groups[2].Value.ToUpperInvariant())
+            {
+                case "K": amt *= 1e3; break;
+                case "M": amt *= 1e6; break;
+                case "B": amt *= 1e9; break;
+                case "T": amt *= 1e12; break;
+            }
+            return amt;
+        }
+
+        void ShopPick(string box, IEnumerable<long> values, Func<long> get, Action<long> set, Func<long, string> name)
+        {
+            var list = values.ToList();
+            if (!list.Contains(get())) list.Add(get());
+            list.Sort(ShopOrder);
+            shopChoices.Add(new ShopChoice { Box = box, Values = list, Get = get, Name = name });
+            Combo(box, list.Select(name).ToList(), list.IndexOf(get()), i => set(list[i]));
+        }
+        List<long> animalValues;
+        string safeNext = "";
+        string animalLine = "";
         List<long> bankAtValues;
 
         const long BankAtCustom = -1;
@@ -1598,7 +2452,17 @@ namespace IdleMafiaBot
 
         static string RollLimitName(long v) { return "Stop a slot at " + SafehouseInfo.Money(v) + " spent"; }
 
+        static string AnimalPriceName(long v) { return "Up to " + SafehouseInfo.Money(v); }
+
         static string WhaleName(long v) { return "A win of " + SafehouseInfo.Money(v) + " or more"; }
+
+        internal static string WhaleHintFor(Settings s)
+        {
+            int hits = s.WhaleHitsNow;
+            string hunt = hits == 1 ? "One hit only." : "Hits again after a big win, up to " + hits + " times.";
+            const string remember = "A big win's player goes first for a day.";
+            return s.RememberPlayers && !s.WhaleHunt ? remember : s.RememberPlayers ? hunt + " " + remember : hunt;
+        }
 
         static string PayerName(long v) { return "Paid " + SafehouseInfo.Money(v) + " or more in a win"; }
 
@@ -1616,7 +2480,7 @@ namespace IdleMafiaBot
         void RefreshBigPayers()
         {
             if (payers == null) return;
-            El<TextBlock>("FightRespect").Text = "Player fights written down: " + payers.RespectSummary(DateTime.UtcNow);
+            El<TextBlock>("FightRespect").Text = (payers.RespectSummary(DateTime.UtcNow).StartsWith("no ") ? "No player fight written down yet." : "Player fights written down give " + payers.RespectSummary(DateTime.UtcNow));
             var now = DateTime.UtcNow;
             var list = payers.BigPayers(s.BigPayerCash, now);
             payerRows.Clear();
@@ -1628,7 +2492,7 @@ namespace IdleMafiaBot
                 {
                     Name = name, Biggest = Money(p.Biggest), Last = p.Last >= 0 ? Money(p.Last) : "-", When = Ago(p.LastBig, now),
                     Record = p.Won + "W " + p.Lost + "L",
-                    RecordTip = p.Fights + (p.Fights == 1 ? " fight" : " fights") + " in the last 3 days (the last 10 are kept): " + p.Won + " won, " + p.Lost + " lost",
+                    RecordTip = p.Fights + (p.Fights == 1 ? " fight" : " fights") + " in the last 3 days (the last 10 are kept), " + p.Won + " won, " + p.Lost + " lost",
                     RowBg = odd ? Res("Panel2") : Brushes.Transparent,
                     Forget = new RelayCommand(() => ForgetPayer(name)),
                 });
@@ -1639,6 +2503,41 @@ namespace IdleMafiaBot
             El<Grid>("BigPayersHead").Visibility = none ? Visibility.Collapsed : Visibility.Visible;
             int n = payers.Count;
             El<TextBlock>("BigPayersRead").Text = n == 0 ? "" : n + (n == 1 ? " player" : " players") + " remembered";
+        }
+
+        void SaveBigPayers()
+        {
+            if (!License.Pro) { ShowProBox(); return; }
+            if (payers == null) return;
+            var now = DateTime.UtcNow;
+            var list = payers.BigPayers(s.BigPayerCash, now);
+            var d = new Microsoft.Win32.SaveFileDialog
+            {
+                Title = "Save the Big payers list", Filter = "Text file (*.txt)|*.txt",
+                FileName = "Big payers " + DateTime.Now.ToString("dd-MM-yyyy HH.mm", CultureInfo.InvariantCulture) + ".txt",
+                InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+            };
+            if (d.ShowDialog(Window) != true) return;
+            var t = new System.Text.StringBuilder();
+            t.AppendLine("Big payers who paid " + SafehouseInfo.Money(s.BigPayerCash) + " or more in a win in the last 3 days");
+            t.AppendLine("Saved " + DateTime.Now.ToString("dd-MM-yyyy HH:mm", CultureInfo.InvariantCulture) + " by Idle Mafia Macro");
+            t.AppendLine();
+            if (list.Count == 0) t.AppendLine("No player has paid that much in the last 3 days.");
+            else
+            {
+                int w = Math.Max(6, list.Max(p => p.Name.Length)) + 2;
+                t.AppendLine("PLAYER".PadRight(w) + "BIGGEST".PadLeft(10) + "LAST".PadLeft(10) + "LAST BIG ONE".PadLeft(16) + "FIGHTS".PadLeft(10));
+                foreach (var p in list)
+                    t.AppendLine(p.Name.PadRight(w) + Money(p.Biggest).PadLeft(10) + (p.Last >= 0 ? Money(p.Last) : "-").PadLeft(10)
+                                 + Ago(p.LastBig, now).PadLeft(16) + (p.Won + "W " + p.Lost + "L").PadLeft(10));
+            }
+            try
+            {
+                System.IO.File.WriteAllText(d.FileName, t.ToString(), new System.Text.UTF8Encoding(false));
+                if (payers == bot.Memory) bot.Log("Fights: Big payers list saved (" + list.Count + " players)");
+                try { System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + d.FileName + "\""); } catch { }
+            }
+            catch (Exception e) { MessageBox.Show(Window, "Couldn't save the list. " + e.Message, "Big payers"); }
         }
 
         void ForgetPayer(string name)
@@ -1669,6 +2568,29 @@ namespace IdleMafiaBot
             foreach (var it in items) c.Items.Add(it);
             if (items.Count > 0) c.SelectedIndex = Math.Max(0, Math.Min(items.Count - 1, index));
             c.SelectionChanged += (a, b) => { if (c.SelectedIndex >= 0) { set(c.SelectedIndex); Save(); UpdateDerived(); } };
+        }
+
+        static readonly string[] PointsStopFields = { "PointsStopEnergy", "PointsStopStamina", "PointsStopHealth", "PointsStopAttack", "PointsStopDefense", "PointsStopCapacity" };
+
+        void PointsStopBox()
+        {
+            var box = El<TextBox>("txt_PointsStop");
+            box.PreviewTextInput += (a, b) => b.Handled = !b.Text.All(char.IsDigit);
+            DataObject.AddPastingHandler(box, (a, b) => { var t = b.SourceDataObject.GetData(DataFormats.UnicodeText) as string; if (t == null || !t.All(char.IsDigit)) b.CancelCommand(); });
+            box.TextChanged += (a, b) =>
+            {
+                int v;
+                if (!int.TryParse(box.Text, out v)) v = 0;
+                var field = typeof(Settings).GetField(PointsStopFields[Math.Max(0, Math.Min(PointsStopFields.Length - 1, s.PointsStat))]);
+                if ((int)field.GetValue(s) != v) Set(field, v);
+            };
+            ShowPointsStop();
+        }
+
+        void ShowPointsStop()
+        {
+            int stop = s.PointsStop(s.PointsStat);
+            El<TextBox>("txt_PointsStop").Text = stop > 0 ? stop.ToString(CultureInfo.InvariantCulture) : "";
         }
 
         FrameworkElement Stepper(FieldInfo f, string tag)
@@ -1713,19 +2635,57 @@ namespace IdleMafiaBot
 
         void Set(FieldInfo f, object value)
         {
-            var shownBefore = s.ThemeShown;
             f.SetValue(s, value);
-            bool themeChanged = f.Name == "Theme" && s.ThemeShown != shownBefore;
             Save();
             UpdateDerived();
-            if (themeChanged) SwitchTheme(s.ThemeShown);
         }
 
-        void SwitchTheme(ThemeChoice t)
+        void ShowInstances(List<Instance> list)
         {
-            bot.Log("Appearance: " + (t == ThemeChoice.Halloween ? "Halloween 🎃" : "Mafia") + " - restarting to apply it"
-                    + (bot.Running && !bot.CheckOrScan ? ", it plays on" : ""));
-            StartAgain("close it and start it again to see the new look");
+            var tabs = El<Panel>("AccountTabs");
+            tabs.Children.Clear();
+            El<Border>("AccountBar").Visibility = list != null && list.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+
+            El<TextBlock>("StatsTurnsHint").Visibility = El<Border>("AccountBar").Visibility;
+            El<StackPanel>("PriorityRow").Visibility = El<Border>("AccountBar").Visibility;
+            if (list == null || list.Count <= 1) return;
+            foreach (var i in list)
+            {
+                var tab = new RadioButton
+                {
+                    Style = (Style)Window.FindResource("Segment"), GroupName = "account", Content = i.Label, Tag = i,
+                    IsChecked = i.Handle == bot.Pinned,
+                    ToolTip = i.Name != null ? "Show " + i.Name + "'s settings - Start plays this account"
+                            : i.Minimized ? "Open this Roblox window again so its account can be read"
+                            : i.Small ? "Make this Roblox window bigger, at least 800 by 600, so its account can be read"
+                            : "Press to bring this Roblox window to the front and read its account",
+                };
+                tab.Checked += (a, b) => { var which = (Instance)tab.Tag; if (which.Name == null) ReadAccount(which); else PickAccount(which); };
+                tabs.Children.Add(tab);
+            }
+        }
+
+        void ReadAccount(Instance which)
+        {
+            if (bot.Running) { ShowInstances(bot.InstancesSeen); return; }
+            new System.Threading.Thread(() =>
+            {
+                Native.RealPixels();
+                bool ok = bot.ReadWindow(which);
+                Ui(() =>
+                {
+                    if (ok) PickAccount(which);
+                    ShowInstances(bot.InstancesSeen);
+                });
+            }) { IsBackground = true }.Start();
+        }
+
+        void PickAccount(Instance which)
+        {
+            if (which.Handle == bot.Pinned) return;
+            if (bot.Running) { Ui(() => ShowInstances(bot.InstancesSeen)); return; }
+            Save();
+            if (!bot.PlayOn(which)) Ui(() => ShowInstances(bot.InstancesSeen));
         }
 
         void Save()
@@ -1759,35 +2719,8 @@ namespace IdleMafiaBot
             SyncRollMode();
             SyncFightMode();
 
-            var names = new[] { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Secret", "Forbidden" };
-            var off = names.Where((n, i) => !s.ShopWants(i)).ToList();
-            El<TextBlock>("ShopRaritiesHint").Text = off.Count == 0 ? "All of them. Click one off to leave it in the shop, for example to save cash."
-                : off.Count == names.Length ? "None: the shop buys nothing."
-                : "Leaves " + (off.Count == 1 ? off[0] : string.Join(", ", off.Take(off.Count - 1)) + " and " + off.Last()) + " in the shop.";
-
-            foreach (var n in names) El<CheckBox>("sw_Shop" + n).IsEnabled = s.ShopBuy;
-            El<ComboBox>("cmb_WhaleCash").IsEnabled = s.WhaleHunt;
-
-            El<CheckBox>("sw_CrewAutoRoll").IsEnabled = s.CrewReroll;
-            El<ComboBox>("cmb_AutoRollLimit").IsEnabled = s.CrewReroll && s.CrewAutoRoll;
-            El<ComboBox>("cmb_AutoRollLimit").Opacity = s.CrewReroll && s.CrewAutoRoll ? 1 : 0.45;
-
-            El<Border>("BankModeBar").IsEnabled = s.Bank;
-            El<Border>("BankModeBar").Opacity = s.Bank ? 1 : 0.45;
-            El<Border>("BankAtRow").IsEnabled = s.Bank;
-            El<Border>("BankAtRow").Opacity = s.Bank ? 1 : 0.45;
-
-            El<Border>("LuckRollBar").IsEnabled = s.Events;
-            El<Border>("LuckRollBar").Opacity = s.Events ? 1 : 0.45;
-
-            var hits = El<ContentControl>("num_WhaleHits");
-            hits.IsEnabled = s.WhaleHunt;
-            hits.Opacity = s.WhaleHunt ? 1 : 0.45;
-            int whaleHits = s.WhaleHitsNow;
-            El<TextBlock>("WhaleHint").Text = whaleHits == 1 ? "One hit only: nobody is hit again after a big win." : "Hits a player again after a big win, up to " + whaleHits + " times.";
+            El<TextBlock>("WhaleHint").Text = WhaleHintFor(s);
             RefreshBigPayers();
-            foreach (var r in new[] { Rarity.Mythic, Rarity.Secret, Rarity.Forbidden })
-                El<CheckBox>("sw_ShopBank" + r).IsEnabled = s.ShopBuy && s.ShopWithdraw && s.ShopWants((int)r);
             if (crewSeen != null) ShowCrew(crewSeen);
             if (ReviewShowing) RefreshReview();
         }
@@ -1854,8 +2787,8 @@ namespace IdleMafiaBot
             El<TextBlock>("RollModeHint").Text =
                   m == "Off" ? "No rerolls."
                 : m == "On" ? "In between the other tasks."
-                : m == "First" ? "Before the other tasks. Full bars, the bank and the shop still get their turn. Back to On once the crew is done."
-                : "Nothing else: rerolls with the cash on hand until the crew is done" + then + ", then the bot stops.";
+                : m == "First" ? "Before the other tasks, back to On once done."
+                : "Nothing else. Rerolls with the cash on hand until the crew is done" + then + ", then the macro stops.";
         }
 
         bool syncingFight;
@@ -1902,10 +2835,51 @@ namespace IdleMafiaBot
             }
             El<TextBlock>("FightModeHint").Text =
                   m == "Off" ? "No player fights."
-                : m == "On" ? "In between the other tasks, with the stamina the bosses leave."
-                : s.OnlyFightsSpendAll ? "Nothing else: attacks until the stamina bar is empty, then waits for it. Stops when nobody is worth attacking."
-                : "Nothing else: attacks with the stamina above the bosses' reserve, then waits for it. Stops when nobody is worth attacking.";
+                : m == "On" ? "In between the other tasks."
+                : s.OnlyFightsSpendAll ? "Nothing else. Attacks until the stamina bar is empty, then waits for it. Stops when nobody is worth attacking."
+                : "Nothing else. Attacks with the stamina above the bosses' reserve, then waits for it. Stops when nobody is worth attacking.";
+            ShowWhatMatters();
         }
+
+        static readonly Dictionary<string, string> TaskOptions = new Dictionary<string, string>
+        {
+            { "Rejoin", "RejoinOpts" }, { "PlayHours", "PlayHoursOpts" }, { "Jobs", "JobsOpts" }, { "Heists", "HeistsOpts" }, { "Bosses", "BossesOpts" }, { "RespectCycle", "RespectOpts" },
+            { "CrewFill", "CrewFillOpts" }, { "TrainCrew", "TrainOpts" }, { "GiveStamina", "GiveToOpts" }, { "DefendTerritory", "DefendOpts" }, { "Fortify", "FortifyOpts" }, { "VaultDonate", "VaultOpts" }, { "GlobalBoss", "GlobalBossOpts" }, { "Takedown", "TakedownOpts" }, { "Animals", "AnimalOpts" },
+            { "Bank", "BankOpts" }, { "MarketRelist", "RelistEveryRow" }, { "Properties", "PropertiesOpts" }, { "SpendPoints", "PointsOpts" }, { "ShopBuy", "ShopOpts" }, { "Operations", "OperationsOpts" },
+        };
+
+        void ShowWhatMatters()
+        {
+            string fight = FightMode();
+            Show("FightsOpts", fight != "Off");
+            Show("SpendAllRow", fight == "Only");
+            Show("FightWinRow", s.ScoutFights);
+            Show("BigPayersRow", s.RememberPlayers);
+
+            Show("WhaleOpts", s.WhaleHunt || s.RememberPlayers);
+            Show("num_WhaleHits", s.WhaleHunt);
+            Show("RerollOpts", RollMode() != "Off");
+
+            Show("HireOpts", s.CrewFill || RollMode() != "Off");
+            Show("AutoRollLimitRow", s.CrewAutoRoll);
+            Show("LuckRow", s.Events);
+
+            bool pingable = Discord.IsLink(s.DiscordLink) || Discord.IsLink(License.SignedAlertsLink);
+            Show("ShopPingLine", pingable);
+            string pingSays = pingable && s.ShopPing && !Discord.IsUserId(s.DiscordUserId) && !Discord.IsUserId(License.DiscordId)
+                ? "A message only. Type your Discord user ID in Settings, Discord messages, to be @mentioned." : null;
+            El<TextBlock>("ShopPingHint").Text = pingSays ?? "";
+            Show("ShopPingHint", pingSays != null);
+            Show("AnimalPriceRow", s.AnimalBuyFood || s.AnimalBuyCrates);
+            foreach (var kv in TaskOptions) Show(kv.Value, (bool)typeof(Settings).GetField(kv.Key).GetValue(s));
+            string off = null;
+            if (optionsOpen != null && TaskOptions.ContainsKey(optionsOpen) && !(bool)typeof(Settings).GetField(optionsOpen).GetValue(s))
+                off = "Turn on \"" + El<CheckBox>("sw_" + optionsOpen).Content + "\" for more options.";
+            El<TextBlock>("OptionsOff").Text = off ?? "";
+            Show("OptionsOff", off != null);
+        }
+
+        void Show(string name, bool on) { El<FrameworkElement>(name).Visibility = on ? Visibility.Visible : Visibility.Collapsed; }
 
         CrewInfo crewSeen;
 
@@ -1939,7 +2913,7 @@ namespace IdleMafiaBot
                     chips.Children.Add(RarityChip(r, n + " " + Game.RarityTitle(r)));
                 }
 
-            string status = ci == null ? "Not read yet. The bot looks at your crew every 30 minutes while it runs, every 6 hours with all its tiles off." : ci.Status;
+            string status = ci == null ? "Not read yet. The macro looks at your crew every 30 minutes while it runs, every 6 hours with all its tiles off." : ci.Status;
             if (ci != null && status.Length == 0) status = s.CrewReroll ? "Nothing to do right now." : "Rerolls are off. Pick On below to reroll the worst henchman.";
             if (ci != null && s.CrewReroll && ci.Worst.Length > 0 && !status.StartsWith("Rerolling")) status += " The worst now: " + ci.Worst + ".";
             El<TextBlock>("CrewStatus").Text = status;
@@ -1963,16 +2937,21 @@ namespace IdleMafiaBot
             {
                 string t = box.Password.Trim(), saved = (s.DiscordLink ?? "").Trim();
                 El<TextBlock>("DiscordLinkHint").Visibility = box.Password.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+                Show("DiscordButtons", t.Length > 0 || saved.Length > 0);
+                Show("DiscordMore", saved.Length > 0);
+                Show("DiscordWhenRow", saved.Length > 0);
                 if (t.Length == 0) DiscordSays("Off. Nothing is sent without a link.", null);
                 else if (t == (s.StatsLink ?? "").Trim()) DiscordSays(Discord.StatsLinkHere, "Red");
                 else if (Discord.IsLink(t))
                 {
                     string trouble = t == saved ? bot.Discord.Trouble : null;
                     if (trouble != null) DiscordSays(trouble, "Red");
-                    else DiscordSays("On. Messages go to your channel. Send a test to check it.", "Green");
+                    else DiscordSays("On. Send a test to check it.", "Green");
                 }
                 else if (saved.Length > 0) DiscordSays("That isn't a Discord webhook link. The link saved before stays until you paste a new one or press Remove.", "Red");
                 else DiscordSays("That isn't a Discord webhook link, so it's off. A link starts with https://discord.com/api/webhooks/", "Red");
+                ShowDiscordSigned();
             };
             show();
             bot.Discord.Changed += () => Ui(show);
@@ -1985,6 +2964,7 @@ namespace IdleMafiaBot
                     s.DiscordLink = t;
                     Save();
                     Accounts.ForgetLink(dir, s.Account);
+                    ShowWhatMatters();
                 }
                 show();
             };
@@ -2009,8 +2989,8 @@ namespace IdleMafiaBot
             {
                 string t = idBox.Text.Trim();
                 El<TextBlock>("DiscordUserIdHint").Visibility = idBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-                if (t.Length > 0 && !Discord.IsUserId(t)) { idSays.Text = "That isn't a user ID: it's 17 to 20 digits (Copy User ID in Discord)."; idSays.Foreground = Res("Red"); }
-                else if (t.Length > 0) { idSays.Text = "You're @mentioned when you must do something in the game yourself, like a bot check. Send a test to check it."; idSays.Foreground = Res("Green"); }
+                if (t.Length > 0 && !Discord.IsUserId(t)) { idSays.Text = "That isn't a user ID. It's 17 to 20 digits (Copy User ID in Discord)."; idSays.Foreground = Res("Red"); }
+                else if (t.Length > 0) { idSays.Text = "On, so you're @mentioned for a bot check, a Global Boss and a good shop buy."; idSays.Foreground = Res("Green"); }
                 else { idSays.Text = idPlain; idSays.Foreground = Res("Text2"); }
             };
             showId();
@@ -2022,11 +3002,225 @@ namespace IdleMafiaBot
             };
         }
 
+        bool discordOwnShown;
+
+        void WireDiscordSignIn()
+        {
+            bool demo = args.Contains("--demo");
+            El<Button>("BtnDiscordSignIn").Click += (a, b) => ShowProBox();
+            El<Button>("BtnDiscordJoin").Click += (a, b) => { Open(DiscordLink); License.LinksSoon(); };
+            El<Button>("BtnDiscordOwn").Click += (a, b) => { discordOwnShown = !discordOwnShown; ShowDiscordSigned(); };
+            string was = bot.Stats.LinkNow;
+            Action changed = () => Ui(() =>
+            {
+                if (Closing) return;
+
+                string pasted = (s.StatsLink ?? "").Trim();
+                if (!demo && License.LinksSignedIn && pasted.Length > 0 && License.SignedStatsLink.Length > 0 && pasted != License.SignedStatsLink)
+                {
+                    bot.Stats.Removed(pasted);
+                    s.StatsLink = "";
+                    bot.SaveSettings();
+                    bot.Log("Discord: signed in, so the stats link you pasted before made way for the sign-in's");
+                }
+                string now = bot.Stats.LinkNow;
+
+                if (!demo && now.Length == 0 && was.Length > 0 && (s.StatsLink ?? "").Trim().Length == 0) bot.Stats.Removed(was);
+                was = now;
+                if (!demo) { bot.Stats.Wake(); bot.Remote.Wake(); }
+                ShowDiscordSigned();
+                ShowWhatMatters();
+            });
+            License.LinksChanged += changed;
+            Action pro = () => Ui(() => { if (!Closing) ShowDiscordSigned(); });
+            License.ProChanged += pro;
+            Window.Closed += (a, b) => { License.LinksChanged -= changed; License.ProChanged -= pro; };
+            if (!demo) License.LinksStart(AppDomain.CurrentDomain.BaseDirectory);
+
+            else if (args.Contains("--signed") || args.Contains("--signedout"))
+            {
+                bool inside = args.Contains("--signed");
+
+                string hook = "https://discord.com/api/webhooks/" + DateTime.MinValue.Year * 1111111111L + "/" + new string('d', 40);
+                License.LinksForTest(new License.SignedLinks { Session = "demo", Name = "tony_v", Id = "123456789012345678", Member = inside, Stats = inside ? hook + "1" : "", Alerts = inside ? hook + "2" : "" });
+            }
+            ShowDiscordSigned();
+        }
+
+        void ShowDiscordSigned()
+        {
+            bool signed = License.LinksSignedIn;
+            string name = License.LinksName, ownLink = (s.DiscordLink ?? "").Trim(), ownStats = (s.StatsLink ?? "").Trim();
+            bool? member = License.DiscordMember;
+
+            bool ownChan = !signed || ownLink.Length > 0 || discordOwnShown, ownSt = !signed || ownStats.Length > 0;
+            Show("DiscordSignedRow", signed || (ownLink.Length == 0 && ownStats.Length == 0));
+            Show("BtnDiscordSignIn", !signed);
+            Show("BtnDiscordJoin", signed && member == false);
+            Show("BtnDiscordOwn", signed && ownLink.Length == 0);
+            El<TextBlock>("DiscordOwnLabel").Text = discordOwnShown ? "Use Our Discord Instead" : "Use My Own Link Instead";
+            El<TextBlock>("DiscordSignedText").Text = !signed ? "Sign in with Discord and the macro sets it all up, with nothing to paste."
+                : member == false ? "Signed in as " + name + ". Join our Discord to get your stats card."
+                : ownChan ? "Signed in as " + name + ". Your stats card is in our Discord."
+                : "Signed in as " + name + ". Your stats card and alerts channel are in our Discord.";
+            El<TextBlock>("DiscordSignedHint").Text = signed && License.DiscordId.Length > 0 ? "Pings mention you as " + name + "." : "";
+            Show("DiscordSignedHint", El<TextBlock>("DiscordSignedHint").Text.Length > 0);
+            Show("DiscordHalves", !(signed && member == false && !ownChan && !ownSt));
+            Show("DiscordOwnPaste", ownChan);
+            Show("DiscordOwnHint", ownChan);
+            Show("DiscordSignedOwn", !ownChan);
+            Show("StatsPaste", ownSt);
+            Show("StatsHint", ownSt);
+            Show("StatsSigned", !ownSt);
+            El<TextBlock>("DiscordOwnTitle").Text = ownChan ? "Your Own Server" : "Your Alerts Channel";
+
+            Show("DiscordSignedRow", true);
+
+            bool ownPick = ownLink.Length > 0 || discordOwnShown;
+            Show("BtnDiscordOwn", ownLink.Length == 0);
+            El<TextBlock>("DiscordOwnLabel").Text = discordOwnShown ? "Use Our Discord Instead" : "Use My Own Server Instead";
+            Show("DiscordHalves", ownPick);
+            Show("DiscordStatsHalf", false);
+            Show("DiscordOwnTitle", false);
+            if (!signed) El<TextBlock>("DiscordSignedText").Text = "Sign in with Discord and the macro sets it all up.";
+
+            El<TextBlock>("DiscordOwnHint").Text = "Paste the webhook link of a channel in your own server.";
+            El<TextBlock>("StatsHint").Text = signed ? "A link from /link of your own, kept until you press Remove." : "Your numbers on /stats. Type /link there, paste it here.";
+            const string fresh = "Getting you a new link. It takes a few minutes.";
+            if (!ownChan)
+            {
+                string dt = bot.Discord.Trouble;
+                El<TextBlock>("DiscordSignedOwn").Text = License.SignedAlertsLink.Length > 0
+                        ? (dt == null ? "On. Only you can see it." : dt.StartsWith("Discord turned") ? fresh : dt)
+                    : member == null ? "Setting it up. It takes a few minutes."
+                    : member == false ? "Join our Discord to get it."
+                    : "On its way. It takes a few minutes, or type /alerts in our Discord.";
+            }
+            if (!ownSt)
+            {
+                string st = bot.Stats.Trouble;
+                El<TextBlock>("StatsSigned").Text = License.SignedStatsLink.Length > 0
+                        ? (st == null ? bot.Stats.Status : st.StartsWith("Discord says") ? fresh : st)
+                    : member == null ? "Setting it up. It takes a few minutes."
+                    : member == false ? "Join our Discord to get your stats card."
+                    : "On its way. It takes a few minutes, or type /link in our Discord.";
+            }
+
+            if (signed) Show("DiscordMore", false);
+            Show("DiscordWhenRow", Discord.IsLink(ownLink.Length > 0 ? ownLink : License.SignedAlertsLink));
+        }
+
         void DiscordSays(string text, string brush)
         {
             var t = El<TextBlock>("DiscordStatus");
             t.Text = text;
             t.Foreground = Res(brush ?? "Text2");
+        }
+
+        static readonly int[] RecruitLevels = { 1, 10, 25, 50, 75, 100, 125, 150, 175, 200, 250, 300 };
+        Action recruitFill;
+
+        void WireBoard()
+        {
+            El<System.Windows.Documents.Hyperlink>("BoardLink").Click += (a, b) => Open("https://afkmacro.com/idlemafia/leaderboard/");
+            El<System.Windows.Documents.Hyperlink>("FamiliesLink").Click += (a, b) => Open("https://afkmacro.com/idlemafia/families/");
+            var fam = El<TextBox>("RecruitFamilyBox");
+            var text = El<TextBox>("RecruitTextBox");
+            var invite = El<TextBox>("RecruitInviteBox");
+            var min = El<ComboBox>("cmb_RecruitMin");
+            foreach (int l in RecruitLevels) min.Items.Add(l == 1 ? "Any level" : "Level " + l + " and up");
+            Action fill = () =>
+            {
+
+                string read = Shown("FamName");
+                fam.Text = (s.RecruitFamily ?? "").Trim().Length > 0 ? s.RecruitFamily : read.Length > 0 && read != "Your family" && read != "-" ? read : "";
+                text.Text = s.RecruitText ?? "";
+                invite.Text = s.RecruitInvite ?? "";
+                int i = Array.IndexOf(RecruitLevels, RecruitLevels.LastOrDefault(l => l <= Math.Max(1, s.RecruitMin)));
+                min.SelectedIndex = Math.Max(0, i);
+            };
+            fill();
+
+            recruitFill = () => { if (fam.Text.Trim().Length == 0) fill(); };
+            Action show = () =>
+            {
+                string board = bot.Board.BoardSays;
+                El<TextBlock>("BoardStatus").Text = board.Length > 0 ? board : "Off. Nothing is sent.";
+                El<TextBlock>("RecruitStatus").Text = bot.Board.CardSays;
+                El<Button>("BtnRecruitDelete").IsEnabled = s.RecruitOn || (s.RecruitPosted ?? "").Length > 0;
+            };
+            show();
+            bot.Board.Changed += () => Ui(show);
+            var sw = El<CheckBox>("sw_Leaderboard");
+            sw.Checked += (a, b) => { bot.Log("Leaderboard: on"); bot.Board.Wake(); show(); };
+            sw.Unchecked += (a, b) => { bot.Log("Leaderboard: off"); bot.Board.Wake(); show(); };
+
+            var card = El<CheckBox>("sw_RecruitOn");
+            card.Checked += (a, b) =>
+            {
+                if ((s.RecruitFamily ?? "").Trim().Length < 2)
+                {
+                    card.IsChecked = false;
+                    OpenOptions("RecruitOn", "Family recruitment", (Geometry)Window.FindResource("IcoFamily"));
+                    El<TextBlock>("RecruitStatus").Text = "Type your family's name, then press Post my card.";
+                    return;
+                }
+                bot.Log("Family recruitment: on"); bot.Board.Wake(); show();
+            };
+            card.Unchecked += (a, b) => { bot.Log("Family recruitment: off"); bot.Board.Wake(); show(); };
+            El<Button>("BtnRecruitPost").Click += (a, b) =>
+            {
+                s.RecruitFamily = fam.Text.Trim();
+                s.RecruitText = text.Text.Trim();
+                s.RecruitInvite = invite.Text.Trim();
+                s.RecruitMin = RecruitLevels[Math.Max(0, min.SelectedIndex)];
+                if (s.RecruitFamily.Length < 2) { El<TextBlock>("RecruitStatus").Text = "Type your family's name first."; return; }
+
+                s.RecruitOn = true;
+                El<CheckBox>("sw_RecruitOn").IsChecked = true;
+                Save();
+                El<TextBlock>("RecruitStatus").Text = "Saved. Your card goes up in a moment.";
+                bot.Board.Wake();
+            };
+            El<Button>("BtnRecruitDelete").Click += (a, b) =>
+            {
+                s.RecruitOn = false;
+                El<CheckBox>("sw_RecruitOn").IsChecked = false;
+                Save();
+                El<TextBlock>("RecruitStatus").Text = (s.RecruitPosted ?? "").Length > 0 ? "Taking your card down." : "Not posted.";
+                bot.Board.Wake();
+                show();
+            };
+            El<Button>("BtnSupporters").Click += (a, b) => ShowSupporters();
+            El<Button>("BtnSupportersKofi").Click += (a, b) => Open(DonateLink);
+        }
+
+        void ShowSupporters()
+        {
+            OpenOptions("Supporters", "Supporters", (Geometry)Window.FindResource("IcoHeart"));
+            var list = El<WrapPanel>("SupportersList");
+            var hint = El<TextBlock>("SupportersHint");
+            list.Children.Clear();
+            hint.Text = "Looking them up.";
+            if (args.Contains("--demo")) { ShowSupporterNames(new[] { "Big Tony", "Nina the Knife", "LuckyLuciano", "Vito", "Mama Rosa", "Sal Fingers" }); return; }
+            Leaderboard.Supporters(names => Ui(() => ShowSupporterNames(names)));
+        }
+
+        void ShowSupporterNames(string[] names)
+        {
+            var list = El<WrapPanel>("SupportersList");
+            var hint = El<TextBlock>("SupportersHint");
+            list.Children.Clear();
+            if (names == null) { hint.Text = "The list couldn't be loaded right now. Try again in a moment."; return; }
+            if (names.Length == 0) { hint.Text = "Nobody on the list yet. Support the macro on Ko-fi and your name can be the first one here."; return; }
+            hint.Text = "These people support the macro on Ko-fi and keep it free for everyone.";
+            foreach (var n in names)
+                list.Children.Add(new Border
+                {
+                    Background = Res("Field"), BorderBrush = Brushes.Black, BorderThickness = new Thickness(2, 2, 2, 3.5), CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(12, 6, 12, 7), Margin = new Thickness(0, 0, 8, 8),
+                    Child = new TextBlock { Text = n, FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = Res("GoldHi") },
+                });
         }
 
         void WireStats()
@@ -2037,8 +3231,10 @@ namespace IdleMafiaBot
             {
                 string t = box.Password.Trim(), saved = (s.StatsLink ?? "").Trim();
                 El<TextBlock>("StatsLinkHint").Visibility = box.Password.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+                Show("BtnStatsClear", t.Length > 0 || saved.Length > 0);
                 if (t.Length == 0) StatsSays("Off. Nothing is sent without a link.", null);
-                else if (t == (s.DiscordLink ?? "").Trim()) StatsSays("That's the link of your own Discord messages (above). Type /link in our Discord and paste the link it gives you here.", "Red");
+                else if (t == (s.DiscordLink ?? "").Trim()) StatsSays("That's your own channel's link (left). Type /link in our Discord and paste that link here.", "Red");
                 else if (StatsCard.IsLink(t))
                 {
                     string trouble = t == saved ? bot.Stats.Trouble : null;
@@ -2047,9 +3243,10 @@ namespace IdleMafiaBot
                 }
                 else if (saved.Length > 0) StatsSays("That isn't the link from /link. The link saved before stays until you paste a new one or press Remove.", "Red");
                 else StatsSays("That isn't the link from /link, so it's off. Type /link in our Discord to get yours.", "Red");
+                ShowDiscordSigned();
             };
             show();
-            bot.Stats.Changed += () => Ui(() => { show(); ShowRemote(); });
+            bot.Stats.Changed += () => Ui(() => { show(); bot.Remote.Wake(); });
             box.PasswordChanged += (a, b) =>
             {
                 string t = box.Password.Trim(), old = (s.StatsLink ?? "").Trim();
@@ -2076,31 +3273,210 @@ namespace IdleMafiaBot
 
         void WireRemote()
         {
-            var sw = El<CheckBox>("sw_RemoteControl");
-            RoutedEventHandler changed = (a, b) => { bot.Remote.Wake(); ShowRemote(); };
-            sw.Checked += changed;
-            sw.Unchecked += changed;
-            ShowRemote();
             bot.Remote.PresetNames = () =>
             {
                 List<string> names = new List<string>();
                 try { Window.Dispatcher.Invoke(new Action(() => { if (presets != null) names = presets.Select(p => p.Name).ToList(); })); } catch (Exception) { }
                 return names;
             };
-            bot.Remote.ShareLost = text => Ui(() => { PresetSays(text); bot.Log("Preset share: " + text); });
+            bot.Remote.Shot = (out string why) => Discord.ShotOfRoblox(bot.Pinned, out why);
             bot.Remote.Handler = (what, arg, reply) => Ui(() =>
             {
                 try { RemoteDo(what, arg, reply); }
-                catch (Exception e) { reply(false, "Something went wrong: " + e.Message); }
+                catch (Exception e) { reply(false, "Something went wrong. " + e.Message); }
             });
         }
 
-        void ShowRemote()
+        void WirePhoneCard()
         {
-            El<TextBlock>("RemoteHint").Text = !s.RemoteControl ? "Off. Switch it on to use /remote in our Discord: start, stop, status, a preset or a problem report."
-                : bot.Stats.NotOurs ? "On, but the stats link isn't from our Discord. It only listens to the link /link gives in our Discord."
-                : StatsCard.IsLink((s.StatsLink ?? "").Trim()) ? "On. Type /remote in our Discord. It takes up to 15 seconds."
-                : "On, but it needs the stats link above first.";
+            var warn = El<FrameworkElement>("PhoneWarn");
+            var pair = El<FrameworkElement>("PhonePair");
+            var vis = System.ComponentModel.DependencyPropertyDescriptor.FromProperty(UIElement.VisibilityProperty, typeof(UIElement));
+            EventHandler card = (a, b) => El<FrameworkElement>("PhoneCard").Visibility =
+                warn.Visibility == Visibility.Visible || pair.Visibility == Visibility.Visible ? Visibility.Visible : Visibility.Collapsed;
+            vis.AddValueChanged(warn, card);
+            vis.AddValueChanged(pair, card);
+        }
+
+        void WirePhone()
+        {
+            var sw = El<CheckBox>("PhoneSwitch");
+            var warn = El<Border>("PhoneWarn");
+            El<System.Windows.Documents.Hyperlink>("PhoneShowLink").Click += (a, b) => { phoneCodeShown = !phoneCodeShown; ShowPhone(); };
+            El<Button>("BtnPhoneHideCode").Click += (a, b) => { phoneCodeShown = false; ShowPhone(); };
+            bool quiet = false;
+            sw.IsChecked = s.PhoneRemote;
+            sw.Checked += (a, b) =>
+            {
+                if (quiet || s.PhoneRemote) return;
+                quiet = true; sw.IsChecked = false; quiet = false;
+                warn.Visibility = Visibility.Visible;
+            };
+            sw.Unchecked += (a, b) =>
+            {
+                if (quiet) return;
+                warn.Visibility = Visibility.Collapsed;
+                if (!s.PhoneRemote) return;
+                s.PhoneRemote = false; Save();
+                bot.Log("Phone remote: switched off");
+                bot.Phone.Wake(); ShowPhone();
+            };
+            El<Button>("BtnPhoneNo").Click += (a, b) => warn.Visibility = Visibility.Collapsed;
+            El<Button>("BtnPhoneYes").Click += (a, b) =>
+            {
+                warn.Visibility = Visibility.Collapsed;
+                if (PhoneRemote.Key(s.PhoneKey) == null) s.PhoneKey = PhoneRemote.NewCode();
+                s.PhoneRemote = true; Save();
+                phoneCodeShown = true;
+                bot.Log("Phone remote: switched on");
+                quiet = true; sw.IsChecked = true; quiet = false;
+                bot.Phone.Wake(); ShowPhone();
+            };
+
+            El<StackPanel>("PhoneCopy").MouseLeftButtonUp += (a, b) =>
+            {
+                try { Clipboard.SetText(El<TextBlock>("PhoneCode").Text); } catch (Exception) { return; }
+                var copied = El<TextBlock>("PhoneCopied");
+                copied.Visibility = Visibility.Visible;
+                var hide = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+                hide.Tick += (c, d) => { hide.Stop(); copied.Visibility = Visibility.Collapsed; };
+                hide.Start();
+            };
+            foreach (var link in new[] { "PhoneLink1", "PhoneLink2" })
+                El<System.Windows.Documents.Hyperlink>(link).Click += (a, b) => Open(PhoneRemote.PageUrl);
+            El<Button>("BtnPhoneNewCode").Click += (a, b) =>
+            {
+                s.PhoneKey = PhoneRemote.NewCode(); Save();
+                bot.Log("Phone remote: a new code (the phones paired before are unpaired)");
+                bot.Phone.Wake(); ShowPhone();
+            };
+            bot.Phone.Changed += () => Ui(ShowPhone);
+
+            bot.Phone.ApplySettings = (changes, done) => Ui(() =>
+            {
+                try { PhoneWeb.Put(s, changes); Save(); RefreshControls(); ShowPresets(); done(null); }
+                catch (Exception e) { done("Not saved. " + e.Message); }
+            });
+            bot.Phone.Ask = (what, arg, reply) => Ui(() =>
+            {
+                try { PhoneAsk(what, arg, reply); }
+                catch (Exception e) { reply(PhoneWeb.Said(false, "Something went wrong. " + e.Message)); }
+            });
+            ShowPhone();
+            bot.Phone.Wake();
+        }
+
+        void PhoneAsk(string what, string arg, Action<string> reply)
+        {
+            Func<string> list = () => "[" + string.Join(",", (presets ?? new List<Preset>()).Select(p => PhoneWeb.PresetJson(p, s))) + "]";
+            switch (what)
+            {
+                case "presets":
+                    reply(PhoneWeb.Said(true, "") + ",\"presets\":" + list() + ",\"share\":false");
+                    return;
+                case "presetuse":
+                {
+                    var p = presets == null ? null : presets.FirstOrDefault(o => Preset.SameName(o.Name, arg));
+                    if (p == null) { reply(PhoneWeb.Said(false, "No preset called \"" + arg + "\".")); return; }
+                    UsePreset(p);
+                    reply(PhoneWeb.Said(true, "Using \"" + p.Name + "\".") + ",\"preset\":" + PhoneWeb.PresetJson(p, null) + ",\"presets\":" + list());
+                    return;
+                }
+                case "presetsave":
+                case "presetupdate":
+                {
+                    string name = Preset.CleanName(arg);
+                    if (name.Length == 0) { reply(PhoneWeb.Said(false, "Type a name first.")); return; }
+                    var p = Preset.From(name, s);
+                    int old = presets.FindIndex(o => Preset.SameName(o.Name, name));
+                    if (old >= 0) presets[old] = p; else presets.Add(p);
+                    if (!SavePresets()) { reply(PhoneWeb.Said(false, "The macro couldn't save its presets on the PC.")); return; }
+                    s.PresetInUse = p.Name; Save(); ShowPresets();
+                    bot.Log("Preset saved from the phone: " + p.Name);
+                    reply(PhoneWeb.Said(true, old >= 0 ? "\"" + p.Name + "\" now holds what's on." : "Saved \"" + p.Name + "\".") + ",\"presets\":" + list());
+                    return;
+                }
+                case "presetdelete":
+                {
+                    int at = presets.FindIndex(o => Preset.SameName(o.Name, arg));
+                    if (at < 0) { reply(PhoneWeb.Said(false, "No preset called \"" + arg + "\".") + ",\"presets\":" + list()); return; }
+                    string name = presets[at].Name;
+                    presets.RemoveAt(at);
+                    bool saved = SavePresets();
+                    ShowPresets();
+                    reply(PhoneWeb.Said(saved, saved ? "\"" + name + "\" deleted." : "The macro couldn't save its presets on the PC.") + ",\"presets\":" + list());
+                    return;
+                }
+                case "update":
+                    System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        Updater.Release r = null; string error = null;
+                        try { r = Updater.Check(); } catch (Exception e) { error = e.Message; }
+                        if (r == null) { reply(PhoneWeb.Said(false, "Couldn't check, " + error + ".")); return; }
+                        if (!Updater.Newer(r)) { bot.Log("Update: checked from the phone - " + Program.Version + " is the latest"); reply(PhoneWeb.Said(true, "You have the latest version (" + Program.Version + ").")); return; }
+                        bot.Log("Update: Idle Mafia Macro " + r.Tag + " is out (you have " + Program.Version + ")");
+                        reply(PhoneWeb.Said(true, "Idle Mafia Macro " + r.Tag + " is out (you have " + Program.Version + "). Update now? The macro downloads it from " + r.From
+                            + ", checks it's ours, puts it in place and starts again by itself. Your settings stay.") + ",\"newer\":" + PhoneWeb.Q(r.Tag));
+                    });
+                    return;
+                case "updateinstall":
+                {
+                    if (Program.InTempFolder(dir)) { reply(PhoneWeb.Said(false, "Not updated. The macro runs from inside its zip. Unzip it on the PC first.")); return; }
+                    string exe = Assembly.GetEntryAssembly().Location;
+                    System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        Updater.Release r = null; string error = null;
+                        try { r = Updater.Check(); } catch (Exception e) { error = e.Message; }
+                        if (r == null || !Updater.Newer(r) || r.Tag != arg) { reply(PhoneWeb.Said(false, r == null ? "Not updated. Couldn't check (" + error + ")." : "Not updated. The latest version is " + r.Tag + " now. Check again.")); return; }
+                        error = Updater.Install(r, exe);
+                        if (error != null) { bot.Log("Update: not updated to " + r.Tag + " - " + error); reply(PhoneWeb.Said(false, "Not updated, " + error + ".")); return; }
+                        bot.Log("Update: " + r.Tag + " downloaded and checked from the phone - starting the new version");
+                        reply(PhoneWeb.Said(true, "Updating to " + r.Tag + ": the macro starts again by itself in a minute."));
+                        Ui(() =>
+                        {
+                            if (StartAgain("the old version goes back in its place")) return;
+                            string undo = Updater.Undo(exe);
+                            bot.Log("Update: " + r.Tag + " didn't start (" + startError + ")" + (undo == null ? " - the update is undone, " + Program.Version + " plays on" : " and couldn't be undone - " + undo));
+                        });
+                    });
+                    return;
+                }
+            }
+            reply(PhoneWeb.Said(false, "That one is only on your PC. Open the macro there."));
+        }
+
+        string phoneQrFor;
+        bool phoneCodeShown;
+
+        void ShowPhone()
+        {
+            bool on = bot.Phone.On;
+            El<FrameworkElement>("PhonePair").Visibility = on && phoneCodeShown ? Visibility.Visible : Visibility.Collapsed;
+            El<FrameworkElement>("PhoneShowCode").Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+            El<System.Windows.Documents.Run>("PhoneShowText").Text = phoneCodeShown ? "Hide the code" : "Show the code";
+            int n = bot.Phone.Phones;
+            El<TextBlock>("PhoneHint").Text = !License.Pro ? "Needs Pro." + (s.PhoneRemote ? " Your phone stays paired." : "")
+                : !on ? "Off. Switch it on to pair your phone."
+                : !bot.Phone.Connected ? "On, connecting to afkmacro.com..."
+                : n == 0 ? "On. No phone is looking right now."
+                : n == 1 ? "On. A phone is looking now." : "On. " + n + " phones are looking now.";
+            if (!on || phoneQrFor == s.PhoneKey) return;
+            phoneQrFor = s.PhoneKey;
+            El<TextBlock>("PhoneCode").Text = PhoneRemote.Pretty(s.PhoneKey);
+            var m = Qr.Make(PhoneRemote.PairLink(s.PhoneKey));
+            if (m == null) return;
+            int scale = 4, size = m.GetLength(0) + 8, px = size * scale;
+            var pixels = new byte[px * px];
+            for (int y = 0; y < px; y++)
+                for (int x = 0; x < px; x++)
+                {
+                    int mx = x / scale - 4, my = y / scale - 4;
+                    bool dark = mx >= 0 && my >= 0 && mx < size - 8 && my < size - 8 && m[my, mx];
+                    pixels[y * px + x] = dark ? (byte)0 : (byte)255;
+                }
+            var bmp = System.Windows.Media.Imaging.BitmapSource.Create(px, px, 96, 96, System.Windows.Media.PixelFormats.Gray8, null, pixels, px);
+            bmp.Freeze();
+            El<Image>("PhoneQr").Source = bmp;
         }
 
         void RemoteDo(string what, string arg, Action<bool, string> reply)
@@ -2109,11 +3485,17 @@ namespace IdleMafiaBot
             {
                 case "start":
                     if (bot.Running) { reply(true, "It's already playing."); return; }
-                    if (Covered) { reply(false, "The bot's window is waiting for you on the PC (the guidelines or the welcome). Press the button there first."); return; }
+                    if (Covered) { reply(false, "The macro's window is waiting for you on the PC (the guidelines or the welcome). Press the button there first."); return; }
 
-                    if (!new RobloxWindow().Find()) { reply(false, "Roblox isn't open on the PC, so the bot wasn't started. Open Idle Mafia Game there first, then send start again."); return; }
-                    bot.Start(); ShowState("Starting");
-                    reply(true, "Started. It plays now.");
+                    if (!new RobloxWindow().Find()) { reply(false, "Roblox isn't open on the PC, so the macro wasn't started. Open Idle Mafia Game there first, then send start again."); return; }
+                    {
+
+                        var check = Conflicts.Check(s);
+                        Conflicts.LogAll(check, bot.Log);
+                        if (check != null && check.Blocks) { reply(false, "Not started. " + Conflicts.Text(check)); return; }
+                        bot.Start(); ShowState("Starting");
+                        reply(true, "Started. It plays now." + (check != null ? " " + Conflicts.Text(check) : ""));
+                    }
                     return;
                 case "stop":
                     if (!bot.Running) { reply(true, "It's already stopped."); return; }
@@ -2128,8 +3510,9 @@ namespace IdleMafiaBot
                     var now = presets == null ? null : presets.FirstOrDefault(x => x.Matches(s));
                     string numbers = bot.Stats.NumbersLine();
                     reply(true, state + "." + (numbers.Length > 0 ? "\n" + char.ToUpper(numbers[0]) + numbers.Substring(1) + "." : "")
-                                + "\nPreset: " + (now != null ? now.Name : "none of yours") + "."
-                                + "\nProblems: " + (n == 0 ? "none" : n.ToString(CultureInfo.InvariantCulture)) + "."
+                                + (now != null ? "\nPreset \"" + now.Name + "\" is on." : "\nNo preset of yours is on.")
+                                + (PlayHours.On(s) ? "\n" + PlayHours.Line(s, DateTime.Now, bot.Running, presets) + "." : "")
+                                + "\n" + (n == 0 ? "No problems" : n.ToString(CultureInfo.InvariantCulture) + (n == 1 ? " problem" : " problems")) + "."
                                 + "\nVersion " + Program.Version + ".");
                     return;
                 }
@@ -2138,10 +3521,10 @@ namespace IdleMafiaBot
                     var p = presets == null ? null : presets.FirstOrDefault(x => Preset.SameName(x.Name, arg ?? ""));
                     if (p == null)
                     {
-                        reply(false, "No preset called \"" + arg + "\"." + (presets != null && presets.Count > 0 ? " Yours: " + string.Join(", ", presets.Select(x => x.Name)) + "." : " You have none yet: save one in the bot (Presets, top bar)."));
+                        reply(false, "No preset called \"" + arg + "\"." + (presets != null && presets.Count > 0 ? " Yours are " + string.Join(", ", presets.Select(x => x.Name)) + "." : " You have none yet. Save one in the macro (Presets, top bar)."));
                         return;
                     }
-                    if (p.Matches(s)) { reply(true, "\"" + p.Name + "\" is already on."); return; }
+                    if (p.Matches(s, true)) { reply(true, "\"" + p.Name + "\" is already on."); return; }
                     UsePreset(p);
                     reply(true, "Using \"" + p.Name + "\" now.");
                     return;
@@ -2149,32 +3532,8 @@ namespace IdleMafiaBot
                 case "report":
                     MakeReport(reply);
                     return;
-                case "addpreset":
-                {
-
-                    string why;
-                    var p = Preset.Parse(arg, out why);
-                    if (p == null) { reply(false, why); return; }
-                    int old = presets.FindIndex(o => Preset.SameName(o.Name, p.Name));
-                    if (old >= 0) presets[old] = p; else presets.Add(p);
-                    if (!SavePresets()) { reply(false, "The bot couldn't save its presets on the PC."); return; }
-                    ShowPresets();
-                    bot.Log("Preset added from Discord: " + p.Name);
-                    reply(true, (old >= 0 ? "Replaced your \"" : "Added \"") + p.Name + "\" in your presets. Use it in the bot (Presets, top bar) or with /remote."
-                                + (p.Newer > 0 ? " " + p.Newer + " of its settings are from a newer bot: update yours (Settings → Check for updates) to get them all." : ""));
-                    return;
-                }
-                case "shared":
-                {
-                    bool ok = arg.StartsWith("ok:", StringComparison.Ordinal);
-                    string text = arg.Length > 3 ? arg.Substring(3) : arg;
-                    PresetSays(text);
-                    bot.Log("Preset share: " + text);
-                    reply(ok, text);
-                    return;
-                }
             }
-            reply(false, "The bot doesn't know that command.");
+            reply(false, "The macro doesn't know that command.");
         }
 
         void StatsSays(string text, string brush)
@@ -2195,7 +3554,7 @@ namespace IdleMafiaBot
                 var list = El<StackPanel>("NeverList");
                 bool show = list.Visibility != Visibility.Visible;
                 list.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-                El<TextBlock>("NeverListText").Text = show ? "Hide the list" : "Show the full list";
+                El<TextBlock>("NeverListText").Text = show ? "Hide the list" : "What it never presses";
             };
             El<Button>("BtnLog").Click += (a, b) => Open(System.IO.Path.Combine(dir, "IdleMafiaBot.log"));
             El<Button>("BtnProblems").Click += (a, b) =>
@@ -2211,16 +3570,36 @@ namespace IdleMafiaBot
             El<Button>("BtnUpdate").Click += (a, b) => UpdateClicked();
             WireDiscord();
             WireStats();
+            WireBoard();
 
             El<Button>("BtnDiscord").Click += (a, b) => Open(DiscordLink);
             El<Button>("BtnDiscordTop").Click += (a, b) => Open(DiscordLink);
+            El<Button>("BtnDonate").Click += (a, b) => Open(DonateLink);
+            El<Grid>("TopBar").SizeChanged += (a, b) => FitTopBar();
+            El<StackPanel>("TopRight").SizeChanged += (a, b) => FitTopBar();
             El<Button>("BtnWelcomeDiscord").Click += (a, b) => Open(DiscordLink);
             El<Button>("BtnStar").Click += (a, b) => Open(GitHubPage);
             El<Button>("BtnDownloads").Click += (a, b) => Open(DownloadPage);
             El<Button>("BtnReportHome").Click += (a, b) => MakeReport();
             El<Button>("BtnOcrSettings").Click += (a, b) => Open("ms-settings:regionlanguage");
             El<Button>("BtnWelcomeOk").Click += (a, b) => { s.WelcomeSeen = true; Save(); ShowWelcome(false); UpdateCheckCard(); };
-            El<Button>("BtnRulesAgree").Click += (a, b) => { bot.Log("Agreed to the guidelines (version " + Program.Version + ")"); ShowRules(false); UpdateCheckCard(); };
+            El<Button>("BtnRulesAgree").Click += (a, b) => { bot.Log("Agreed to the guidelines (version " + Program.Version + ")"); RulesAgreed(); };
+
+            El<Button>("BtnSetup").Click += (a, b) => ShowSetup(true);
+            El<Button>("BtnSetupAgain").Click += (a, b) => RunSetup();
+            El<Button>("BtnSetupDone").Click += (a, b) => { if (!s.SetupSeen) { s.SetupSeen = true; Save(); } ShowSetup(false); };
+
+            El<Button>("StateHelp").Click += (a, b) => { if (helpLink != null) Open(helpLink); };
+            El<Button>("HomeNowHelp").Click += (a, b) => { if (helpLink != null) Open(helpLink); };
+
+            El<Button>("BtnShareYes").Click += (a, b) => ShareAnswer(true);
+            El<Button>("BtnShareNo").Click += (a, b) => ShareAnswer(false);
+
+            El<Button>("BtnPickFree").Click += (a, b) => { if (Program.Whale) SwitchTo(false); else El<Grid>("Picker").Visibility = Visibility.Collapsed; };
+            El<TextBlock>("PickWhaleText").Text = Program.Whale || WhaleUnlocked() ? "Play" : "Unlock";
+            El<Button>("BtnPickWhale").Click += (a, b) => PickWhale();
+            El<Button>("BtnPickReroll").Click += (a, b) => PickReroller();
+            El<Button>("BtnSwitch").Click += (a, b) => SwitchMacro();
             El<Button>("BtnRulesClose").Click += (a, b) => { closedBy = "you (didn't agree to the guidelines)"; Window.Close(); };
 
             El<Button>("BtnCheck").Click += (a, b) => StartCheck();
@@ -2233,7 +3612,31 @@ namespace IdleMafiaBot
         }
 
         const string DiscordLink = "https://discord.gg/xw56YcDFyg", GitHubPage = "https://github.com/geenusername/IdleMafiaBot",
-                     DownloadPage = GitHubPage + "/releases";
+                     DownloadPage = "https://afkmacro.com", DonateLink = "https://ko-fi.com/jonesdev";
+
+        void FitTopBar()
+        {
+            var left = El<StackPanel>("TopLeft");
+            var right = El<StackPanel>("TopRight");
+
+            var words = new[] { El<TextBlock>("DiscordTopWord"), El<TextBlock>("DonateWord"), El<TextBlock>("SwitchWord"), El<TextBlock>("PresetNow") };
+            foreach (var w in words) w.Visibility = Visibility.Visible;
+            var logo = El<TextBlock>("LogoText");
+            logo.Visibility = Visibility.Visible;
+            var any = new Size(double.PositiveInfinity, double.PositiveInfinity);
+            left.Measure(any);
+            right.Measure(any);
+
+            double over = left.DesiredSize.Width + right.DesiredSize.Width + 24 - El<Grid>("TopBar").ActualWidth;
+            foreach (var w in words.OrderBy(w => w.Name == "PresetNow" ? 0 : w.Name == "DonateWord" ? 1 : w.Name == "SwitchWord" ? 2 : 3))
+            {
+                if (over <= 0) break;
+                over -= w.DesiredSize.Width;
+                w.Visibility = Visibility.Collapsed;
+            }
+
+            logo.Visibility = over > 0 ? Visibility.Collapsed : Visibility.Visible;
+        }
 
         static void Open(string path)
         {
@@ -2243,8 +3646,71 @@ namespace IdleMafiaBot
         void Toggle()
         {
             if (!bot.Running && Covered) return;
-            if (bot.Running) { bot.Stop(); ShowState("Stopping"); }
-            else { bot.Start(); ShowState("Starting"); }
+            if (bot.Running) { bot.Stop(); ShowState("Stopping"); return; }
+            if (Program.Reroller) { bot.StartRerollOnly(); ShowState("Working: only rerolling the crew"); return; }
+
+            if (!StartChecked()) return;
+
+            var named = (bot.InstancesSeen ?? new List<Instance>()).Where(i => i.Name != null).ToList();
+            if (named.Count > 1 && named.Any(i => i.Handle == bot.Pinned))
+            {
+
+                bool capped = !License.Pro && named.Count > Bot.MaxFreePartners + 1;
+                El<TextBlock>("PlayWhichText").Text = named.Count + " accounts are open in Roblox, " + string.Join(", ", named.Select(i => i.Name)) + ". "
+                    + (capped ? "Two can play in turns" : "All of them plays them in turns") + " - a round for one account, then the one with the fullest bars, each with its own settings. Rejoining is off while it does."
+                    + (capped ? " More than 2 at once needs Pro. Pick the one that plays with " + s.Account + "." : "");
+                El<TextBlock>("PlayOneText").Text = "Only " + s.Account;
+                El<TextBlock>("PlayAllText").Text = capped ? "2 accounts" : "All " + named.Count + " accounts";
+
+                var mates = El<WrapPanel>("PlayMates");
+                mates.Children.Clear();
+                mates.Visibility = capped ? Visibility.Visible : Visibility.Collapsed;
+                if (capped)
+                {
+                    var others = named.Where(i => i.Handle != bot.Pinned).ToList();
+                    var mate = others.FirstOrDefault(i => Accounts.Same(i.Name, s.PlaysWith)) ?? others[0];
+                    Action<Instance> pick = i => { s.PlaysWith = i.Name; El<TextBlock>("PlayAllText").Text = s.Account + " and " + i.Name; };
+                    foreach (var i in others)
+                    {
+                        var which = i;
+                        var b = new RadioButton { Style = (Style)Window.FindResource("Segment"), GroupName = "playmate", Content = i.Name, IsChecked = i == mate, Margin = new Thickness(0, 0, 6, 6) };
+                        b.Checked += (x, y) => pick(which);
+                        mates.Children.Add(b);
+                    }
+                    pick(mate);
+                }
+                ShowPlayWhich(true);
+                return;
+            }
+            bot.Start(); ShowState("Starting");
+        }
+
+        bool StartChecked()
+        {
+            var r = Conflicts.Check(s);
+            if (r == null) return true;
+            Conflicts.LogAll(r, bot.Log);
+            ShowMoment(Ping.Problem, r.Blocks ? "Nothing to start" : "Starting, but", r.Line, "IcoWarn", r.Blocks ? Res("Red") : null);
+            if (r.Blocks) El<TextBlock>("HomeNow").Text = r.Line;
+            return !r.Blocks;
+        }
+
+        void ShowPlayWhich(bool show) { El<Grid>("PlayWhich").Visibility = show ? Visibility.Visible : Visibility.Collapsed; }
+
+        bool PlayWhichShowing { get { return El<Grid>("PlayWhich").Visibility == Visibility.Visible; } }
+
+        void WirePlayWhich()
+        {
+            El<Button>("BtnPlayCancel").Click += (a, b) => ShowPlayWhich(false);
+            El<Button>("BtnPlayOne").Click += (a, b) => { ShowPlayWhich(false); if (!bot.Running) { bot.Start(); ShowState("Starting"); } };
+            El<Button>("BtnPlayAll").Click += (a, b) =>
+            {
+                ShowPlayWhich(false);
+                if (bot.Running) return;
+                Save();
+                bot.StartAll(bot.InstancesSeen ?? new List<Instance>());
+                ShowState("Starting");
+            };
         }
 
         internal static bool ClosedMessage(bool wasRunning, string closedBy)
@@ -2255,6 +3721,12 @@ namespace IdleMafiaBot
 
         string closedBy;
         internal bool Closing;
+        bool closeAfterStop;
+
+        internal static bool CloseWaitsForBot(string closedBy, bool playing, bool ownRoll)
+        {
+            return (closedBy ?? "").StartsWith("you") && playing && ownRoll;
+        }
         readonly string[] args;
         DateTime shownAt = DateTime.MaxValue;
 
@@ -2262,7 +3734,7 @@ namespace IdleMafiaBot
         {
             if (Closing || args.Any(a => a == "--once" || a == "--scan" || a == "--check" || a == "--exit" || a == "--demo")) return false;
             if (shownAt == DateTime.MaxValue || DateTime.UtcNow - shownAt < TimeSpan.FromMinutes(2)) return false;
-            bot.Log("The window stopped drawing (a problem in Windows' graphics) - starting the bot again"
+            bot.Log("The window stopped drawing (a problem in Windows' graphics) - starting the macro again"
                     + (!bot.Running || bot.CheckOrScan ? "" : bot.RerollOnly ? ", it goes on only rerolling" : ", it plays on"));
             bot.LogDetails(e.ToString());
             return StartAgain("it plays on behind a window that doesn't draw");
@@ -2274,13 +3746,17 @@ namespace IdleMafiaBot
         {
 
             bool playing = bot.Running && !bot.CheckOrScan, onlyReroll = playing && bot.RerollOnly;
+
+            bool inTurns = playing && !onlyReroll && bot.InTurns;
             Closing = true;
-            bot.Stop();
+            bot.Stop(true);
             for (var until = DateTime.UtcNow.AddSeconds(15); bot.Running && DateTime.UtcNow < until; ) System.Threading.Thread.Sleep(100);
             Save();
             bot.Discord.Flush(2000);
-            var again = args.Where(a => a != "--start" && a != "--rerollonly" && a != "--restarted").ToList();
+            var again = args.Where(a => a != "--start" && a != "--rerollonly" && a != "--restarted" && a != "--turns" && a != "--whale").ToList();
+            if (Program.Whale) again.Add("--whale");
             if (playing) again.Add(onlyReroll ? "--rerollonly" : "--start");
+            if (inTurns) again.Add("--turns");
             again.Add("--restarted");
             try
             {
@@ -2290,7 +3766,7 @@ namespace IdleMafiaBot
             catch (Exception x)
             {
                 startError = x.Message;
-                bot.Log("Couldn't start the bot again (" + x.Message + ") - " + otherwise);
+                bot.Log("Couldn't start the macro again (" + x.Message + ") - " + otherwise);
                 Closing = false;
                 if (onlyReroll) bot.StartRerollOnly();
                 else if (playing) bot.Start();
@@ -2302,6 +3778,17 @@ namespace IdleMafiaBot
         }
 
         Updater.Release update;
+
+        void WireToolsLines()
+        {
+            var status = El<TextBlock>("UpdateStatus");
+            string idle = status.Text;
+            EventHandler show = (a, b) => El<FrameworkElement>("ToolsLines").Visibility =
+                status.Visibility == Visibility.Visible && status.Text.Length > 0 && status.Text != idle ? Visibility.Visible : Visibility.Collapsed;
+            System.ComponentModel.DependencyPropertyDescriptor.FromProperty(TextBlock.TextProperty, typeof(TextBlock)).AddValueChanged(status, show);
+            System.ComponentModel.DependencyPropertyDescriptor.FromProperty(UIElement.VisibilityProperty, typeof(UIElement)).AddValueChanged(status, show);
+            show(null, null);
+        }
 
         void UpdateClicked()
         {
@@ -2321,13 +3808,13 @@ namespace IdleMafiaBot
                     {
                         btn.IsEnabled = true;
                         text.Text = "Check for updates";
-                        if (r == null) { status.Text = "Couldn't check: " + error + "."; bot.Log("Update: couldn't check GitHub (" + error + ")"); return; }
-                        if (!Updater.Newer(r)) { status.Text = "You have the latest version (" + Program.Version + ")."; bot.Log("Update: checked GitHub - " + Program.Version + " is the latest"); return; }
+                        if (r == null) { status.Text = "Couldn't check, " + error + "."; bot.Log("Update: couldn't check for updates (" + error + ")"); return; }
+                        if (!Updater.Newer(r)) { status.Text = "You have the latest version (" + Program.Version + ")."; bot.Log("Update: checked " + r.From + " - " + Program.Version + " is the latest"); return; }
                         update = r;
                         text.Text = "Update to " + r.Tag;
                         El<Border>("UpdateNew").Visibility = Visibility.Visible;
-                        status.Text = "Idle Mafia Bot " + r.Tag + " is out. Press Update: the bot downloads it from GitHub, checks it, puts it in place of this one and starts again. Your settings stay.";
-                        bot.Log("Update: Idle Mafia Bot " + r.Tag + " is out (you have " + Program.Version + ")");
+                        status.Text = "Idle Mafia Macro " + r.Tag + " is out. Press Update to get it. Your settings stay.";
+                        bot.Log("Update: Idle Mafia Macro " + r.Tag + " is out (you have " + Program.Version + ")");
                     });
                 });
                 return;
@@ -2335,8 +3822,8 @@ namespace IdleMafiaBot
 
             if (Program.InTempFolder(dir))
             {
-                status.Text = "Unzip the bot first (right-click the zip, Extract All) and start it from that folder, then update.";
-                bot.Log("Update: not updated - the bot runs from a temporary folder (inside the zip?): unzip it first");
+                status.Text = "Unzip the macro first (right-click the zip, Extract All) and start it from that folder, then update.";
+                bot.Log("Update: not updated - the macro runs from a temporary folder (inside the zip?): unzip it first");
                 return;
             }
             var r2 = update;
@@ -2352,7 +3839,7 @@ namespace IdleMafiaBot
                     {
                         btn.IsEnabled = true;
                         text.Text = "Update to " + r2.Tag;
-                        status.Text = "Not updated: " + error + ".";
+                        status.Text = "Not updated, " + error + ".";
                         bot.Log("Update: not updated to " + r2.Tag + " - " + error);
                         return;
                     }
@@ -2366,7 +3853,7 @@ namespace IdleMafiaBot
                     text.Text = "Update to " + r2.Tag;
                     if (undo == null)
                     {
-                        status.Text = (blocked ? "Windows blocked " + r2.Tag + " from starting (Smart App Control: it stops new programs it doesn't know yet)"
+                        status.Text = (blocked ? "Windows blocked " + r2.Tag + " from starting (Smart App Control stops new programs it doesn't know yet)"
                                                : r2.Tag + " didn't start (" + startError + ")")
                                       + ", so the update was undone - you're still on " + Program.Version + ". Try again later.";
                         bot.Log("Update: " + (blocked ? "Windows blocked " + r2.Tag + " from starting" : r2.Tag + " didn't start") + " (" + startError + ") - the update is undone, "
@@ -2374,7 +3861,7 @@ namespace IdleMafiaBot
                     }
                     else
                     {
-                        status.Text = r2.Tag + " is in place but didn't start (" + startError + "), and the old version couldn't be put back: " + undo + ".";
+                        status.Text = r2.Tag + " is in place but didn't start (" + startError + "), and the old version couldn't be put back. " + undo + ".";
                         bot.Log("Update: " + r2.Tag + " didn't start and couldn't be undone - " + undo);
                     }
                 });
@@ -2408,22 +3895,32 @@ namespace IdleMafiaBot
                              : lower.StartsWith("checking") ? "Checking"
                              : lower.Contains("using the mouse") ? "Waiting for you"
                              : lower.Contains("nothing to do") ? "Running" : "Running";
+
+            stateNow = running ? st : null;
+            var guide = running ? StatusGuide.Of(st) : null;
+            if (guide != null && !bot.RerollOnly && !bot.FightOnly) shortText = guide.Name;
             El<TextBlock>("StateText").Text = shortText;
+            ShowHelp();
             stripRunning = running;
             FitStrip();
             El<TextBlock>("NowText").Text = Friendly(st);
 
             var btn = El<Button>("BtnStart");
-            btn.Background = running ? Res("Red") : Res("Gold");
+            btn.Background = running ? Res("RedGrad") : Res("GoldGrad");
             El<Path>("BtnStartIcon").Data = (Geometry)Window.FindResource(running ? "IcoStop" : "IcoPlay");
             El<TextBlock>("BtnStartText").Text = running ? "Stop" : "Start";
 
             var big = El<Button>("BtnStartBig");
-            big.Background = running ? Res("Red") : Res("Gold");
+            big.Background = running ? Res("RedGrad") : Res("GoldGrad");
             El<Path>("BtnStartBigIcon").Data = (Geometry)Window.FindResource(running ? "IcoStop" : "IcoPlay");
             El<TextBlock>("BtnStartBigText").Text = running ? "Stop" : "Start";
+
+            Brush ink = running ? Brushes.White : Res("OnGold");
+            foreach (var t in new[] { "BtnStartText", "BtnStartBigText" }) El<TextBlock>(t).Foreground = ink;
+            foreach (var t in new[] { "BtnStartIcon", "BtnStartBigIcon" }) El<Path>(t).Fill = ink;
+            El<Panel>("AccountTabs").IsEnabled = !running;
             El<TextBlock>("HomeNowTitle").Text = running ? shortText : "Stopped";
-            El<TextBlock>("HomeNow").Text = running ? Friendly(st) : "Press Start and the bot plays for you.";
+            El<TextBlock>("HomeNow").Text = running ? Friendly(st) : "Press Start and the macro plays for you.";
             El<Ellipse>("HomeNowDot").Fill = dot;
             El<Ellipse>("HomeNowGlow").Fill = dot;
 
@@ -2431,11 +3928,28 @@ namespace IdleMafiaBot
             if (running && st.StartsWith("Working: "))
             {
                 string w = st.Substring(9);
-                int next = w.IndexOf(". Next", StringComparison.Ordinal);
+                int next = w.IndexOf(". Then ", StringComparison.Ordinal);
+                if (next < 0) next = w.IndexOf(". Next", StringComparison.Ordinal);
                 doingTask = (next >= 0 ? w.Substring(0, next) : w.Split(',')[0]).Trim().ToLowerInvariant();
             }
             GlowTiles();
             UpdateTotals();
+        }
+
+        string stateNow;
+        string helpLink;
+
+        void ShowHelp()
+        {
+            var stuck = El<TextBlock>("StuckText");
+            var g = stateNow == null ? null : StatusGuide.Now(stateNow, stuck.Visibility == Visibility.Visible ? stuck.Text : null);
+            helpLink = g != null ? g.Link : null;
+            var vis = g != null ? Visibility.Visible : Visibility.Collapsed;
+            El<Button>("StateHelp").Visibility = vis;
+            El<Button>("HomeNowHelp").Visibility = vis;
+            string tip = g != null ? g.Name + ". What it means and what to do (opens the wiki)" : null;
+            El<Button>("StateHelp").ToolTip = tip;
+            El<Button>("HomeNowHelp").ToolTip = tip;
         }
 
         int shownPage;
@@ -2443,15 +3957,15 @@ namespace IdleMafiaBot
 
         void FitStrip()
         {
-            bool show = stripRunning && (shownPage != 0 || El<TextBlock>("StuckText").Visibility == Visibility.Visible);
+            bool show = stripRunning && Pages[shownPage] != "Stats" && (shownPage != 0 || El<TextBlock>("StuckText").Visibility == Visibility.Visible);
             El<Border>("NowStrip").Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         }
 
         static string Friendly(string st)
         {
-            if (st.StartsWith("Working: ")) return "Now: " + st.Substring(9) + ".";
+            if (st.StartsWith("Working: ")) return "Now " + st.Substring(9) + ".";
             if (st.StartsWith("Running - nothing")) return "All done for now. Waiting for the next thing.";
-            if (st.StartsWith("Waiting until you stop using")) return "You're using the PC, so the bot waits.";
+            if (st.StartsWith("Waiting until you stop using")) return "You're using the PC, so the macro waits.";
             return st;
         }
 
@@ -2500,6 +4014,16 @@ namespace IdleMafiaBot
 
         void ShowInfo(string key, string value)
         {
+
+            if (key == "version")
+            {
+                if (string.IsNullOrEmpty(value)) return;
+                bool tooOld = value.StartsWith("This version", StringComparison.Ordinal);
+                var answer = MessageBox.Show(Window, value + "." + (tooOld ? "\n\nCheck for updates now?" : ""), "Idle Mafia Macro",
+                                             tooOld ? MessageBoxButton.YesNo : MessageBoxButton.OK, MessageBoxImage.Information);
+                if (tooOld && answer == MessageBoxResult.Yes) { update = null; UpdateClicked(); }
+                return;
+            }
             if (key == "favors") { int n; ShowFavors(int.TryParse(value, out n) ? n : -1); }
             else if (key == "bossname") El<TextBlock>("BossName").Text = value;
             else if (key == "bosswhen") El<TextBlock>("BossWhen").Text = value;
@@ -2507,9 +4031,10 @@ namespace IdleMafiaBot
             {
 
                 El<Border>("GiveWhyBox").Visibility = string.IsNullOrEmpty(value) ? Visibility.Collapsed : Visibility.Visible;
-                El<TextBlock>("GiveWhy").Text = string.IsNullOrEmpty(value) ? "" : "Right now: " + value + ".";
+                El<TextBlock>("GiveWhy").Text = string.IsNullOrEmpty(value) ? "" : "Right now " + value + ".";
             }
             else if (key == "job") RefreshJobCard();
+            else if (key == "animal") animalLine = value ?? "";
             else if (key == "fullbars")
             {
 
@@ -2524,6 +4049,7 @@ namespace IdleMafiaBot
                 t.Text = value ?? "";
                 t.Visibility = string.IsNullOrEmpty(value) ? Visibility.Collapsed : Visibility.Visible;
                 FitStrip();
+                ShowHelp();
             }
             else if (key == "roblox")
                 El<TextBlock>("PlayerName").Text = value == "found" ? playerName ?? "Roblox found"
@@ -2591,6 +4117,7 @@ namespace IdleMafiaBot
             if (!string.IsNullOrWhiteSpace(s.Family)) { safeFamily = s.Family; ShowPlayerFamily(); }
             var ci = CultureInfo.InvariantCulture;
             Func<int, string> n = v => v >= 0 ? v.ToString("N0", ci) : "-";
+            safeNext = s.UpgradeCost > 0 ? "Next level " + Money(s.UpgradeCost) : "";
             El<TextBlock>("SafeLevel").Text = s.Level > 0 ? s.Level + (s.MaxLevel > 0 ? " / " + s.MaxLevel : "") : "-";
             El<TextBlock>("SafeLevelSub").Text = "safehouse" + (s.Bonus >= 0 ? ", +" + s.Bonus + "%" : "");
             El<TextBlock>("SafeRespect").Text = n(s.Respect);
@@ -2613,28 +4140,193 @@ namespace IdleMafiaBot
 
             bool all = El<RadioButton>("TotSpanAll").IsChecked == true;
             var c = all ? bot.AllTime : bot.Count;
-            El<TextBlock>("TotSpanNote").Text = all ? (s.Account.Length > 0 ? s.Account + ", since this version" : "Since this version") : "Since Start";
+
+            El<TextBlock>("TotSpanNote").Text = all ? (s.Account.Length > 0 ? s.Account + ", since this version" : "Since this version")
+                                                    : bot.InTurns && s.Account.Length > 0 ? s.Account + ", since Start" : "Since Start";
             El<TextBlock>("TotJobs").Text = c.Jobs.ToString("N0");
             El<TextBlock>("TotHelps").Text = c.Helps.ToString("N0");
             El<TextBlock>("TotBoss").Text = c.BossHits.ToString("N0");
             El<TextBlock>("TotFights").Text = c.Fights.ToString("N0");
 
-            El<TextBlock>("TotFightsSub").Text = c.Fights > 0 ? string.Format("fights, {0:N0} won", c.Wins) + (c.FightCash > 0 ? ", " + Money(c.FightCash) : "") : "fights";
+            El<TextBlock>("TotFightsSub").Text = c.Fights > 0 ? string.Format("fights, {0:N0} won", c.Wins) : "fights";
+            El<TextBlock>("TotFightsCash").Text = c.Fights > 0 && c.FightCash > 0 ? Money(c.FightCash) : "";
             El<TextBlock>("TotDeposits").Text = c.Deposits.ToString("N0");
             El<TextBlock>("TotRewards").Text = (c.Rewards + c.Crates).ToString("N0");
-            c = bot.Count;
-            try
+            if (Program.Whale)
             {
-                var gs = bot.LastGameStats;
 
-                El<TextBlock>("TombLosses").Text = gs != null && gs.FightLosses >= 0 ? gs.FightLosses.ToString("N0") : c.Losses.ToString();
-                El<TextBlock>("TombWins").Text = gs != null && gs.FightWins >= 0 ? gs.FightWins.ToString("N0") + " wins" : "";
+                double today, week;
+                bot.WonLately(out today, out week);
+                El<TextBlock>("TotRewards").Text = Money(today);
+                El<TextBlock>("TotRewardsSub").Text = "won today, " + Money(week) + " this week";
             }
-            catch (Exception) { }
+            c = bot.Count;
             var parts = new List<string>();
             if (c.Rerolls > 0) parts.Add(c.Rerolls + (c.Rerolls == 1 ? " reroll" : " rerolls"));
             if (c.Hired > 0) parts.Add(c.Hired + (c.Hired == 1 ? " hire" : " hires"));
-            El<TextBlock>("CrewSession").Text = parts.Count == 0 ? "" : "Since Start: " + string.Join(" and ", parts) + (c.CrewCash > 0 ? " for " + Money(c.CrewCash) : "") + ".";
+            El<TextBlock>("CrewSession").Text = parts.Count == 0 ? "" : "Since Start " + string.Join(" and ", parts) + (c.CrewCash > 0 ? " for " + Money(c.CrewCash) : "") + ".";
+        }
+
+        DateTime statsDrawn = DateTime.MinValue;
+
+        void WireStatsPage()
+        {
+            El<RadioButton>("StatSpanSession").Checked += (a, b) => ShowStats(true);
+            El<RadioButton>("StatSpanAll").Checked += (a, b) => ShowStats(true);
+            El<Grid>("StatLevelBox").SizeChanged += (a, b) => { if (Pages[shownPage] == "Stats") ShowStats(true); };
+            var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            t.Tick += (a, b) => { if (Closing) t.Stop(); else if (Pages[shownPage] == "Stats") ShowStats(false); };
+            t.Start();
+        }
+
+        static string Dur(double seconds)
+        {
+            if (seconds < 60) return Math.Max(1, (int)Math.Round(seconds)) + " s";
+            if (seconds < 3600) return (int)Math.Round(seconds / 60) + " min";
+            var t = TimeSpan.FromSeconds(seconds);
+            return string.Format("{0}h {1:00}m", (int)t.TotalHours, t.Minutes);
+        }
+
+        void ShowStats(bool all)
+        {
+
+            double left; List<string> then;
+            string now = bot.QueueNow(out left, out then);
+            El<TextBlock>("StatNow").Text = now ?? (bot.Running ? "Waiting for the next task" : "Stopped");
+            El<TextBlock>("StatNowLeft").Text = now != null && left > 0 ? "about " + Dur(left) + " left" : "";
+            El<TextBlock>("StatThen").Text = then.Count > 0 ? "Then " + string.Join(", ", then) : "";
+            var next = El<WrapPanel>("StatNext");
+            next.Children.Clear();
+            foreach (var q in bot.QueueNext())
+                next.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(8), Background = new SolidColorBrush(Color.FromRgb(0x1C, 0x1C, 0x1F)), Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(0, 0, 8, 6),
+                    Child = new TextBlock { Text = q.Title + " in " + Dur(q.InSeconds), FontSize = 13, Foreground = (Brush)Window.FindResource("Text2") },
+                });
+            if (next.Children.Count == 0) next.Children.Add(new TextBlock { Text = bot.Running ? "Nothing on a clock in the next day." : "What comes next shows while the macro plays.", Style = (Style)Window.FindResource("Hint") });
+            if (!all && DateTime.UtcNow - statsDrawn < TimeSpan.FromSeconds(15)) return;
+            statsDrawn = DateTime.UtcNow;
+
+            bool ever = El<RadioButton>("StatSpanAll").IsChecked == true;
+            var c = ever ? bot.AllTime : bot.Count;
+            var times = ever ? bot.AllTimes : bot.SessionTimes;
+            var days = bot.DayParts(int.MaxValue);
+            int levels = ever ? days.Where(x => x.Value > 0).Sum(x => x.Value) : bot.SessionLevels;
+            El<TextBlock>("StatSpanNote").Text = ever ? (s.Account.Length > 0 ? s.Account + ", every session" : "Every session") : (s.Account.Length > 0 ? s.Account + ", since Start" : "Since Start");
+
+            var tiles = El<UniformGrid>("StatTiles");
+            tiles.Children.Clear();
+            Action<string, string, string> tile = (value, label, tip) =>
+            {
+                var sp = new StackPanel();
+                sp.Children.Add(new TextBlock { Text = value, FontFamily = (FontFamily)Window.FindResource("Deco"), FontSize = 21, Foreground = (Brush)Window.FindResource("GoldHi"), TextTrimming = TextTrimming.CharacterEllipsis });
+                sp.Children.Add(new TextBlock { Text = label, FontSize = 12, Foreground = (Brush)Window.FindResource("Text2"), TextTrimming = TextTrimming.CharacterEllipsis });
+                tiles.Children.Add(new Border { Style = (Style)Window.FindResource("Card"), Padding = new Thickness(12, 7, 8, 7), Margin = new Thickness(0, 0, 8, 8), Child = sp, ToolTip = tip });
+            };
+            tile((levels > 0 ? "+" : "") + levels, "levels gained", null);
+            tile(c.Played >= 60 ? Dur(c.Played) : "-", "played", "The time the macro was playing");
+            tile(c.Fights > 0 ? Math.Round(100.0 * c.Wins / c.Fights) + "%" : "-", "fights won", c.Fights > 0 ? c.Wins.ToString("N0") + " of " + c.Fights.ToString("N0") : null);
+            tile(c.Played >= 600 && c.FightCash > 0 ? Money(c.FightCash / (c.Played / 3600)) : "-", "fight cash/hr", "What the won fights took, per hour played");
+            int heists = c.HeistsPaid + c.HeistsFailed;
+            tile(heists > 0 ? c.HeistsPaid + " of " + heists : "-", "own heists paid", "Your own heists that paid against the ones that failed");
+            tile(c.Jobs.ToString("N0"), "jobs", null);
+            tile(c.BossHits.ToString("N0"), "boss hits", null);
+            tile(c.Rerolls.ToString("N0"), "crew rerolls", null);
+
+            var g = El<Grid>("StatTimes");
+            g.Children.Clear(); g.RowDefinitions.Clear(); g.ColumnDefinitions.Clear();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(140) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(64) });
+            var top = times.Map.Where(kv => kv.Value[0] >= 1).OrderByDescending(kv => kv.Value[0]).Take(8).ToList();
+            double most = top.Count > 0 ? top[0].Value[0] : 1, sum = times.Seconds;
+            for (int i = 0; i < top.Count; i++)
+            {
+                var kv = top[i];
+                g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(21) });
+                string tip = string.Format("{0:N0} {1}, about {2} each, {3}% of the time", kv.Value[1], kv.Value[1] == 1 ? "go" : "goes", Dur(kv.Value[0] / Math.Max(1, kv.Value[1])), Math.Round(100 * kv.Value[0] / Math.Max(1, sum)));
+                var name = new TextBlock { Text = Bot.TaskName(kv.Key), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, ToolTip = tip };
+                var barBox = new Grid { Height = 10, VerticalAlignment = VerticalAlignment.Center, ToolTip = tip, Margin = new Thickness(6, 0, 8, 0) };
+                barBox.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.02, kv.Value[0] / most), GridUnitType.Star) });
+                barBox.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0, 1 - kv.Value[0] / most), GridUnitType.Star) });
+                barBox.Children.Add(new Border { CornerRadius = new CornerRadius(4), Background = (Brush)Window.FindResource("Gold") });
+                var when = new TextBlock { Text = Dur(kv.Value[0]), FontSize = 12.5, Foreground = (Brush)Window.FindResource("Text2"), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+                Grid.SetRow(name, i); Grid.SetRow(barBox, i); Grid.SetRow(when, i);
+                Grid.SetColumn(barBox, 1); Grid.SetColumn(when, 2);
+                g.Children.Add(name); g.Children.Add(barBox); g.Children.Add(when);
+            }
+            El<TextBlock>("StatTimesNone").Visibility = top.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+            DrawLevelGraph(days);
+
+            var d = El<Grid>("StatDays");
+            d.Children.Clear(); d.RowDefinitions.Clear(); d.ColumnDefinitions.Clear();
+            string[] heads = { "Day", "Version", "Levels", "Jobs", "Fights", "Won", "Fight cash", "Played" };
+            foreach (var h in heads) d.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var shown = days.Take(14).ToList();
+            Action<int, int, string, bool> cell = (row, col, text, head) =>
+            {
+                var tb = new TextBlock { Text = text, FontSize = head ? 12 : 13, Foreground = (Brush)Window.FindResource(head ? "Text3" : "Text2"), Margin = new Thickness(0, 2, 6, 2), TextTrimming = TextTrimming.CharacterEllipsis };
+                Grid.SetRow(tb, row); Grid.SetColumn(tb, col); d.Children.Add(tb);
+            };
+            if (shown.Count > 0)
+            {
+                d.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                for (int i = 0; i < heads.Length; i++) cell(0, i, heads[i], true);
+            }
+            for (int r = 0; r < shown.Count; r++)
+            {
+                var day = shown[r].Key; var t = day.Totals;
+                d.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                cell(r + 1, 0, DayName(day.Day), false);
+                cell(r + 1, 1, day.Version, false);
+                cell(r + 1, 2, shown[r].Value < 0 ? "-" : (shown[r].Value > 0 ? "+" : "") + shown[r].Value, false);
+                cell(r + 1, 3, t.Jobs.ToString("N0"), false);
+                cell(r + 1, 4, t.Fights.ToString("N0"), false);
+                cell(r + 1, 5, t.Fights > 0 ? Math.Round(100.0 * t.Wins / t.Fights) + "%" : "-", false);
+                cell(r + 1, 6, t.FightCash > 0 ? Money(t.FightCash) : "-", false);
+                cell(r + 1, 7, t.Played >= 60 ? Dur(t.Played) : "-", false);
+            }
+            El<TextBlock>("StatDaysNone").Visibility = shown.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        static string DayName(string day)
+        {
+            DateTime date;
+            return DateTime.TryParseExact(day, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date) ? date.ToString("d MMM", CultureInfo.InvariantCulture) : day;
+        }
+
+        void DrawLevelGraph(List<KeyValuePair<StatDay, int>> days)
+        {
+            var canvas = El<Canvas>("StatLevelGraph");
+            canvas.Children.Clear();
+            var pts = days.Take(14).Where(kv => kv.Key.Level > 0).Reverse().ToList();
+            double w = El<Grid>("StatLevelBox").ActualWidth, h = El<Grid>("StatLevelBox").ActualHeight;
+            El<TextBlock>("StatLevelNone").Visibility = pts.Count < 2 ? Visibility.Visible : Visibility.Collapsed;
+            if (pts.Count < 2 || w < 60 || h < 40) return;
+            int lo = pts.Min(p => p.Key.Level), hi = pts.Max(p => p.Key.Level);
+            if (hi == lo) { hi++; lo = Math.Max(0, lo - 1); }
+            double left = 34, right = 8, topPad = 10, bottom = 20;
+            var line = new Polyline { Stroke = (Brush)Window.FindResource("Gold"), StrokeThickness = 2.5, StrokeLineJoin = PenLineJoin.Round };
+            canvas.Children.Add(line);
+            for (int i = 0; i < pts.Count; i++)
+            {
+                double x = left + (w - left - right) * i / (pts.Count - 1);
+                double y = topPad + (h - topPad - bottom) * (1 - (pts[i].Key.Level - lo) / (double)(hi - lo));
+                line.Points.Add(new Point(x, y));
+                var dot = new Ellipse { Width = 6, Height = 6, Fill = (Brush)Window.FindResource("GoldHi"), ToolTip = DayName(pts[i].Key.Day) + ", level " + pts[i].Key.Level };
+                Canvas.SetLeft(dot, x - 3); Canvas.SetTop(dot, y - 3);
+                canvas.Children.Add(dot);
+            }
+            Action<string, double, double> label = (text, x, y) =>
+            {
+                var tb = new TextBlock { Text = text, FontSize = 11, Foreground = (Brush)Window.FindResource("Text3") };
+                Canvas.SetLeft(tb, x); Canvas.SetTop(tb, y); canvas.Children.Add(tb);
+            };
+            label(hi.ToString(), 0, topPad - 7);
+            label(lo.ToString(), 0, h - bottom - 8);
+            label(DayName(pts[0].Key.Day), left - 4, h - 15);
+            label(DayName(pts[pts.Count - 1].Key.Day), w - right - 40, h - 15);
         }
 
         void RefreshJobCard()
@@ -2642,7 +4334,7 @@ namespace IdleMafiaBot
             ShowJobMode();
             var job = bot.PickJob(last, bot.CatalogView);
             bool oneMode = s.JobMode == JobMode.OneJob;
-            El<TextBlock>("JobModeText").Text = oneMode ? "one job" : s.JobMode == JobMode.BestXp ? "best XP" : bot.MasteryDone(job) ? "mastery done: best XP" : "mastery";
+            El<TextBlock>("JobModeText").Text = oneMode ? "one job" : s.JobMode == JobMode.BestXp ? "best XP" : bot.MasteryDone(job) ? "mastery done, best XP" : "mastery";
             if (!s.Jobs) { El<TextBlock>("JobName").Text = "Jobs are off"; El<TextBlock>("JobMeta").Text = ""; Bar("JobMastery", 0); El<TextBlock>("JobMasteryText").Text = ""; return; }
             if (oneMode)
             {
@@ -2653,7 +4345,7 @@ namespace IdleMafiaBot
                 {
                     bool none = why == Bot.OneJobNone;
                     El<TextBlock>("JobName").Text = none ? "No job picked" : s.OneJob.Trim();
-                    El<TextBlock>("JobMeta").Text = none ? "Click one in the list below." : "No jobs now: " + why + ".";
+                    El<TextBlock>("JobMeta").Text = none ? "Click one in the list below." : "No jobs now, " + why + ".";
                     Bar("JobMastery", picked == null ? 0 : MasteryFill(picked));
                     El<TextBlock>("JobMasteryText").Text = picked == null ? "" : "Mastery " + picked.MasteryLabel;
                     return;
@@ -2669,7 +4361,7 @@ namespace IdleMafiaBot
                 return;
             }
             El<TextBlock>("JobName").Text = job.Name;
-            El<TextBlock>("JobMeta").Text = string.Format(CultureInfo.InvariantCulture, "{0} energy, {1:N0} XP, {2:0.0} XP per energy", job.Cost, job.Xp, job.XpPerEnergy);
+            El<TextBlock>("JobMeta").Text = string.Format(CultureInfo.InvariantCulture, "", job.Xp);
             Bar("JobMastery", MasteryFill(job));
             El<TextBlock>("JobMasteryText").Text = "Mastery " + job.MasteryLabel;
         }
@@ -2693,7 +4385,7 @@ namespace IdleMafiaBot
                 : why == Bot.OneJobNone ? "Click a job in the list below." : "Only the job you click in the list below.";
             bool notNow = why != null && why != Bot.OneJobNone;
             El<Border>("OneJobWhyBox").Visibility = notNow ? Visibility.Visible : Visibility.Collapsed;
-            El<TextBlock>("OneJobWhy").Text = notNow ? "Not doing it now: " + why + "." : "";
+            El<TextBlock>("OneJobWhy").Text = notNow ? "Not doing it now, " + why + "." : "";
         }
 
         void PickOneJob(string name)
@@ -2741,7 +4433,7 @@ namespace IdleMafiaBot
                 });
                 foreach (var j in cityJobs)
                 {
-                    bool locked = level > 0 && j.TierLevel > level;
+                    bool locked = level > 0 && j.TierLevel > level || j.Prestige > Math.Max(0, s.LastPrestige);
                     string rankName; Brush rankBrush; double frac;
                     if (j.MasteryRank >= 3) { rankName = "Gold"; rankBrush = Res("Gold"); frac = 1; gold++; }
                     else if (j.MasteryRank < 0) { rankName = "?"; rankBrush = Res("Text3"); frac = 0; }
@@ -2755,7 +4447,7 @@ namespace IdleMafiaBot
                         rankName = rankName.Trim().Length == 0 ? "to " + next[Math.Min(2, j.MasteryRank)] : rankName.Trim();
                     }
                     if (j.MasteryRank >= 0) known++;
-                    if (locked) { rankName = "level " + j.TierLevel; rankBrush = Res("Text3"); frac = 0; }
+                    if (locked) { rankName = j.Prestige > Math.Max(0, s.LastPrestige) ? "prestige " + j.Prestige : "level " + j.TierLevel; rankBrush = Res("Text3"); frac = 0; }
                     if (!open) continue;
                     bool isTarget = target == j;
                     string name = j.Name;
@@ -2810,12 +4502,19 @@ namespace IdleMafiaBot
         void AddFeed(string line)
         {
             if (line.Length < 10) return;
-            string time = line.Substring(0, 8), raw = line.Substring(8).Trim(), text = Clean(raw);
-            if (raw.StartsWith("Doing:") || raw.StartsWith("You're using the PC")) return;
+            string time = line.Substring(0, 8), raw = line.Substring(8).Trim();
+
+            var tag = Regex.Match(raw, @"^\[([^\]\r\n]{1,40})\]\s+");
+            string account = tag.Success ? tag.Groups[1].Value : null;
+            if (tag.Success) raw = raw.Substring(tag.Length);
+            string text = Clean(raw);
+
+            if ((account == null || Accounts.Same(account, s.Account)) && (raw.StartsWith("Doing:") || raw.StartsWith("You're using the PC"))) return;
             var crew = CrewFor(raw);
 
             if (text.StartsWith(crew.Name + ": ") && text.Length > crew.Name.Length + 3)
                 text = char.ToUpperInvariant(text[crew.Name.Length + 2]) + text.Substring(crew.Name.Length + 3);
+            if (account != null) text = account + ": " + text;
             string lower = raw.ToLowerInvariant();
             bool good = raw.Contains("VICTORY") || raw.StartsWith("Defeated boss");
             bool bad = raw.Contains(": DEFEAT") || lower.Contains("couldn't") || lower.Contains("problem") || lower.Contains("didn't")
@@ -2855,7 +4554,7 @@ namespace IdleMafiaBot
                 feed.Clear();
                 foreach (var f in feedAll.Where(f => feedPart == null || f.Who == feedPart).Take(60)) feed.Add(f);
                 var empty = El<TextBlock>("FeedEmpty");
-                empty.Text = feedAll.Count == 0 ? "Nothing yet. Press Start and everything the bot does shows up here."
+                empty.Text = feedAll.Count == 0 ? "Nothing yet. Press Start and everything the macro does shows up here."
                                                 : "Nothing from " + feedPart + " since " + started.ToString("HH:mm") + ".";
                 empty.Visibility = feed.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
                 El<ScrollViewer>("FeedScroll").ScrollToTop();
@@ -2868,7 +4567,8 @@ namespace IdleMafiaBot
 
             if (u.StartsWith("lucky briefcases: a free pick")) return Collector;
             if (u.StartsWith("discord")) return Don;
-            if (u.StartsWith("lucky briefcases") || u.StartsWith("events:") || u.StartsWith("global boss")) return Don;
+            if (u.StartsWith("crack the safe") && Regex.IsMatch(u, @"safe in \d+ guess") && !u.Contains("not crack")) return Collector;
+            if (u.StartsWith("lucky briefcases") || u.StartsWith("crack the safe") || u.StartsWith("tournament") || u.StartsWith("events:") || u.StartsWith("global boss")) return Don;
             if (u.StartsWith("check") || u.StartsWith("--- check") || u.Contains("game check") || u.StartsWith("set up from") || u.Contains("the game's menu")) return Don;
 
             if (u.StartsWith("properties") || u.StartsWith("safehouse: upgrade") || u.StartsWith("safehouse: saving")) return Landlord;
@@ -2914,6 +4614,7 @@ namespace IdleMafiaBot
 
         void Demo()
         {
+            if (Program.Whale) { DemoWhale(); return; }
             ShowHeader(new Header
             {
                 Name = "DemoPlayer", Family = "Demo Family", Level = 99, Xp = 51290, XpNext = 52616, Cash = 3.3e9, Banked = 58.1e9, SkillPoints = 20,
@@ -2955,11 +4656,43 @@ namespace IdleMafiaBot
             var crew = new CrewInfo
             {
                 At = DateTime.Today.AddHours(14).AddMinutes(11), Henchmen = 23, Slots = 23, Attack = 1979, Defense = 2007, SlotPrice = 9.06e9,
-                Worst = "Dario \"Pockets\" Vale (Rare, +37/+40)", Status = "Rerolls wait: saving up for Professional hires ($10M each, $4.2M on hand).",
+                Worst = "Dario \"Pockets\" Vale (Rare, +37/+40)", Status = "Rerolls wait, saving up for Professional hires ($10M each, $4.2M on hand).",
             };
             crew.ByRarity[6] = 2; crew.ByRarity[5] = 5; crew.ByRarity[4] = 14; crew.ByRarity[3] = 1; crew.ByRarity[2] = 1;
             ShowCrew(crew);
             DemoFamily();
+            DemoPayers();
+            bot.DemoStats();
+        }
+
+        void DemoWhale()
+        {
+            ShowHeader(new Header
+            {
+                Name = "DemoPlayer", Family = "Demo Family", Level = 201, Xp = 812400, XpNext = 1004000, Cash = 2.1e9, Banked = 23.4e12, SkillPoints = 0,
+                Energy = 118, EnergyMax = 158, EnergyTick = 12, Stamina = 41, StaminaMax = 60, StaminaTick = 52, Health = 412, HealthMax = 500,
+            });
+            bot.DemoStats();
+            var c = bot.Count;
+            c.Fights = 286; c.Wins = 271; c.FightCash = 3.45e12; c.Deposits = 214;
+            UpdateTotals();
+            foreach (var line in new[]
+            {
+                "14:39:40  Fight vs level 101 player: VICTORY (+$73B)",
+                "14:39:40  Fights: the win on VelvetKnuckles took $73B - banking it and hitting again (up to 5 hits, while each takes $5B or more)",
+                "14:39:59  Bank: deposited $73,412,000,000 (no fee)",
+                "14:40:31  Fight vs VelvetKnuckles again (hit 2 of 5): VICTORY - took $41.2B",
+                "14:40:49  Bank: deposited $41,236,000,000 (no fee)",
+                "14:41:22  Fight vs VelvetKnuckles again (hit 3 of 5): VICTORY - took $18.9B",
+                "14:41:40  Bank: deposited $18,904,000,000 (no fee)",
+                "14:42:14  Fight vs VelvetKnuckles again (hit 4 of 5): VICTORY - took $6.1B",
+                "14:42:31  Bank: deposited $6,118,000,000 (no fee)",
+                "14:43:05  Fight vs VelvetKnuckles again (hit 5 of 5): VICTORY - took $3.2B",
+                "14:45:50  Fight vs level 195 player: VICTORY (+$26.8B)",
+                "14:45:50  Fights: the win on DockRat_77 took $26.8B - banking it and hitting again (up to 5 hits, while each takes $5B or more)",
+                "14:46:08  Bank: deposited $26,802,000,000 (no fee)",
+                "14:46:41  Fight vs DockRat_77 again (hit 2 of 5): VICTORY - took $12.4B",
+            }) AddFeed(line);
             DemoPayers();
         }
 
@@ -3030,8 +4763,8 @@ namespace IdleMafiaBot
             El<TextBlock>("FamRespect").Text = o != null && o.Respect >= 0 ? o.Respect.ToString("N0", ic) : "-";
             El<TextBlock>("FamPerkLevels").Text = o != null && o.PerkLevels >= 0 ? o.PerkLevels + " / " + o.PerkLevelsMax : "-";
             El<TextBlock>("FamTerritories").Text = o != null && o.Territories >= 0 ? o.Territories + " / " + o.TerritoriesMax : "-";
-            El<TextBlock>("FamRead").Text = none ? "You're not in a family. The bot looks again every 6 hours."
-                : o == null ? "Not read yet. The bot looks every 3 hours."
+            El<TextBlock>("FamRead").Text = none ? "You're not in a family. The macro looks again every 6 hours."
+                : o == null ? "Not read yet. The macro looks every 3 hours."
                 : "Read at " + fi.OverviewAt.ToString("HH:mm") + "." + (o.Founded.Length > 0 ? " Founded " + o.Founded + "." : "") + (o.Donated.Length > 0 ? " You donated " + o.Donated + "." : "");
 
             var t = fi == null ? null : fi.Takedown;
@@ -3052,7 +4785,7 @@ namespace IdleMafiaBot
             var td = new List<string>();
             if (t != null)
             {
-                if (t.Name.Length > 0) td.Add("This week: " + t.Name + ".");
+                if (t.Name.Length > 0) td.Add("This week " + t.Name + ".");
                 td.Add("Read at " + fi.TakedownAt.ToString("HH:mm") + ".");
                 if (t.NewSeconds > 0)
                 {
@@ -3092,7 +4825,14 @@ namespace IdleMafiaBot
             var p = System.IO.Path.Combine(dir, "problems", "active");
             int n = System.IO.Directory.Exists(p) ? System.IO.Directory.GetFiles(p, "*.png").Length : 0;
             El<TextBlock>("ProblemsText").Text = n > 0 ? "Problems (" + n + ")" : "Problems";
-            El<RadioButton>("RailSettings").Uid = n > 0 ? n.ToString() : "";
+            var rail = El<RadioButton>("RailSettings");
+            string uid = n > 0 ? n.ToString() : "";
+            if (rail.Uid != uid)
+            {
+                rail.Uid = uid;
+
+                FitTopBar();
+            }
             TaskbarBadge(n);
         }
 
@@ -3131,6 +4871,24 @@ namespace IdleMafiaBot
 
         string accountShown;
 
+        void ClearHeader(string name)
+        {
+            last = null;
+            El<TextBlock>("LevelText").Text = "?";
+            El<TextBlock>("PlayerName").Text = playerName = name;
+            Bar("Xp", 0);
+            El<TextBlock>("XpText").Text = "";
+            El<TextBlock>("CashText").Text = "-";
+            El<TextBlock>("BankText").Text = "";
+            foreach (var bar in new[] { "Energy", "Stamina", "Health" })
+            {
+                Bar(bar, 0);
+                El<TextBlock>(bar + "Text").Text = "-";
+                var tick = Window.FindName(bar + "Tick") as TextBlock;
+                if (tick != null) tick.Text = "";
+            }
+        }
+
         void ForgetAccount()
         {
             ShowReview(false);
@@ -3155,7 +4913,7 @@ namespace IdleMafiaBot
         void StartCheck()
         {
             if (Covered) return;
-            if (bot.Running) { AddFeed(DateTime.Now.ToString("HH:mm:ss") + "  Stop the bot first, then press Check my game."); return; }
+            if (bot.Running) { AddFeed(DateTime.Now.ToString("HH:mm:ss") + "  Stop the macro first, then press Check my game."); return; }
             ShowReview(false);
             El<Border>("CheckCard").Visibility = Visibility.Collapsed;
             bot.RequestCheck();
@@ -3175,8 +4933,7 @@ namespace IdleMafiaBot
         {
             if (profile == null) return;
             var p = profile;
-            El<TextBlock>("ReviewSub").Text = (p.Name.Length > 0 ? p.Name : "Your account") + (p.Level > 0 ? ", level " + p.Level : "")
-                + ", checked " + p.Checked.ToString("dd-MM", CultureInfo.InvariantCulture) + " at " + p.Checked.ToString("HH:mm", CultureInfo.InvariantCulture);
+            El<TextBlock>("ReviewSub").Text = (p.Name.Length > 0 ? p.Name : "Your account") + (p.Level > 0 ? ", level " + p.Level : "");
             foundRows.Clear();
             foreach (var r in Setup.Found(p)) foundRows.Add(new FoundRow { Title = r[0], Text = r[1] });
             El<TextBlock>("FocusHint").Text = Setup.FocusHint(s.Focus);
@@ -3197,11 +4954,11 @@ namespace IdleMafiaBot
             El<TextBlock>("KeptTitle").Visibility = keptRows.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
 
             El<Button>("BtnUseSettings").Visibility = changeRows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            El<TextBlock>("KeepText").Text = changeRows.Count > 0 ? "Keep my settings" : "Close";
+            El<TextBlock>("KeepText").Text = changeRows.Count > 0 ? "Keep mine" : "Close";
             El<TextBlock>("ReviewNote").Text = changeRows.Count > 0
                 ? "Nothing changes until you press Use these settings. Switch a line off to keep your own setting."
                 : "Your settings already match this focus.";
-            El<TextBlock>("UseText").Text = changeRows.Count == 1 ? "Use this setting" : "Use these settings";
+            El<TextBlock>("UseText").Text = changeRows.Count == 1 ? "Use this" : "Use these";
         }
 
         void UseProposals()
@@ -3217,6 +4974,7 @@ namespace IdleMafiaBot
 
         void RefreshControls()
         {
+            s.FightWinChance = Settings.WinChanceStep(s.FightWinChance);
             foreach (var f in typeof(Settings).GetFields(BindingFlags.Public | BindingFlags.Instance))
             {
                 var sw = Window.FindName("sw_" + f.Name) as CheckBox;
@@ -3224,7 +4982,7 @@ namespace IdleMafiaBot
                 var holder = Window.FindName("num_" + f.Name) as ContentControl;
                 if (holder != null && f.FieldType == typeof(int)) holder.Content = Stepper(f, (string)holder.Tag);
                 var values = f.FieldType.IsEnum ? Enum.GetNames(f.FieldType).Select(n => (object)Enum.Parse(f.FieldType, n))
-                           : f.FieldType == typeof(int) ? Enumerable.Range(0, 10).Select(n => (object)n) : Enumerable.Empty<object>();
+                           : f.FieldType == typeof(int) ? Enumerable.Range(0, 10).Concat(Settings.WinChances).Distinct().Select(n => (object)n) : Enumerable.Empty<object>();
                 foreach (var v in values)
                 {
                     var seg = Window.FindName("seg_" + f.Name + "_" + v) as RadioButton;
@@ -3232,6 +4990,8 @@ namespace IdleMafiaBot
                 }
             }
             El<ComboBox>("cmb_PointsStat").SelectedIndex = Math.Max(0, Math.Min(Game.StatNames.Length - 1, s.PointsStat));
+            ShowPointsStop();
+            ShowPlayHours();
             if (whaleValues != null)
             {
 
@@ -3264,6 +5024,27 @@ namespace IdleMafiaBot
                 }
                 El<ComboBox>("cmb_AutoRollLimit").SelectedIndex = rollValues.IndexOf(s.AutoRollLimit);
             }
+            foreach (var c in shopChoices)
+            {
+                long v = c.Get();
+                if (!c.Values.Contains(v))
+                {
+                    c.Values.Add(v);
+                    c.Values.Sort(ShopOrder);
+                    El<ComboBox>(c.Box).Items.Insert(c.Values.IndexOf(v), c.Name(v));
+                }
+                El<ComboBox>(c.Box).SelectedIndex = c.Values.IndexOf(v);
+            }
+            if (animalValues != null)
+            {
+                if (!animalValues.Contains(s.AnimalMaxPrice))
+                {
+                    animalValues.Add(s.AnimalMaxPrice);
+                    animalValues.Sort();
+                    El<ComboBox>("cmb_AnimalMaxPrice").Items.Insert(animalValues.IndexOf(s.AnimalMaxPrice), AnimalPriceName(s.AnimalMaxPrice));
+                }
+                El<ComboBox>("cmb_AnimalMaxPrice").SelectedIndex = animalValues.IndexOf(s.AnimalMaxPrice);
+            }
             if (bankAtValues != null) ShowBankMode();
             if (goalValues != null)
             {
@@ -3282,6 +5063,18 @@ namespace IdleMafiaBot
             }
 
             El<ComboBox>("cmb_StartHeist").SelectedIndex = HeistChoice();
+            El<ComboBox>("cmb_OperationOnly").SelectedIndex = OperationChoice();
+            FortifyDistricts();
+            El<ComboBox>("cmb_FortifyWhat").SelectedIndex = Math.Max(0, Array.IndexOf(Game.FortifyNames, s.FortifyWhat));
+            El<ComboBox>("cmb_FortifyEnergy").SelectedIndex = FortifyEnergyChoice();
+
+            foreach (var l in new[] { Tuple.Create("NeverAttackBox", s.NeverAttack), Tuple.Create("AttackFirstBox", s.AttackFirst), Tuple.Create("NeverDefendBox", s.NeverDefend), Tuple.Create("OnlyHelpBox", s.OnlyHelp) })
+            {
+                var box = El<TextBox>(l.Item1);
+                var want = Bot.NeverAttackEntries(l.Item2);
+                if (!Bot.NeverAttackEntries(box.Text).SequenceEqual(want))
+                    box.Text = string.Join(Environment.NewLine, want);
+            }
             PropertyChoices();
             UpdateDerived();
         }
@@ -3296,7 +5089,7 @@ namespace IdleMafiaBot
         void UpdateCheckWhen()
         {
             El<TextBlock>("CheckWhen").Text = profile == null
-                ? "Reads your game for about a minute and suggests settings. Nothing changes until you say so."
+                ? "Reads your game and suggests settings."
                 : string.Format(CultureInfo.InvariantCulture, "Last check {0:dd-MM} at {0:HH:mm}{1}. Check again every few levels.",
                     profile.Checked, profile.Level > 0 ? ", at level " + profile.Level : "");
 
@@ -3312,7 +5105,7 @@ namespace IdleMafiaBot
             {
                 if (profile == null && !Offered(profileOf))
                 {
-                    title = "Set the bot up for your account?";
+                    title = "Set the macro up for your account?";
                     text = "It reads your game for about a minute and suggests settings. Nothing changes until you say so.";
                 }
                 else if (profile != null && level > 0)
@@ -3345,11 +5138,213 @@ namespace IdleMafiaBot
 
         bool WelcomeShowing { get { return El<Grid>("Welcome").Visibility == Visibility.Visible; } }
 
-        void ShowRules(bool show) { El<Grid>("Rules").Visibility = show ? Visibility.Visible : Visibility.Collapsed; }
+        string WhaleFolder { get { return System.IO.Path.Combine(dir, License.Whale.Folder); } }
+
+        bool WhaleUnlocked()
+        {
+
+            return License.SavedKey(WhaleFolder).Length > 0 || License.SessionHas(null, License.Whale.Product);
+        }
+
+        void PickWhale()
+        {
+            if (Program.Whale) { El<Grid>("Picker").Visibility = Visibility.Collapsed; return; }
+            if (switching) return;
+            if (!License.Gate(License.Whale, WhaleFolder)) return;
+            SwitchTo(true);
+        }
+
+        bool switching;
+
+        void SwitchTo(bool whale)
+        {
+            if (switching) return;
+            switching = true;
+            string to = whale ? "Whale Hunter" : "the free macro";
+            var next = args.Where(a => a != "--start" && a != "--once" && a != "--exit" && a != "--scan" && a != "--check" && a != "--turns"
+                                       && a != "--rerollonly" && a != "--restarted" && a != "--whale" && a != "--picked" && a != "--switched").ToList();
+            next.Add("--picked"); next.Add("--switched");
+            if (whale) next.Add("--whale");
+            if (bot.Running) bot.Stop();
+            Window.IsEnabled = false;
+            var until = DateTime.UtcNow.AddSeconds(25);
+            var wait = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            wait.Tick += (a, b) =>
+            {
+                if (bot.Running && DateTime.UtcNow < until) return;
+                wait.Stop();
+                bot.Log("Switched to " + to + " (the same app, no restart)");
+                closedBy = "you (switched to " + to + ")";
+                if (!Program.SwitchTo(whale, this, next.ToArray())) { closedBy = null; Window.IsEnabled = true; switching = false; }
+            };
+            wait.Start();
+        }
+
+        string RerollerExe { get { return System.IO.Path.Combine(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Reroller"), "Reroller.exe"); } }
+
+        void PickReroller()
+        {
+            try
+            {
+                var exe = RerollerExe;
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, "--restarted") { WorkingDirectory = System.IO.Path.GetDirectoryName(exe), UseShellExecute = true });
+            }
+            catch (Exception e) { MessageBox.Show("Couldn't start the Reroller. " + e.Message, Program.Name); return; }
+            bot.Log("Started the Reroller from the picker - this macro closes");
+            closedBy = "you (started the Reroller)";
+            Window.Close();
+        }
+
+        string FreeExe
+        {
+            get
+            {
+                var up = System.IO.Directory.GetParent(dir.TrimEnd('\\', '/'));
+                return up == null ? "" : System.IO.Path.Combine(up.FullName, "IdleMafiaBot.exe");
+            }
+        }
+
+        void SwitchMacro()
+        {
+            if (!Program.Reroller)
+            {
+                El<TextBlock>("PickWhaleText").Text = Program.Whale || WhaleUnlocked() ? "Play" : "Unlock";
+                El<Border>("PickRerollCard").Visibility = System.IO.File.Exists(RerollerExe) ? Visibility.Visible : Visibility.Collapsed;
+                El<Grid>("Picker").Visibility = Visibility.Visible;
+                return;
+            }
+            try
+            {
+                var exe = FreeExe;
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, "--restarted --picked") { WorkingDirectory = System.IO.Path.GetDirectoryName(exe), UseShellExecute = true });
+            }
+            catch (Exception e) { MessageBox.Show("Couldn't start the free macro. " + e.Message, Program.Name); return; }
+            bot.Log("Started the free macro with Switch Macro - this one closes");
+            closedBy = "you (switched to the free macro)";
+            Window.Close();
+        }
+
+        void RulesAgreed()
+        {
+            if (El<Border>("RulesShareRow").Visibility == Visibility.Visible)
+            {
+                s.ShareShots = El<CheckBox>("RulesShare").IsChecked == true;
+                s.ShareAsked = true;
+                bot.Log("Shared test pictures: " + (s.ShareShots ? "yes" : "no"));
+            }
+            if (!s.WelcomeSeen) s.WelcomeSeen = true;
+            Save();
+            ShowRules(false);
+            RefreshControls();
+            UpdateCheckCard();
+            ShowSetupFirst();
+        }
+
+        void ShowShareAsk()
+        {
+            if (s.ShareAsked || args.Contains("--demo")) return;
+            El<Grid>("SharePop").Visibility = Visibility.Visible;
+        }
+
+        void ShareAnswer(bool yes)
+        {
+            s.ShareShots = yes;
+            s.ShareAsked = true;
+            Save();
+            bot.Log("Shared test pictures: " + (yes ? "yes" : "no"));
+            El<Grid>("SharePop").Visibility = Visibility.Collapsed;
+            RefreshControls();
+            ShowSetupFirst();
+        }
+
+        bool SetupShowing { get { return El<Grid>("SetupPop").Visibility == Visibility.Visible; } }
+
+        void ShowSetupFirst()
+        {
+            if (s.SetupSeen || args.Contains("--demo") || RulesShowing || El<Grid>("SharePop").Visibility == Visibility.Visible || El<Grid>("Picker").Visibility == Visibility.Visible) return;
+            RunSetup(true);
+        }
+
+        void ShowSetup(bool show)
+        {
+            El<Grid>("SetupPop").Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            if (show) RunSetup();
+        }
+
+        bool setupRunning;
+
+        void RunSetup(bool quiet = false)
+        {
+            if (setupRunning) return;
+            setupRunning = true;
+            El<Button>("BtnSetupAgain").IsEnabled = false;
+            El<TextBlock>("SetupAgainText").Text = "Checking...";
+            var pinned = bot.Pinned;
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                List<SetupLine> list;
+                try { list = SetupCheck.Run(dir, pinned); }
+                catch (Exception e) { list = new List<SetupLine> { new SetupLine("error", SetupMark.Unknown, "Setup Check", "The check couldn't finish (" + e.Message.TrimEnd('.') + "). Press Check again.") }; }
+                Ui(() =>
+                {
+                    setupRunning = false;
+                    El<Button>("BtnSetupAgain").IsEnabled = true;
+                    El<TextBlock>("SetupAgainText").Text = "Check again";
+                    ShowSetupLines(list);
+                    foreach (var line in SetupCheck.LogLines(list)) bot.LogDetails(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + line);
+                    int n = SetupCheck.Warnings(list);
+                    if (quiet)
+                    {
+                        if (n == 0) { s.SetupSeen = true; Save(); }
+                        else if (!Covered) El<Grid>("SetupPop").Visibility = Visibility.Visible;
+                    }
+                    bot.Log("Setup check: " + (n == 0 ? "everything is ready" : n + (n == 1 ? " thing" : " things") + " to look at"));
+                });
+            });
+        }
+
+        internal void ShowSetupLines(List<SetupLine> list)
+        {
+            var box = El<StackPanel>("SetupList");
+            box.Children.Clear();
+            int n = SetupCheck.Warnings(list);
+            El<TextBlock>("SetupSub").Text = n == 0 ? "Everything is ready. Open this again any time in Settings."
+                                           : n + (n == 1 ? " thing to look at." : " things to look at.") + " Open this again any time in Settings.";
+            foreach (var l in list)
+            {
+                var row = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                Brush c = l.Mark == SetupMark.Good ? Res("Green") : l.Mark == SetupMark.Warn ? Res("Gold") : Res("Text3");
+                var mark = new Border { Width = 28, Height = 28, CornerRadius = new CornerRadius(14), Background = c, BorderBrush = Brushes.Black,
+                                        BorderThickness = new Thickness(2), VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Left };
+                mark.Child = l.Mark == SetupMark.Good
+                    ? (UIElement)new Path { Data = Geometry.Parse("M4,10 L8,14 L16,5"), Stroke = Brushes.Black, StrokeThickness = 2.6, Width = 13, Height = 13, Stretch = Stretch.Uniform,
+                                            StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round }
+                    : new TextBlock { Text = l.Mark == SetupMark.Warn ? "!" : "?", FontWeight = FontWeights.ExtraBold, FontSize = 14, Foreground = Brushes.Black,
+                                      HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 1) };
+                var words = new StackPanel();
+                words.Children.Add(new TextBlock { Text = l.Title, FontFamily = (FontFamily)Window.FindResource("Deco"), FontSize = 16.5,
+                                                   Foreground = l.Mark == SetupMark.Warn ? Res("GoldHi") : Res("Text") });
+                words.Children.Add(new TextBlock { Text = l.Text, FontSize = 13, Foreground = Res("Text2"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) });
+                Grid.SetColumn(words, 1);
+                row.Children.Add(mark);
+                row.Children.Add(words);
+                row.Tag = l.Id;
+                box.Children.Add(row);
+            }
+        }
+
+        void ShowRules(bool show)
+        {
+            El<Grid>("Rules").Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+
+            El<Border>("RulesShareRow").Visibility = show && !s.ShareAsked && (!args.Contains("--demo") || args.Contains("--rules")) ? Visibility.Visible : Visibility.Collapsed;
+        }
 
         bool RulesShowing { get { return El<Grid>("Rules").Visibility == Visibility.Visible; } }
 
-        bool Covered { get { return RulesShowing || WelcomeShowing; } }
+        bool Covered { get { return El<Grid>("Picker").Visibility == Visibility.Visible || RulesShowing || WelcomeShowing || PlayWhichShowing || SetupShowing; } }
 
         void ShowOcr(string problem)
         {
@@ -3371,7 +5366,7 @@ namespace IdleMafiaBot
             bool any = ocrProblem != null || warnings.Count > 0;
             El<Border>("OcrBanner").Visibility = any ? Visibility.Visible : Visibility.Collapsed;
             if (!any) return;
-            El<TextBlock>("OcrTitle").Text = ocrProblem != null ? "The bot can't read the game yet" : warnings[0][0];
+            El<TextBlock>("OcrTitle").Text = ocrProblem != null ? "The macro can't read the game yet" : warnings[0][0];
             El<TextBox>("OcrText").Text = ocrProblem ?? string.Join("\n\n", warnings.Select(w => w[1]));
             El<Button>("BtnOcrSettings").Visibility = ocrProblem != null || warnings.Any(w => w[2] == "lang") ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -3390,7 +5385,7 @@ namespace IdleMafiaBot
                 int moved = 0;
                 try
                 {
-                    zip = ProblemReport.Write(dir, onDesktop ? desktop : dir, ProblemReport.RobloxWindowInfo());
+                    zip = ProblemReport.Write(dir, onDesktop ? desktop : dir, ProblemReport.RobloxWindowInfo(bot.Pinned));
                     moved = ProblemReport.MoveReported(dir, before);
                 }
                 catch (Exception e) { error = e.Message; }
@@ -3405,16 +5400,88 @@ namespace IdleMafiaBot
 
                     bool big = size > 10L * 1024 * 1024;
                     bot.Log(string.Format(CultureInfo.InvariantCulture, "Report saved {0}: {1} ({2}). {3}{4}",
-                        onDesktop ? "on your Desktop" : "next to the bot", System.IO.Path.GetFileName(zip),
+                        onDesktop ? "on your Desktop" : "next to the macro", System.IO.Path.GetFileName(zip),
                         size < 1048576 ? Math.Max(1, size / 1024) + " KB" : (size / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture) + " MB",
-                        big ? "That's too big for Discord, so open an issue on the bot's GitHub page (Settings, Help) and add it there, with a few words about what went wrong."
+                        big ? "That's too big for Discord, so open an issue on the macro's GitHub page (Settings, Help) and add it there, with a few words about what went wrong."
                             : "Post it in the Discord (Settings, Help) with a few words about what went wrong.",
                         moved > 0 ? " Its " + moved + " problem picture" + (moved == 1 ? "" : "s") + " moved to problems\\reported, so the red number starts from 0 again." : ""));
 
-                    if (remote != null) { remote(true, "Report saved " + (onDesktop ? "on your Desktop" : "next to the bot") + ": " + System.IO.Path.GetFileName(zip) + ". Post it in #bug-report when you're at your PC."); return; }
+                    if (remote != null) { bot.Remote.ReportZip = zip; remote(true, "Report saved " + (onDesktop ? "on your Desktop" : "next to the macro") + ": " + System.IO.Path.GetFileName(zip) + ". Post it in #bug-report when you're at your PC."); return; }
                     try { System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + zip + "\""); } catch (Exception) { }
                 });
             });
+        }
+    }
+
+    sealed class ProBadge : System.Windows.Documents.Adorner
+    {
+        public const int Tile = 0, Corner = 1, Tab = 2;
+        readonly Border pill;
+        readonly int kind;
+
+        public ProBadge(UIElement el, int kind, Brush gold) : base(el)
+        {
+            this.kind = kind;
+            IsHitTestVisible = false;
+            pill = new Border
+            {
+                CornerRadius = new CornerRadius(7), BorderBrush = Brushes.Black, BorderThickness = new Thickness(1.5), Background = gold,
+                Padding = new Thickness(6, 0, 6, 1),
+                Child = new TextBlock
+                {
+                    Text = "Pro", FontSize = 11, FontWeight = FontWeights.Bold,
+                    Foreground = new SolidColorBrush(Color.FromRgb(0x24, 0x1A, 0x04)),
+                },
+            };
+            AddVisualChild(pill);
+        }
+
+        protected override int VisualChildrenCount { get { return 1; } }
+        protected override Visual GetVisualChild(int index) { return pill; }
+
+        protected override Size MeasureOverride(Size constraint)
+        {
+            pill.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            return AdornedElement.RenderSize;
+        }
+
+        protected override Size ArrangeOverride(Size finalSize)
+        {
+            var d = pill.DesiredSize;
+            double w = AdornedElement.RenderSize.Width;
+
+            double x = kind == Tile ? w - d.Width - 4 : kind == Corner ? w - d.Width + 8 : w - d.Width + 12;
+            double y = kind == Tile ? -8 : kind == Corner ? -9 : -10;
+            pill.Arrange(new Rect(new Point(x, y), d));
+            return finalSize;
+        }
+    }
+
+    class CenterRows : Panel
+    {
+        public int Columns = 3;
+
+        protected override Size MeasureOverride(Size avail)
+        {
+            var kids = InternalChildren.Cast<UIElement>().Where(k => k.Visibility != Visibility.Collapsed).ToList();
+            double w = double.IsInfinity(avail.Width) ? 200 * Columns : avail.Width, cell = w / Columns, h = 0;
+            foreach (UIElement k in InternalChildren) k.Measure(new Size(cell, double.PositiveInfinity));
+            for (int i = 0; i < kids.Count; i += Columns) h += kids.Skip(i).Take(Columns).Max(k => k.DesiredSize.Height);
+            return new Size(w, h);
+        }
+
+        protected override Size ArrangeOverride(Size size)
+        {
+            var kids = InternalChildren.Cast<UIElement>().Where(k => k.Visibility != Visibility.Collapsed).ToList();
+            double cell = size.Width / Columns, y = 0;
+            for (int i = 0; i < kids.Count; i += Columns)
+            {
+                var row = kids.Skip(i).Take(Columns).ToList();
+                double rh = row.Max(k => k.DesiredSize.Height), x = (Columns - row.Count) * cell / 2;
+                foreach (var k in row) { k.Arrange(new Rect(x, y, cell, rh)); x += cell; }
+                y += rh;
+            }
+            return size;
         }
     }
 }

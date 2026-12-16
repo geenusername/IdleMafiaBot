@@ -181,7 +181,7 @@ namespace IdleMafiaBot
         {
             if (catalog == null || p.Level <= 0) return null;
             int maxE = !anyEnergy && p.EnergyMax > 0 ? p.EnergyMax : int.MaxValue;
-            return catalog.Where(j => j.TierLevel <= p.Level && j.Cost > 0 && j.Xp > 0 && j.Cost <= maxE)
+            return catalog.Where(j => j.TierLevel <= p.Level && j.Prestige == 0 && j.Cost > 0 && j.Xp > 0 && j.Cost <= maxE)
                           .OrderByDescending(j => j.XpPerEnergy).ThenByDescending(j => j.Xp).FirstOrDefault();
         }
 
@@ -351,11 +351,13 @@ namespace IdleMafiaBot
 
             if (p.Level > 0)
             {
-                int open = GameData.CityLevels.Count(l => l <= p.Level), next = Array.FindIndex(GameData.CityLevels, l => l > p.Level);
+
+                var cityLevels = GameData.CityLevels.Take(GameData.PrestigeCity).ToArray();
+                int open = cityLevels.Count(l => l <= p.Level), next = Array.FindIndex(cityLevels, l => l > p.Level);
                 string cities = open + (open == 1 ? " city open, " : " cities open, ") + Title(GameData.Cities[0]) + (open > 1 ? " to " + Title(GameData.Cities[open - 1]) : "") + ".";
-                if (next >= 0) cities += " Next is " + Title(GameData.Cities[next]) + " at level " + GameData.CityLevels[next] + ".";
+                if (next >= 0) cities += " Next is " + Title(GameData.Cities[next]) + " at level " + cityLevels[next] + ".";
                 var folded = CityIndexes(p.CitiesFolded).Where(i => GameData.CityLevels[i] <= p.Level).ToList();
-                if (folded.Count > 0) cities += " Still folded: " + string.Join(", ", folded.Select(i => Title(GameData.Cities[i]))) + ".";
+                if (folded.Count > 0) cities += " " + string.Join(", ", folded.Select(i => Title(GameData.Cities[i]))) + (folded.Count == 1 ? " is" : " are") + " still folded.";
                 row("Jobs", cities);
             }
 
@@ -391,7 +393,7 @@ namespace IdleMafiaBot
             int from = Math.Max(p.Level, putOffAt);
             if (level <= from) return null;
             string what = null;
-            for (int i = 0; i < GameData.CityLevels.Length; i++)
+            for (int i = 0; i < GameData.PrestigeCity; i++)
                 if (GameData.CityLevels[i] > from && GameData.CityLevels[i] <= level) what = Title(GameData.Cities[i]) + " has opened";
             if (what == null && p.BossNeedLevel > from && p.BossNeedLevel <= level) what = "a new boss stage has opened (level " + p.BossNeedLevel + ")";
             if (what == null && p.MenuWhole == 1 && p.TabList.Count < View.TabLabels.Count && p.Level + 5 > from && level >= p.Level + 5)

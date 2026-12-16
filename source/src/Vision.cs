@@ -5,33 +5,89 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Linq;
 using System.Runtime.InteropServices;
+#if !LINUX
 using System.Runtime.InteropServices.WindowsRuntime;
+#endif
 using System.Text;
 using System.Text.RegularExpressions;
+#if !LINUX
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
+#endif
 
 namespace IdleMafiaBot
 {
+
+    sealed class Pixels
+    {
+        public byte[] Bytes;
+        GCHandle pin;
+        static readonly List<Pixels> spare = new List<Pixels>();
+
+        public IntPtr At { get { return pin.AddrOfPinnedObject(); } }
+        public static int Waiting { get { lock (spare) return spare.Count; } }
+
+        public static Pixels Rent(int size)
+        {
+            lock (spare)
+            {
+                var fit = spare.Where(s => s.Bytes.Length >= size).OrderBy(s => s.Bytes.Length).FirstOrDefault();
+                if (fit != null) { spare.Remove(fit); return fit; }
+            }
+            var p = new Pixels { Bytes = new byte[size] };
+            p.pin = GCHandle.Alloc(p.Bytes, GCHandleType.Pinned);
+            return p;
+        }
+
+        public void Back()
+        {
+            lock (spare)
+            {
+                if (spare.Count < 2) { spare.Add(this); return; }
+                var least = spare.OrderBy(s => s.Bytes.Length).First();
+                if (least.Bytes.Length >= Bytes.Length) { Free(); return; }
+                spare.Remove(least);
+                least.Free();
+                spare.Add(this);
+            }
+        }
+
+        public void Free() { if (pin.IsAllocated) pin.Free(); Bytes = null; }
+
+        public static void Release() { lock (spare) { foreach (var s in spare) s.Free(); spare.Clear(); } }
+    }
 
     public sealed class Frame : IDisposable
     {
         public readonly Bitmap Bitmap;
         readonly byte[] px;
         readonly int stride;
+        Pixels held;
 
-        public Frame(Bitmap bmp)
+        public Frame(Bitmap bmp) : this(bmp, false) { }
+
+        internal Frame(Bitmap bmp, bool capture)
         {
-            Bitmap = bmp;
             var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             stride = data.Stride;
-            px = new byte[stride * bmp.Height];
-            Marshal.Copy(data.Scan0, px, 0, px.Length);
+            int size = stride * bmp.Height;
+            if (capture && size >= 4 * 1024 * 1024)
+            {
+                held = Pixels.Rent(size);
+                px = held.Bytes;
+            }
+            else px = new byte[size];
+            Marshal.Copy(data.Scan0, px, 0, size);
             bmp.UnlockBits(data);
+            if (held == null) { Bitmap = bmp; GC.SuppressFinalize(this); return; }
+            Bitmap = new Bitmap(bmp.Width, bmp.Height, stride, PixelFormat.Format32bppArgb, held.At) { Tag = bmp.Tag };
+            bmp.Dispose();
         }
 
         public int Width { get { return Bitmap.Width; } }
         public int Height { get { return Bitmap.Height; } }
+
+        public IntPtr Source;
 
         public static readonly object NotSendable = new object();
 
@@ -93,7 +149,20 @@ namespace IdleMafiaBot
             return detail * 200 >= n;
         }
 
-        public void Dispose() { Bitmap.Dispose(); }
+        public void Dispose()
+        {
+            Bitmap.Dispose();
+            GC.SuppressFinalize(this);
+            var h = System.Threading.Interlocked.Exchange(ref held, null);
+            if (h != null) h.Back();
+        }
+
+        ~Frame()
+        {
+            try { Bitmap.Dispose(); } catch (Exception) { }
+            var h = System.Threading.Interlocked.Exchange(ref held, null);
+            if (h != null) h.Free();
+        }
     }
 
     public sealed class OcrLine
@@ -109,11 +178,12 @@ namespace IdleMafiaBot
 
     public static class Ocr
     {
+#if !LINUX
         static OcrEngine engine;
+#endif
         static string problem, language, warning;
         static bool engineChecked;
         static readonly object gate = new object();
-        static byte[] buffer = new byte[0];
 
         public static int Pad = 16;
 
@@ -123,6 +193,25 @@ namespace IdleMafiaBot
             + "Add-WindowsCapability -Online -Name \"Language.OCR~~~en-US~0.0.1.0\"";
 
         public static string Language { get { return language; } }
+
+#if LINUX
+        const int MaxSide = 10000;
+
+        public static string Check()
+        {
+            lock (gate)
+            {
+                if (engineChecked) return problem;
+                engineChecked = true;
+                problem = Bridge.Check();
+                if (problem == null) language = "the Linux reader";
+                return problem;
+            }
+        }
+
+        public static string Warning { get { return warning; } }
+#else
+        static int MaxSide { get { return (int)OcrEngine.MaxImageDimension; } }
 
         public static string Check()
         {
@@ -198,6 +287,8 @@ namespace IdleMafiaBot
             }
         }
 
+#endif
+
         public static List<OcrLine> Read(Frame f, Rectangle area, int scale, Prep prep, bool asIs = false)
         {
             area.Intersect(new Rectangle(0, 0, f.Width, f.Height));
@@ -205,11 +296,24 @@ namespace IdleMafiaBot
             if (area.Width < 4 || area.Height < 4) return lines;
 
             int pad = prep == Prep.None ? 0 : Pad;
-            int fit = ((int)OcrEngine.MaxImageDimension - 2 * pad) / Math.Max(area.Width, area.Height);
+            int fit = (MaxSide - 2 * pad) / Math.Max(area.Width, area.Height);
             if (fit < 1) return lines;
-            double zoom = Math.Min(ZoomFor(f, scale, asIs), fit);
+            double zoom = Math.Min(Math.Min(ZoomFor(f, scale, asIs), fit), MaxZoom);
+            if (Bridge.On)
+            {
+                using (var pic = Prepare(f, area, zoom, prep))
+                    foreach (var it in Bridge.Ask(Drawn(pic), pic.Picture.Width, pic.Picture.Height))
+                        lines.Add(new OcrLine
+                        {
+                            Text = it.Text,
+                            Box = new Rectangle(area.X + (int)((it.X - pad) / zoom), area.Y + (int)((it.Y - pad) / zoom), (int)(it.W / zoom), (int)(it.H / zoom))
+                        });
+                if (ReadTrace.On) foreach (var l in lines) ReadTrace.Text(f, l.Box, l.Text);
+                return lines;
+            }
+#if !LINUX
             OcrResult result;
-            using (var bmp = Prepare(f, area, zoom, prep)) result = Recognize(bmp);
+            using (var pic = Prepare(f, area, zoom, prep)) result = Recognize(pic);
             foreach (var line in result.Lines)
             {
                 double x1 = double.MaxValue, y1 = double.MaxValue, x2 = 0, y2 = 0;
@@ -226,6 +330,8 @@ namespace IdleMafiaBot
                                         (int)((x2 - x1) / zoom), (int)((y2 - y1) / zoom))
                 });
             }
+#endif
+            if (ReadTrace.On) foreach (var l in lines) ReadTrace.Text(f, l.Box, l.Text);
             return lines;
         }
 
@@ -240,38 +346,63 @@ namespace IdleMafiaBot
 
         internal static bool FullZoom = false;
 
+#if ANDROID
+        public static double MaxZoom = 2;
+#else
+        public static double MaxZoom = double.MaxValue;
+#endif
+
         internal static double ZoomFor(Frame f, int scale, bool asIs = false)
         {
             if (asIs || scale <= 1 || !Big(f)) return scale;
             return Math.Max(1, scale / Bigger(f));
         }
 
-        static double Bigger(Frame f) { return Math.Min(f.Height / 1009.0, f.Width / 1790.0); }
+        internal static double Bigger(Frame f) { return Math.Min(f.Height / 1009.0, f.Width / 1790.0); }
 
         public static bool Big(Frame f) { return !FullZoom && Bigger(f) >= BigWindow; }
 
-        public static void Release() { lock (gate) buffer = new byte[0]; }
+        public static void Release() { Pixels.Release(); }
 
-        static OcrResult Recognize(Bitmap bmp)
+        static byte[] Drawn(Prepared pic)
+        {
+#if LINUX
+            var b = pic.Picture;
+            var d = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            Marshal.Copy(d.Scan0, pic.Held.Bytes, 0, d.Stride * b.Height);
+            b.UnlockBits(d);
+#endif
+            return pic.Held.Bytes;
+        }
+
+        internal sealed class Prepared : IDisposable
+        {
+            public Bitmap Picture;
+            public Pixels Held;
+            public void Dispose() { Picture.Dispose(); Held.Back(); }
+        }
+
+#if !LINUX
+
+        static OcrResult Recognize(Prepared pic)
         {
             lock (gate)
             {
-                var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-                int n = data.Stride * bmp.Height;
-                if (buffer.Length < n) buffer = new byte[n];
-                Marshal.Copy(data.Scan0, buffer, 0, n);
-                bmp.UnlockBits(data);
-                using (var sb = SoftwareBitmap.CreateCopyFromBuffer(buffer.AsBuffer(0, n), BitmapPixelFormat.Bgra8, bmp.Width, bmp.Height, BitmapAlphaMode.Premultiplied))
+                var bmp = pic.Picture;
+                using (var sb = SoftwareBitmap.CreateCopyFromBuffer(pic.Held.Bytes.AsBuffer(0, bmp.Width * 4 * bmp.Height), BitmapPixelFormat.Bgra8, bmp.Width, bmp.Height, BitmapAlphaMode.Premultiplied))
                     return Engine.RecognizeAsync(sb).AsTask().Result;
             }
         }
+#endif
 
-        internal static Bitmap Prepare(Frame f, Rectangle area, double zoom, Prep prep)
+        internal static Prepared Prepare(Frame f, Rectangle area, double zoom, Prep prep)
         {
 
             int pad = prep == Prep.None ? 0 : Pad;
             int w = (int)Math.Round(area.Width * zoom), h = (int)Math.Round(area.Height * zoom);
-            var big = new Bitmap(w + 2 * pad, h + 2 * pad, PixelFormat.Format32bppArgb);
+            var held = Pixels.Rent((w + 2 * pad) * 4 * (h + 2 * pad));
+            var big = new Bitmap(w + 2 * pad, h + 2 * pad, (w + 2 * pad) * 4, PixelFormat.Format32bppArgb, held.At);
+            var pic = new Prepared { Picture = big, Held = held };
             using (var g = Graphics.FromImage(big))
             {
                 g.Clear(Color.White);
@@ -279,12 +410,12 @@ namespace IdleMafiaBot
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.DrawImage(f.Bitmap, new Rectangle(pad, pad, w, h), area, GraphicsUnit.Pixel);
             }
-            if (prep == Prep.None) return big;
+            if (prep == Prep.None) return pic;
 
             var data = big.LockBits(new Rectangle(0, 0, big.Width, big.Height), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
             int stride = data.Stride;
             var row = new byte[stride];
-            if (prep == Prep.Contrast) { Stretch(data, row, pad, w, h); big.UnlockBits(data); return big; }
+            if (prep == Prep.Contrast) { Stretch(data, row, pad, w, h); big.UnlockBits(data); return pic; }
             for (int y = 0; y < big.Height; y++)
             {
                 var at = data.Scan0 + y * stride;
@@ -307,7 +438,7 @@ namespace IdleMafiaBot
                 Marshal.Copy(row, 0, at, stride);
             }
             big.UnlockBits(data);
-            return big;
+            return pic;
         }
 
         static void Stretch(BitmapData data, byte[] row, int pad, int w, int h)
@@ -350,11 +481,35 @@ namespace IdleMafiaBot
             var words = new List<OcrLine>();
             if (area.Width < 4 || area.Height < 4) return words;
             int pad = prep == Prep.None ? 0 : Pad;
-            int fit = ((int)OcrEngine.MaxImageDimension - 2 * pad) / Math.Max(area.Width, area.Height);
+            int fit = (MaxSide - 2 * pad) / Math.Max(area.Width, area.Height);
             if (fit < 1) return words;
-            double zoom = Math.Min(ZoomFor(f, scale, asIs), fit);
+            double zoom = Math.Min(Math.Min(ZoomFor(f, scale, asIs), fit), MaxZoom);
+            if (Bridge.On)
+            {
+                using (var pic = Prepare(f, area, zoom, prep))
+                    foreach (var it in Bridge.Ask(Drawn(pic), pic.Picture.Width, pic.Picture.Height))
+                    {
+
+                        string text = it.Text;
+                        int from = 0;
+                        foreach (var word in text.Split(' '))
+                        {
+                            if (word.Length > 0)
+                                words.Add(new OcrLine
+                                {
+                                    Text = word,
+                                    Box = new Rectangle(area.X + (int)((it.X + it.W * from / text.Length - pad) / zoom), area.Y + (int)((it.Y - pad) / zoom),
+                                                        (int)(it.W * word.Length / text.Length / zoom), (int)(it.H / zoom))
+                                });
+                            from += word.Length + 1;
+                        }
+                    }
+                if (ReadTrace.On) foreach (var w in words) ReadTrace.Text(f, w.Box, w.Text);
+                return words;
+            }
+#if !LINUX
             OcrResult result;
-            using (var bmp = Prepare(f, area, zoom, prep)) result = Recognize(bmp);
+            using (var pic = Prepare(f, area, zoom, prep)) result = Recognize(pic);
             foreach (var line in result.Lines)
                 foreach (var w in line.Words)
                 {
@@ -365,6 +520,8 @@ namespace IdleMafiaBot
                         Box = new Rectangle(area.X + (int)((r.X - pad) / zoom), area.Y + (int)((r.Y - pad) / zoom), (int)(r.Width / zoom), (int)(r.Height / zoom)),
                     });
                 }
+#endif
+            if (ReadTrace.On) foreach (var w in words) ReadTrace.Text(f, w.Box, w.Text);
             return words;
         }
     }
@@ -381,6 +538,8 @@ namespace IdleMafiaBot
         }
 
         public static bool Has(string text, string phrase) { return Key(text).Contains(Key(phrase)); }
+
+        public static bool HasXp(string text) { return Regex.IsMatch(text ?? "", @"(?i)(?<![a-z])x\s?p(?![a-z_])"); }
 
         public static string Digits(string s)
         {
@@ -423,6 +582,8 @@ namespace IdleMafiaBot
             const string D = "[0-9OoIlS]";
 
             string num, suffix = "";
+
+            s = Regex.Replace(s, @"(?<=\$\s?" + D + @"{1,3})\s*[•·∙]\s*(?=" + D + @"{1,2}\s?[KMBT](?![A-Za-z]))", ".", RegexOptions.IgnoreCase);
             var m = Regex.Match(s, @"\$\s?(" + D + "{1,3}(?:[.,]" + D + @"{1,2})?)\s?([KMBT])(?![A-Za-z])", RegexOptions.IgnoreCase);
             if (m.Success) { num = m.Groups[1].Value.Replace(',', '.'); suffix = m.Groups[2].Value; }
             else
@@ -486,6 +647,13 @@ namespace IdleMafiaBot
         public static int Countdown(string s)
         {
             if (string.IsNullOrEmpty(s)) return -1;
+
+            var day = Regex.Match(s, @"^\s*([0-9lIO]{1,2})\s*DAYS?\b\s*(.*)$", RegexOptions.IgnoreCase);
+            if (day.Success)
+            {
+                int d, rest = Countdown(day.Groups[2].Value);
+                if (int.TryParse(Digits(day.Groups[1].Value), out d)) return d * 86400 + Math.Max(0, rest);
+            }
             if (Regex.IsMatch(s, @"\d:\d{2}")) return Duration(s);
             int total = 0; bool any = false;
             foreach (Match p in Regex.Matches(s, @"(?<![A-Za-z0-9])([0-9lIO]{1,3})\s*([dhms])(?![a-z])"))

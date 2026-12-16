@@ -39,8 +39,9 @@ namespace IdleMafiaBot
         {
             var found = new List<EventBadge>();
 
-            int x0 = Math.Max(f.Width * 12 / 100, 180), x1 = f.Width * 55 / 100, y1 = Math.Min(f.Height, f.Height * 6 / 100 + 4);
-            int minRun = Math.Max(8, f.Width / 110), maxRun = f.Width * 5 / 100 + 10, minH = Math.Max(8, f.Height * 12 / 1000), maxH = f.Height * 45 / 1000 + 2;
+            int x0 = Math.Max(Math.Max(f.Width * 12 / 100, 180), Math.Min(f.Width * 17 / 100, f.Height * 32 / 100)), x1 = f.Width * 55 / 100, y1 = Math.Min(f.Height, f.Height * 6 / 100 + 4);
+
+            int minRun = Math.Max(8, f.Width / 110), maxRun = f.Width * 16 / 100 + 10, minH = Math.Max(8, f.Height * 12 / 1000), maxH = f.Height * 45 / 1000 + 2;
             var runs = new List<Tuple<int, int, int, Color>>();
             for (int y = 2; y < y1; y++)
                 for (int x = x0; x < x1; )
@@ -117,6 +118,26 @@ namespace IdleMafiaBot
             return e;
         }
 
+        internal static ActiveEvent ReadChip(Frame f, EventBadge b)
+        {
+            if (b.Box.Width < 4 * b.Box.Height) return null;
+            var inside = Rectangle.Intersect(Rectangle.FromLTRB(b.Box.Left + 3, b.Box.Top + 3, b.Box.Right - 3, b.Box.Bottom - 3), new Rectangle(0, 0, f.Width, f.Height));
+            if (inside.Width < 20 || inside.Height < 6) return null;
+            foreach (var t in new[] { Tuple.Create(f.Height < 800 ? 3 : 2, Prep.None), Tuple.Create(f.Height < 800 ? 4 : 3, Prep.Contrast), Tuple.Create(1, Prep.None) })
+            {
+                string text = Ocr.ReadText(f, inside, t.Item1, t.Item2).Trim();
+                var kind = EventKind(text);
+                if (kind == GameEvent.Other) continue;
+                var timeRx = new Regex(@"\d{1,3}\s*[:.]\s*\d{2}\s*[:.]\s*\d{2}");
+                var time = timeRx.Match(text);
+                var e = new ActiveEvent { Kind = kind, Text = text, Title = time.Success ? text.Substring(0, time.Index).Trim() : text };
+
+                if (time.Success) e.SecondsLeft = Parse.Duration(Regex.Replace(time.Value, @"\s", "").Replace('.', ':'));
+                return e;
+            }
+            return null;
+        }
+
         static Rectangle TooltipFrame(Frame f, EventBadge b)
         {
             int x = b.Box.X + 2, maxY = Math.Min(f.Height - 2, b.Box.Bottom + 2 * b.Box.Height);
@@ -126,7 +147,8 @@ namespace IdleMafiaBot
                 int right = x;
                 for (int xx = x, miss = 0; xx < f.Width && miss < 3; xx++)
                     if (SameColour(f.Pixel(xx, y), b.Colour, 30)) { right = xx; miss = 0; } else miss++;
-                if (right - x < 3 * b.Box.Width) continue;
+
+                if (right - x < (b.Box.Width > 4 * b.Box.Height ? b.Box.Width : 3 * b.Box.Width)) continue;
                 int left = x, bottom = y;
                 while (left > 0 && SameColour(f.Pixel(left - 1, y), b.Colour, 30)) left--;
                 while (bottom < f.Height - 1 && SameColour(f.Pixel(left, bottom + 1), b.Colour, 30)) bottom++;
@@ -146,7 +168,7 @@ namespace IdleMafiaBot
             }
             else row = Rectangle.FromLTRB(inside.Left, inside.Top + inside.Height * 2 / 3, inside.Right, inside.Bottom);
 
-            var tries = new[] { Tuple.Create(2, Prep.None), Tuple.Create(3, Prep.None), Tuple.Create(4, Prep.None), Tuple.Create(3, Prep.Contrast), Tuple.Create(2, Prep.GreyText) };
+            var tries = new[] { Tuple.Create(2, Prep.None), Tuple.Create(3, Prep.None), Tuple.Create(4, Prep.None), Tuple.Create(3, Prep.Contrast), Tuple.Create(2, Prep.GreyText), Tuple.Create(2, Prep.Contrast) };
             var words = Ocr.ReadWords(f, row, 3, Prep.None).OrderBy(w => w.Box.X).ToList();
             int ends = words.FindIndex(w => Parse.Key(w.Text).StartsWith("ENDS"));
             var inWord = ends >= 0 ? words.Skip(ends + 1).FirstOrDefault(w => Regex.IsMatch(w.Text, @"^[I1l]N$", RegexOptions.IgnoreCase)) : null;
@@ -163,23 +185,32 @@ namespace IdleMafiaBot
             {
                 var m = EndsRx.Match(Ocr.ReadText(f, row, t.Item1, t.Item2));
                 int s = m.Success ? Parse.Countdown(m.Groups[1].Value) : -1;
+                if (s < 0 && m.Success) s = LostColon(m.Groups[1].Value);
                 if (s >= 0) return s;
             }
             return -1;
         }
 
+        internal static int LostColon(string s)
+        {
+            var m = Regex.Match(s ?? "", @"^\s*(\d{1,2})\s*[:.]\s*([0-5]\d)([0-5]\d)\s*$");
+            return m.Success ? int.Parse(m.Groups[1].Value) * 3600 + int.Parse(m.Groups[2].Value) * 60 + int.Parse(m.Groups[3].Value) : -1;
+        }
+
         internal static GameEvent EventKind(string text)
         {
             string k = Parse.Key(text);
-            if (k.Contains("RECRUIT") || k.Contains("RARERHENCHMEN")) return GameEvent.RecruitLuck;
+
             if (k.Contains("CRATE") && (k.Contains("IUCK") || k.Contains("RARER"))) return GameEvent.CrateLuck;
+            if (k.Contains("WEEKENDBUFF")) return GameEvent.CrateLuck;
+            if (k.Contains("RECRUIT") || k.Contains("RARERHENCHMEN")) return GameEvent.RecruitLuck;
 
             if (k.Contains("TAKEDOWN") && k.Contains("DAMAGE")) return GameEvent.TakedownDamage;
             if (k.Contains("BOSS") && k.Contains("DAMAGE")) return GameEvent.BossDamage;
             if (k.Contains("OPERATION") && (k.Contains("SPEED") || k.Contains("FAST") || k.Contains("TIMER"))) return GameEvent.OpsSpeed;
             if (k.Contains("MASTERY")) return GameEvent.Mastery;
 
-            if (Regex.IsMatch(k, @"^[0-9OIS]{0,3}X?EXP")) return GameEvent.Exp;
+            if (Regex.IsMatch(k, @"^[0-9OIS]{0,5}X?EXP")) return GameEvent.Exp;
             if (k.Contains("SHOP") && (k.Contains("SAIE") || k.Contains("OFF"))) return GameEvent.ShopSale;
             if (k.Contains("ENERGY") && (k.Contains("REFIII") || k.Contains("REGEN") || k.Contains("FAST"))) return GameEvent.EnergyRegen;
             if (k.Contains("STAMINA") && (k.Contains("REFIII") || k.Contains("REGEN") || k.Contains("FAST"))) return GameEvent.StaminaRegen;
@@ -194,7 +225,9 @@ namespace IdleMafiaBot
             foreach (var b in badges)
             {
                 Check();
-                Win.Hover(b.Box.X + b.Box.Width / 2, b.Box.Y + b.Box.Height / 2);
+
+                if (PhoneLayout) Win.Click(b.Box.X + b.Box.Width / 2, b.Box.Y + b.Box.Height / 2);
+                else Win.Hover(b.Box.X + b.Box.Width / 2, b.Box.Y + b.Box.Height / 2);
                 ActiveEvent e = null;
                 for (int look = 0; look < 3 && (e == null || e.Kind == GameEvent.Other || e.SecondsLeft < 0); look++)
                 {
@@ -215,11 +248,37 @@ namespace IdleMafiaBot
                         if (again != null && again.Kind != GameEvent.Other) e = again;
                     }
                 }
+
+                if (e == null || e.Kind == GameEvent.Other)
+                    using (var f = Capture())
+                    {
+                        var chip = ReadChip(f, b);
+                        if (chip != null) e = chip;
+                    }
+
+                if (e != null && e.SecondsLeft < 0 && Parse.Key(e.Title).StartsWith(Parse.Key("DAILY BUFF")))
+                    e.SecondsLeft = (int)(DateTime.UtcNow.Date.AddDays(1) - DateTime.UtcNow).TotalSeconds;
                 if (e != null) events.Add(e);
             }
-            Win.Park();
+
+            for (int tries = 0; tries < 3; tries++)
+            {
+
+                if (PhoneLayout) { Check(); Win.Click(Win.Width * 61 / 100, Win.Height * 3 / 100); }
+                else Win.LeaveToPark();
+                Wait(400);
+                EventBadge open;
+                using (var f = Capture()) open = badges.FirstOrDefault(b => TooltipOpen(f, b));
+                if (open == null) break;
+                if (tries == 2) { Snapshot("event tooltip left open", 60); break; }
+                if (PhoneLayout) Win.Click(open.Box.X + open.Box.Width / 2, open.Box.Y + open.Box.Height / 2);
+                else Win.Hover(open.Box.X + open.Box.Width / 2, open.Box.Y + open.Box.Height / 2);
+                Wait(300);
+            }
             return events;
         }
+
+        public static bool TooltipOpen(Frame f, EventBadge b) { return !TooltipFrame(f, b).IsEmpty; }
 
         public sealed class BriefcasePage
         {
@@ -256,14 +315,15 @@ namespace IdleMafiaBot
             var titleLine = lines.Where(l => Parse.Key(l.Text).Contains("BRIEFCASES")).OrderBy(l => l.Box.Y).First();
             int th = Math.Max(10, titleLine.Box.Height);
             var band = Rectangle.Intersect(Rectangle.FromLTRB(area.X + area.Width / 2, titleLine.Box.Y - th, area.Right, titleLine.Box.Bottom + th), area);
-            Func<OcrLine, bool> timer = l => NextPickRx.IsMatch(l.Text) || NoPickRx.IsMatch(l.Text.Trim());
 
-            if (!lines.Any(timer))
+            Func<OcrLine, bool> button = l => (ButtonPicksRx.IsMatch(l.Text) && !Regex.IsMatch(l.Text, @"\bhave\b", RegexOptions.IgnoreCase)) || NoPickRx.IsMatch(l.Text.Trim());
+
+            if (!lines.Any(button))
                 foreach (var t in new[] { Tuple.Create(1, Prep.None), Tuple.Create(2, Prep.Contrast), Tuple.Create(3, Prep.None) })
                 {
                     var more = Ocr.Read(f, band, t.Item1, t.Item2, true);
                     lines.AddRange(more);
-                    if (more.Any(timer)) break;
+                    if (more.Any(button)) break;
                 }
             foreach (var l in lines)
             {
@@ -280,8 +340,14 @@ namespace IdleMafiaBot
                 if ((m = PaidRx.Match(t)).Success) page.Paid = m.Groups[1].Value.Trim();
             }
 
+            if (page.ButtonFree < 0 && lines.Any(l => Regex.IsMatch(l.Text, @"No\s*picks\s*left", RegexOptions.IgnoreCase)))
+            {
+                page.Free = page.ButtonFree = 0;
+                if (page.NextSeconds < 0) page.NextSeconds = (int)(DateTime.UtcNow.Date.AddDays(1) - DateTime.UtcNow).TotalSeconds;
+            }
+
             int right = board != null ? board.Box.X - board.Box.Height : area.X + area.Width * 2 / 3;
-            int minW = f.Width * 4 / 100, minH = f.Height * 25 / 1000;
+            int minW = f.Width * 4 / 100, minH = Math.Max(6, (int)(15 * Math.Min(f.Height / 1009.0, f.Width / 1920.0)));
             var seen = new List<Rectangle>();
             for (int y = area.Y + area.Height / 6; y < area.Bottom; y += 2)
                 for (int x = area.X; x < right; )
@@ -304,8 +370,19 @@ namespace IdleMafiaBot
 
         OcrLine EventEntry(Frame f, View v, Func<string, bool> isEntry)
         {
-            var lines = Ocr.Read(f, v.Menu, View.ScaleFor(f, 11, 11.0 * f.Height / 1009), Prep.None);
-            return lines.FirstOrDefault(l => isEntry(Parse.Key(l.Text)));
+            int scale = View.ScaleFor(f, 11, 11.0 * f.Height / 1009);
+            var lines = Ocr.Read(f, v.Menu, scale, Prep.None);
+            var entry = lines.FirstOrDefault(l => isEntry(Parse.Key(l.Text)));
+            if (entry != null || v.EventsBar == null || !v.EventsOpen) return entry;
+
+            var band = Rectangle.Intersect(Rectangle.FromLTRB(v.Menu.Left, v.EventsBar.Box.Bottom, v.Menu.Right, f.Height), new Rectangle(0, 0, f.Width, f.Height));
+            if (band.Width < 10 || band.Height < 5) return null;
+            foreach (var t in new[] { Tuple.Create(Math.Min(6, scale + 1), Prep.None), Tuple.Create(Math.Min(6, scale + 1), Prep.WhiteText) })
+            {
+                entry = Ocr.Read(f, band, t.Item1, t.Item2).FirstOrDefault(l => isEntry(Parse.Key(l.Text)));
+                if (entry != null) return entry;
+            }
+            return null;
         }
 
         public bool OpenBriefcases()
@@ -316,6 +393,9 @@ namespace IdleMafiaBot
         bool OpenEventPage(Func<string, bool> isEntry, Func<Frame, bool> isPage)
         {
             bool rolled = false, unfolded = false;
+            var trail = new List<string>();
+            EventMiss = "";
+            EventPressed = false;
             for (int attempt = 0; attempt < 4; attempt++)
             {
                 OcrLine entry;
@@ -323,24 +403,29 @@ namespace IdleMafiaBot
                 using (var f = Capture())
                 {
                     v = ViewOf(f);
-                    if (v.Problem != null) { bool cleared = ClearPopupIfAny(f); ForgetView(); if (!cleared) Wait(1000); continue; }
+
+                    if (v.Problem != null) trail.Add("view: " + v.Problem);
+                    if (v.Problem != null) { bool cleared = CloseTerritoryToasts() || ClearPopupIfAny(f); ForgetView(); if (!cleared) Wait(1000); continue; }
                     if (isPage(f)) return true;
                     entry = EventEntry(f, v, isEntry);
 
-                    if (entry == null && !unfolded && !v.ReadMenu(f)) { ForgetView(); Wait(1000); continue; }
+                    if (entry == null && !unfolded && !v.ReadMenu(f)) { trail.Add("menu unread"); ForgetView(); Wait(1000); continue; }
                 }
 
                 if (entry == null && !unfolded && v.EventsBar != null && !v.EventsOpen)
                 {
                     unfolded = true;
-                    Press(v.EventsBar.Text, v.EventsBar.CenterX, v.EventsBar.CenterY, 900);
+                    trail.Add("EVENTS unfolded");
+
+                    Press("EVENTS", v.EventsBar.CenterX, v.EventsBar.CenterY, 900);
                     ForgetView();
                     attempt--;
                     continue;
                 }
                 if (entry == null)
                 {
-                    if (rolled) return false;
+                    trail.Add("no entry (bar " + (v.EventsBar == null ? "unread" : v.EventsOpen ? "open" : "folded") + ")");
+                    if (rolled) { EventMiss = string.Join(", ", trail); return false; }
                     rolled = true;
                     Scroll(v.Menu.X + v.Menu.Width / 2, v.Menu.Y + v.Menu.Height / 2, 10);
                     ForgetView();
@@ -348,15 +433,29 @@ namespace IdleMafiaBot
                 }
                 if (entry.CenterY < ChatZoneBottom) using (var f = Capture()) if (HideChat(f)) { ForgetView(); continue; }
                 Press(entry.Text, entry.CenterX, entry.CenterY, 900);
+                trail.Add("pressed \"" + entry.Text.Trim() + "\"");
+                EventPressed = true;
+                bool shut = false;
                 for (int look = 0; look < 3; look++)
                 {
-                    using (var f = Capture()) if (isPage(f)) return true;
+                    using (var f = Capture())
+                    {
+                        if (isPage(f)) return true;
+
+                        if (!shut && (CloseRulingFamily(f) || CloseDecrees(f))) { shut = true; look--; Wait(600); continue; }
+                    }
                     Wait(600);
                 }
+                trail.Add("its page didn't read");
                 ForgetView();
             }
+            EventMiss = string.Join(", ", trail);
             return false;
         }
+
+        public string EventMiss = "";
+
+        public bool EventPressed;
 
         public bool FoldEvents()
         {
@@ -367,7 +466,7 @@ namespace IdleMafiaBot
                 if (v.Problem != null || !v.ReadMenu(f)) { ForgetView(); return false; }
             }
             if (v.EventsBar == null || !v.EventsOpen) return false;
-            Press(v.EventsBar.Text, v.EventsBar.CenterX, v.EventsBar.CenterY, 700);
+            Press("EVENTS", v.EventsBar.CenterX, v.EventsBar.CenterY, 700);
             ForgetView();
             return true;
         }
@@ -390,7 +489,18 @@ namespace IdleMafiaBot
                         return after.Paid != null && after.Paid != page.Paid ? after.Paid : "";
                     }
                 }
+
                 Wait(500);
+            }
+            Wait(1500);
+            using (var f = Capture())
+            {
+                after = ReadBriefcases(f);
+                if (Picked(page, after))
+                {
+                    Snapshot("lucky briefcase picked", 0, true);
+                    return after.Paid != null && after.Paid != page.Paid ? after.Paid : "";
+                }
             }
             Snapshot("lucky briefcase pick not seen", 60);
             return null;
@@ -400,7 +510,9 @@ namespace IdleMafiaBot
         {
             if (before == null || after == null || !after.Page) return false;
             return (after.Paid != null && after.Paid != before.Paid) || after.Cases.Count < before.Cases.Count
-                   || (after.Free >= 0 && before.Free >= 0 && after.Free < before.Free) || (after.Left >= 0 && before.Left >= 0 && after.Left < before.Left);
+                   || (after.Free >= 0 && before.Free >= 0 && after.Free < before.Free) || (after.Left >= 0 && before.Left >= 0 && after.Left < before.Left)
+
+                   || (after.Left >= 0 && before.Left >= 0 && after.Left > before.Left && after.Cases.Count > before.Cases.Count);
         }
 
         public enum BossState { Unknown, Settled, Upcoming, Live }
@@ -412,15 +524,24 @@ namespace IdleMafiaBot
             public int Seconds = -1;
             public string Status = "";
             public string Boss;
+            public OcrLine Attack;
+            public int YourHealth = -1, YourHealthMax = -1;
+            public bool ClaimReady;
+            public OcrLine Claim;
+            public List<string> Received = new List<string>();
         }
 
         static readonly Regex BossTimerRx = new Regex(@"(CLOSES|ENDS|STARTS|BEGINS|OPENS|SPAWNS|ARRIVES|NEXT)\s*[I1l]N\s*:?\s*([^)]+)", RegexOptions.IgnoreCase);
         static readonly Regex BossNameRx = new Regex(@"(?:DID\s*NOT\s*HIT|YOU\s*HIT)\s+([A-Z][A-Z' .-]{2,30}?)\s*$");
+        static readonly Regex BossCardHealthRx = new Regex(@"(\d{1,6})?\s*/\s*(\d{2,6})\s*$");
 
         static bool IsGlobalBossEntry(string key)
         {
             string k = key.Replace('I', 'L').Replace('1', 'L').Replace('|', 'L').Replace('0', 'O');
-            return k.Contains("GLOBALBOSS") || k.Contains("LOBALBOSS") || k.Contains("GLOBALBO");
+            if (k.Contains("GLOBALBOSS") || k.Contains("LOBALBOSS") || k.Contains("GLOBALBO")) return true;
+
+            string g = k.Replace('C', 'G').Replace('6', 'G').Replace('E', 'B').Replace('8', 'B').Replace('5', 'S').Replace('$', 'S');
+            return g.Contains("GLOBALBOSS") || g.Contains("LOBALBOSS") || g.Contains("GLOBALBO") || Regex.IsMatch(g, "LOBAL.{0,2}OSS");
         }
 
         public GlobalBossPage ReadGlobalBoss(Frame f)
@@ -441,20 +562,269 @@ namespace IdleMafiaBot
             var m = BossTimerRx.Match(page.Status);
             if (m.Success) page.Seconds = Parse.Countdown(m.Groups[2].Value);
             string word = m.Success ? m.Groups[1].Value.ToUpperInvariant() : "";
-            if (st.Contains("SETTLED") || all.Contains("TAKENDOWN") || all.Contains("NOMEDALSTHISTIME") || all.Contains("YOUDIDNOTHIT") || word == "CLOSES")
+            page.ClaimReady = st.Contains(Parse.Key("READY TO CLAIM"));
+            if (st.Contains(Parse.Key("SETTLED")) || st.Contains(Parse.Key("DEFEATED")) || all.Contains("TAKENDOWN") || all.Contains(Parse.Key("NO MEDALS THIS TIME")) || all.Contains("YOUDIDNOTHIT") || word == "CLOSES")
                 page.State = BossState.Settled;
             else if (word == "STARTS" || word == "BEGINS" || word == "OPENS" || word == "SPAWNS" || word == "ARRIVES" || word == "NEXT"
                      || st.Contains("UPCOMING") || st.Contains("SOON"))
                 page.State = BossState.Upcoming;
             else
                 page.State = BossState.Live;
-            if (page.State != BossState.Upcoming) page.Seconds = page.State == BossState.Settled ? page.Seconds : -1;
+
+            if (page.State == BossState.Live && word != "ENDS") page.Seconds = -1;
             foreach (var l in lines)
             {
                 var n = BossNameRx.Match(l.Text.Trim());
                 if (n.Success) { page.Boss = n.Groups[1].Value.Trim(); break; }
             }
+            if (page.State == BossState.Settled)
+            {
+                page.Claim = GlobalBossClaimButton(lines, page.ClaimReady);
+                page.Received = GlobalBossReceived(lines);
+            }
+            if (page.State != BossState.Live) return page;
+
+            page.Attack = lines.Where(l => Parse.Key(l.Text) == "ATTACK" && l.CenterY > area.Y + area.Height / 2 && l.CenterX < area.X + area.Width / 2)
+                               .OrderBy(l => l.Box.Y).FirstOrDefault();
+
+            if ((word != "ENDS" && page.Attack == null) || all.Contains(Parse.Key("RULINGFAMILY")) || all.Contains("CHANGEDHANDS"))
+            {
+                page.Page = false;
+                page.Attack = null;
+                return page;
+            }
+            var you = lines.FirstOrDefault(l => Parse.Key(l.Text).StartsWith("YOU") && Parse.Key(l.Text).Length <= 12 && l.CenterY > area.Y + area.Height / 2
+                                                && l.CenterX < area.X + area.Width / 2);
+            if (you != null)
+            {
+                int yh = Math.Max(10, you.Box.Height);
+                foreach (var l in lines.Where(x => Math.Abs(x.CenterY - you.CenterY) < yh && x.Box.X >= you.Box.X).OrderBy(x => x.Box.X))
+                {
+                    var hm = BossCardHealthRx.Match(Regex.Replace(l.Text, @"^\s*Y\s*O\s*U\s*", "", RegexOptions.IgnoreCase));
+                    int v, mx;
+                    if (!hm.Success || !int.TryParse(hm.Groups[2].Value, out mx) || mx <= 0) continue;
+                    page.YourHealthMax = mx;
+                    if (hm.Groups[1].Success && int.TryParse(hm.Groups[1].Value, out v) && v <= mx) page.YourHealth = v;
+                    break;
+                }
+            }
             return page;
+        }
+
+        public void GlobalBossAttack(GlobalBossPage page)
+        {
+            if (page != null && page.Attack != null && Parse.Key(page.Attack.Text) == "ATTACK") Press(page.Attack, 250);
+        }
+
+        internal static OcrLine GlobalBossClaimButton(List<OcrLine> lines, bool ready)
+        {
+            var whole = lines.FirstOrDefault(l => Parse.Key(l.Text) == Parse.Key("CLAIM DROPS"));
+            if (whole != null) return whole;
+            string claim = Parse.Key("CLAIM"), drops = Parse.Key("DROPS");
+            foreach (var c in lines.Where(l => Parse.Key(l.Text) == claim))
+            {
+                int h = Math.Max(10, c.Box.Height);
+                if (ready || lines.Any(d => Parse.Key(d.Text) == drops && d.Box.Y >= c.Box.Y && d.Box.Y - c.Box.Bottom < 2 * h && Math.Abs(d.CenterX - c.CenterX) < 4 * h)) return c;
+            }
+            return null;
+        }
+
+        static readonly Regex BossDropCountRx = new Regex(@"^[xX×]\s*([\dltIOo|]{1,6})$");
+
+        internal static List<string> GlobalBossReceived(List<OcrLine> lines)
+        {
+            var got = new List<string>();
+            var head = lines.FirstOrDefault(l => Parse.Key(l.Text).Contains(Parse.Key("YOU RECEIVED")));
+            if (head == null) return got;
+            int h = Math.Max(10, head.Box.Height);
+            Func<OcrLine, bool> inBox = l => l.Box.Y > head.Box.Bottom + 3 * h && l.Box.Y < head.Box.Bottom + 16 * h && Math.Abs(l.CenterX - head.CenterX) < 12 * h;
+            var counts = lines.Where(l => inBox(l) && BossDropCountRx.IsMatch(l.Text.Trim())).ToList();
+            var taken = new HashSet<OcrLine>();
+            foreach (var name in lines.Where(l => inBox(l) && !counts.Contains(l)).OrderBy(l => l.Box.Y / (2 * h)).ThenBy(l => l.Box.X))
+            {
+                if (!taken.Add(name)) continue;
+
+                string words = name.Text.Trim();
+                foreach (var more in lines.Where(l => l != name && inBox(l) && !counts.Contains(l) && l.Box.Y > name.Box.Y && l.Box.Y - name.Box.Y < 2 * h && Math.Abs(l.CenterX - name.CenterX) < 2 * h))
+                    if (taken.Add(more)) words += " " + more.Text.Trim();
+
+                if (!Regex.IsMatch(words, "[A-Za-z]{4}")) continue;
+                var c = counts.Where(x => x.Box.Bottom <= name.Box.Y + h && name.Box.Y - x.Box.Bottom < 7 * h && Math.Abs(x.CenterX - name.CenterX) < 5 * h)
+                              .OrderBy(x => Math.Abs(x.CenterX - name.CenterX)).FirstOrDefault();
+                string n = c == null ? "" : Regex.Replace(BossDropCountRx.Match(c.Text.Trim()).Groups[1].Value, "[ltI|]", "1").Replace('O', '0').Replace('o', '0') + " ";
+                got.Add(n + words);
+            }
+            return got;
+        }
+
+        public GlobalBossPage ClaimGlobalBossDrops(GlobalBossPage page)
+        {
+            if (page == null || page.Claim == null) return null;
+            Press("CLAIM DROPS", page.Claim.CenterX, page.Claim.CenterY, 1500);
+            GlobalBossPage gone = null;
+            for (int look = 0; look < 8; look++)
+            {
+                GlobalBossPage now;
+                using (var f = Capture())
+                {
+                    now = ReadGlobalBoss(f);
+                    if (!now.Page) ClearPopupIfAny(f);
+                }
+                ForgetView();
+                if (now.Page && (now.Claim != null || now.ClaimReady)) gone = null;
+                else if (now.Page)
+                {
+                    gone = now;
+                    if (now.Received.Count > 0) return now;
+                }
+                Wait(1000);
+            }
+            return gone;
+        }
+
+        public static readonly string[] StaminaItems = { "Bag of Peanuts", "Corned Beef Sandwich", "Tin Lunch Box" };
+        public static readonly string[] HealthItems = { "Bandages", "Small Medkit", "Large Medkit" };
+
+        public string UseConsumable(bool stamina, out bool none)
+        {
+            none = false;
+            if (!OpenTab(Tab.Inventory)) return null;
+            OcrLine tab;
+            using (var f = Capture()) tab = FindInventoryTab(f, "MISC");
+            if (tab == null) { log("Consumables: couldn't find the MISC tab in the inventory"); Snapshot("inventory without misc tab", 60); return null; }
+            Press(tab, 900);
+            var names = stamina ? StaminaItems : HealthItems;
+            int tabBottom = tab.Box.Bottom + tab.Box.Height;
+            ScrollPage(0.6, 15);
+            for (int look = 0; look < 5; look++)
+            {
+                if (look > 0) { ScrollPage(0.6, -3); Wait(500); }
+                List<OcrLine> lines;
+                List<Rectangle> cards;
+                using (var f = Capture())
+                {
+                    var area = PageArea(f);
+                    lines = Ocr.Read(f, area, PageScale(f), Prep.None);
+                    int top = Math.Max(area.Top, tabBottom);
+                    cards = ItemPictures(f, new Rectangle(area.Left, top, area.Width, area.Bottom - top));
+                }
+                string name;
+                var card = ConsumableCard(lines, cards, names, out name);
+                if (card == null) continue;
+                Press("consumable card", card.Value.X + card.Value.Width / 2, card.Value.Y + card.Value.Height / 2, 900);
+                for (int m = 0; m < 3; m++)
+                {
+                    OcrLine use;
+                    using (var f = Capture())
+                    {
+                        use = ConsumableUse(Ocr.Read(f, PageArea(f), PageScale(f), Prep.None), name, card);
+
+                        if (use == null) use = ConsumableUse(Ocr.Read(f, PageArea(f), PageScale(f) + 1, Prep.None), name, card);
+                    }
+                    if (use != null)
+                    {
+
+                        Snapshot("consumable menu", 0, true);
+                        Press(use, 150);
+                        Snapshot("consumable after use", 0, true);
+                        Wait(750);
+
+                        for (int c = 0; c < 4; c++)
+                        {
+                            OcrLine yes;
+                            bool asked;
+                            using (var f = Capture()) yes = ConsumableConfirm(Ocr.Read(f, PopupArea(f), PopupScale(f), Prep.None), name, out asked);
+                            if (yes != null) { Press(yes, 900); continue; }
+                            if (!asked) break;
+                            Wait(600);
+                            if (c == 3)
+                            {
+                                log("Consumables: the game's \"USE " + name.ToUpperInvariant() + "\" window showed no USE");
+                                Snapshot("consumable confirm without use", 60);
+                                using (var f = Capture()) ClearPopupIfAny(f);
+                                return null;
+                            }
+                        }
+                        return name;
+                    }
+                    Wait(600);
+                }
+                log("Consumables: " + name + " showed no USE");
+                Snapshot("consumable without use", 60);
+                return null;
+            }
+            none = true;
+            return null;
+        }
+
+        internal static bool ItemWorked(int before, int after, int max)
+        {
+            if (before < 0 || after < 0) return true;
+            if (max <= 0) return after > before;
+            return after >= max || (after - before) * 10 >= max;
+        }
+
+        internal static Rectangle? ConsumableCard(List<OcrLine> lines, List<Rectangle> cards, string[] names, out string name)
+        {
+            foreach (var n in names)
+            {
+                string k = Parse.Key(n);
+                foreach (var c in cards)
+                    if (Parse.Key(CardName(lines, c)).Contains(k)) { name = n; return c; }
+            }
+            name = null;
+            return null;
+        }
+
+        internal static OcrLine ConsumableUse(List<OcrLine> lines, string name, Rectangle? card = null)
+        {
+            string k = Parse.Key(name);
+            foreach (var u in lines.Where(l => Parse.Key(l.Text) == "USE"))
+            {
+                int h = Math.Max(10, u.Box.Height);
+
+                var title = lines.Where(t => t != u && t.Box.Bottom <= u.Box.Y + 2 && u.Box.Y - t.Box.Bottom < 5 * h && Math.Abs(t.CenterX - u.CenterX) < 8 * h)
+                                 .OrderBy(t => t.Box.Y).ToList();
+                string all = Parse.Key(string.Join(" ", title.Select(t => t.Text)));
+                if (title.Any(t => Parse.Key(t.Text).Contains(k)) || name.Split(' ').All(w => all.Contains(Parse.Key(w)))) return u;
+                if (card.HasValue)
+                {
+                    var c = card.Value;
+                    bool beside = u.CenterY > c.Top && u.CenterY < c.Bottom + c.Height / 2 && u.CenterX > c.Left && u.CenterX < c.Right + c.Width * 3 / 2;
+                    if (beside && name.Split(' ').Any(w => w.Length >= 5 && all.Contains(Parse.Key(w)))) return u;
+
+                    if (beside && lines.Any(d => Parse.Key(d.Text) == Parse.Key("DELETE") && d.Box.Y > u.Box.Bottom && d.Box.Y - u.Box.Bottom < 3 * h && Math.Abs(d.CenterX - u.CenterX) < 2 * h)) return u;
+                }
+            }
+            return null;
+        }
+
+        internal static OcrLine ConsumableConfirm(List<OcrLine> lines, string name, out bool asked)
+        {
+            string k = Parse.Key(name);
+
+            string first = Parse.Key(name.Split(' ')[0]);
+            var title = lines.FirstOrDefault(l => { string t = Parse.Key(l.Text); return t.StartsWith("USE") && t.Length > 3 && (t.Contains(k) || t.Substring(3).StartsWith(first)); });
+            asked = title != null;
+            if (title == null) return null;
+            int h = Math.Max(10, title.Box.Height);
+            return lines.Where(u => Parse.Key(u.Text) == "USE" && u.Box.Y > title.Box.Bottom && u.Box.Y - title.Box.Bottom < 12 * h
+                                    && lines.Any(c => Parse.Key(c.Text) == Parse.Key("CANCEL") && c.Box.X > u.Box.Right && Math.Abs(c.CenterY - u.CenterY) < Math.Max(10, u.Box.Height)))
+                        .OrderBy(u => u.Box.Y).FirstOrDefault();
+        }
+
+        public OcrLine FindInventoryTab(Frame f, string word)
+        {
+            var strip = TabStrip(PageArea(f));
+            int s = PageScale(f);
+            string k = Parse.Key(word);
+
+            var others = new[] { "WEAPONS", "ARMOR", "VEHICLES", "CRATES", "COSMETICS", "TROPHIES" }.Select(Parse.Key).ToList();
+            var row = Ocr.Read(f, strip, s, Prep.None).Where(l => others.Contains(Parse.Key(l.Text))).ToList();
+            Func<OcrLine, bool> onRow = l => row.Count == 0 || row.Any(r => Math.Abs(r.CenterY - l.CenterY) < Math.Max(8, r.Box.Height));
+            Func<List<OcrLine>, OcrLine> top = ls => ls.Where(l => Parse.Key(l.Text) == k && onRow(l)).OrderBy(l => l.Box.Y).FirstOrDefault();
+            return top(Ocr.Read(f, strip, s, Prep.None)) ?? top(Ocr.Read(f, strip, s, Prep.DarkText)) ?? top(Ocr.ReadWords(f, strip, s, Prep.DarkText))
+                ?? top(Ocr.ReadWords(f, strip, s, Prep.None));
         }
 
         public bool OpenGlobalBoss()

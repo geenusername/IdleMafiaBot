@@ -429,6 +429,11 @@ namespace IdleMafiaBot
             return FindCrewRow(r => r.AutoRolling, out page, true, false, true);
         }
 
+        public CrewRow FindRollingRow(out CrewPage page, Func<CrewRow, bool> which)
+        {
+            return FindCrewRow(r => r.AutoRolling && which(r), out page, true, false, true);
+        }
+
         public bool StopAutoRoll(CrewRow row)
         {
             if (row == null || !row.AutoRolling || row.RollStop == null || row.RollLine == null) return false;

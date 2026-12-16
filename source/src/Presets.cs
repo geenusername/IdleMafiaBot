@@ -49,13 +49,16 @@ namespace IdleMafiaBot
         }
         const int TextMax = 64 * 1024;
 
-        public static readonly string[] Remembered = { "HeistsToday", "CratesOpenedAt", "MarketPending", "StatsMessage", "Focus", "Account",
-            "LastLevel", "LastPrestige", "CratesLeft", "BossesDoneUntil", "Totals", "LastAttackPower", "LastDefensePower", "BarMax", "CheckOffered", "CheckHintLevel", "JobsReadAt", "FamilyDistrictsAt", "CrewGearOff", "RobloxUsers", "PresetInUse" };
+        public static readonly string[] Remembered = { "HeistsToday", "CratesOpenedAt", "MarketPending", "MarketCheckUndone", "StatsMessage", "Focus", "Account", "Priority", "PlaysWith",
+            "LastLevel", "LastPrestige", "CratesLeft", "BossesDoneUntil", "TrainedLevels", "BossesOpenLevel", "Defence", "BotCheckFor", "RespectState", "Totals", "TaskTimes", "LastAttackPower", "LastDefensePower", "BarMax", "CheckOffered", "CheckHintLevel", "JobsReadAt", "CrewGearOff", "CrewOpenBefore", "PresetInUse",
+            "ExpDay", "ExpCardAt", "ExpUsed", "ExpMostWantedDone", "ExpUntil", "HealthPerHour", "BossHitHealth", "StageHits", "GroupsOff", "PropertySeen", "AutoRollMine", "VaultGiven", "DayOf", "DayBest", "DayBestName",
+            "WhaleEventsSet", "WhaleHuntSet", "WhaleWaitSet", "PlayOwn" };
 
         public static IEnumerable<FieldInfo> Fields()
         {
             return typeof(Settings).GetFields(BindingFlags.Public | BindingFlags.Instance)
-                .Where(f => Array.IndexOf(Settings.PcFields, f.Name) < 0 && Array.IndexOf(Remembered, f.Name) < 0);
+                .Where(f => Array.IndexOf(Settings.PcFields, f.Name) < 0 && Array.IndexOf(Remembered, f.Name) < 0
+                            && (Program.Whale || Array.IndexOf(Settings.WhaleFields, f.Name) < 0));
         }
 
         static string Text(FieldInfo f, Settings s) { return Convert.ToString(f.GetValue(s), CultureInfo.InvariantCulture); }
@@ -86,14 +89,25 @@ namespace IdleMafiaBot
             return skipped;
         }
 
-        public bool Matches(Settings s)
+        public bool Matches(Settings s, bool exact = false)
         {
             foreach (var v in Values)
             {
                 var f = typeof(Settings).GetField(v.Key);
-                if (f != null && Text(f, s) != v.Value) return false;
+                if (f == null || Text(f, s) == v.Value) continue;
+                if (!exact && v.Key == "RerollsFirst" && !s.RerollsFirst) continue;
+                return false;
             }
             return true;
+        }
+
+        static string Tidy(string field, string val)
+        {
+            int n;
+            if (!int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out n)) return val;
+            if (field == "FightWinChance") return Settings.WinChanceStep(n).ToString(CultureInfo.InvariantCulture);
+            if (field == "MarketMinutes") return Math.Max(Settings.MarketMinutesLeast, Math.Min(60, n)).ToString(CultureInfo.InvariantCulture);
+            return val;
         }
 
         public string Value(string field)
@@ -185,11 +199,13 @@ namespace IdleMafiaBot
                     if (sent) p.Newer++;
                     if (!(sparse && b.TryGetValue(f.Name, out val) && Settings.SetText(new Settings(), f, val))) continue;
                 }
-                p.Values.Add(new KeyValuePair<string, string>(f.Name, val));
+                p.Values.Add(new KeyValuePair<string, string>(f.Name, Tidy(f.Name, val)));
             }
             foreach (var key in got.Keys)
-                if (typeof(Settings).GetField(key) == null) p.Newer++;
-            if (read == 0 && (lines > 0 || !sparse)) { why = "That code holds no settings this version knows."; return null; }
+                if (typeof(Settings).GetField(key) == null && Array.IndexOf(Settings.Retired, key) < 0) p.Newer++;
+
+            int former = got.Keys.Count(k => Array.IndexOf(Settings.Retired, k) >= 0 || k == "PropertySeen" || Array.IndexOf(Settings.WhaleFields, k) >= 0);
+            if (read == 0 && (lines - former > 0 || !sparse)) { why = "That code holds no settings this version knows."; return null; }
             if (p.Name.Length == 0) p.Name = "Shared preset";
             return p;
         }

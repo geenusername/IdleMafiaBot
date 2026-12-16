@@ -27,20 +27,23 @@ namespace IdleMafiaBot
                 lines.Add("Player: level " + (Level > 0 ? Level.ToString() : "?")
                     + (Respect >= 0 ? ", respect " + Respect.ToString("N0") : "")
                     + (PlaytimeSecs >= 0 ? ", playtime " + PlaytimeText : ""));
+
             if (FightWins >= 0 || FightLosses >= 0 || Defenses >= 0 || BossesBeaten >= 0)
-                lines.Add("Combat: " + FightWins + " fight wins"
-                    + (FightLosses >= 0 ? ", " + FightLosses + " fight losses" : "")
-                    + ", " + Defenses + " defenses, " + BossesBeaten + " bosses beaten");
+                lines.Add("Combat: " + Parts(Part(FightWins, " fight wins"), Part(FightLosses, " fight losses"), Part(Defenses, " defenses"), Part(BossesBeaten, " bosses beaten")));
             if (JobsDone >= 0 || OpsDone >= 0 || Properties >= 0)
-                lines.Add("Empire: " + JobsDone + " jobs (" + JobsMastered + " mastered), " + OpsDone + " operations, " + Properties + " properties"
-                    + (IncomePerHour >= 0 ? ", " + SafehouseInfo.Money(IncomePerHour) + "/hr" : "")
-                    + (CashBanked >= 0 ? ", " + SafehouseInfo.Money(CashBanked) + " banked" : ""));
+                lines.Add("Empire: " + Parts(JobsDone >= 0 ? JobsDone + " jobs" + (JobsMastered >= 0 ? " (" + JobsMastered + " mastered)" : "") : null,
+                                             Part(OpsDone, " operations"), Part(Properties, " properties"),
+                                             IncomePerHour >= 0 ? SafehouseInfo.Money(IncomePerHour) + "/hr" : null,
+                                             CashBanked >= 0 ? SafehouseInfo.Money(CashBanked) + " banked" : null));
             if (HeistsDone >= 0 || HeistAssists >= 0)
-                lines.Add("Heists: " + HeistsDone + " done, " + HeistAssists + " assists, " + HeistSabotages + " sabotages, " + CleanRuns + " clean runs");
+                lines.Add("Heists: " + Parts(Part(HeistsDone, " done"), Part(HeistAssists, " assists"), Part(HeistSabotages, " sabotages"), Part(CleanRuns, " clean runs")));
             if (UpgradeTries >= 0)
-                lines.Add("Upgrades: " + UpgradeWins + " of " + UpgradeTries + " tries worked");
+                lines.Add("Upgrades: " + (UpgradeWins >= 0 ? UpgradeWins + " of " + UpgradeTries + " tries worked" : UpgradeTries + " tries"));
             return lines;
         }
+
+        static string Part(long v, string label) { return v >= 0 ? v + label : null; }
+        static string Parts(params string[] parts) { return string.Join(", ", parts.Where(p => p != null)); }
     }
 
     sealed partial class Game
@@ -58,7 +61,13 @@ namespace IdleMafiaBot
                     if (DropdownLines(f) != null) { CloseMenu(f); continue; }
                     var at = FindMenuButton(f);
 
-                    if (at.IsEmpty) { CloseTerritoryToasts(); Wait(1500); continue; }
+                    if (at.IsEmpty)
+                    {
+
+                        var dw = ReadDistrictWindow(f);
+                        if (dw != null) { CloseDistrict(dw); continue; }
+                        CloseTerritoryToasts(); Wait(1500); continue;
+                    }
 
                     if (slow) { Check(); NoteLateFrame(); Win.SlowClick(at.X, at.Y); Wait(1200 + (FrameLag() > 0 ? 800 : 0)); }
                     else Click(at.X, at.Y, 900);
@@ -70,13 +79,31 @@ namespace IdleMafiaBot
                     if (slow) PressSlow(stats.Text, stats.CenterX, stats.CenterY, 1200);
                     else Press(stats, 1200);
                 }
+
+                for (int look = 0; look < 2; look++)
+                {
+                    using (var f = Capture()) if (StatsTitle(f) != null || DropdownLines(f) == null) break;
+                    Wait(1000);
+                }
             }
             OcrLine title;
             using (var f = Capture()) title = StatsTitle(f);
+
+            for (int look = 0; look < 2 && title == null; look++)
+            {
+                Wait(1000);
+                using (var f = Capture()) title = StatsTitle(f);
+            }
             if (title == null)
             {
                 NoteFailure("the STATS panel didn't open");
-                Snapshot("stats not opened", 60);
+
+                bool toasts;
+                using (var f = Capture()) toasts = ToastsOver(f);
+                if (toasts) log("(The game's notifications kept coming over the ☰ - the STATS panel is read again in 30 minutes.)");
+                else Snapshot("stats not opened", 60);
+
+                using (var f = Capture()) CloseOpenMenu(f);
                 return s;
             }
             var seen = new HashSet<string>();
@@ -104,15 +131,27 @@ namespace IdleMafiaBot
                     var close = StatsClose(f, title);
 
                     if (close.IsEmpty && attempt < 2 && CloseTerritoryToasts()) { Wait(1200); continue; }
-                    if (close.IsEmpty) { Snapshot("stats no close mark", 60); break; }
+
+                    if (close.IsEmpty && attempt < 2 && CloseTerritoryToast(f)) { Wait(1200); continue; }
+
+                    if (close.IsEmpty && attempt < 2) { Wait(2000); continue; }
+
+                    if (close.IsEmpty) { if (!ToastsOver(f)) Snapshot("stats no close mark", 60); break; }
                     Click(close.X, close.Y, 900);
                 }
             }
             using (var f = Capture())
-                if (StatsTitle(f) != null) { NoteFailure("the STATS panel didn't close"); Snapshot("stats not closed", 60); }
+                if (StatsTitle(f) != null)
+                {
+                    NoteFailure("the STATS panel didn't close");
+                    if (ToastsOver(f)) log("(The game's notifications kept coming over the STATS panel's close mark.)");
+                    else Snapshot("stats not closed", 60);
+                }
             if (s.Found > 0) s.At = DateTime.UtcNow;
             return s;
         }
+
+        bool ToastsOver(Frame f) { string t; Rectangle b; return !TerritoryToastX(f, out t, out b, k => k.Length > 0).IsEmpty; }
 
         void CloseMenu(Frame f)
         {
@@ -120,6 +159,18 @@ namespace IdleMafiaBot
             double hs = v != null && v.Problem == null ? v.HeaderScale : Math.Max(0.6, f.Height / 1009.0);
             var at = FindMenuButton(f);
             if (!at.IsEmpty) Click(at.X, at.Y, 700);
+        }
+
+        internal static bool MenuOpen(Frame f) { return DropdownLines(f) != null; }
+
+        internal bool CloseOpenMenu(Frame f)
+        {
+            if (!MenuOpen(f)) return false;
+            var at = FindMenuButton(f);
+            if (at.IsEmpty) return false;
+            log("Closing the game's menu - it lay over the page");
+            Click(at.X, at.Y, 700);
+            return true;
         }
 
         static List<OcrLine> DropdownLines(Frame f)
@@ -136,19 +187,33 @@ namespace IdleMafiaBot
         {
             var lines = DropdownLines(f);
             if (lines == null) return null;
-            return lines.FirstOrDefault(l => Parse.Key(l.Text) == Parse.Key("STATS"))
+            var stats = lines.FirstOrDefault(l => Parse.Key(l.Text) == Parse.Key("STATS"))
                 ?? lines.FirstOrDefault(l => Parse.Key(l.Text).Contains(Parse.Key("STAT")));
+            if (stats != null) return stats;
+
+            int x0 = lines.Min(l => l.Box.X), x1 = lines.Max(l => l.Box.Right), h = lines.Max(l => l.Box.Height);
+            var col = Rectangle.Intersect(Rectangle.FromLTRB(x0 - 2 * h, Math.Max(0, lines.Min(l => l.Box.Y) - h), x1 + 2 * h, lines.Max(l => l.Box.Bottom) + 4 * h),
+                                          new Rectangle(0, 0, f.Width, f.Height));
+            for (int scale = 3; scale >= 2 && stats == null; scale--)
+                stats = Ocr.Read(f, col, scale, Prep.None).FirstOrDefault(l => Parse.Key(l.Text) == Parse.Key("STATS"));
+            return stats;
         }
 
-        static OcrLine StatsTitle(Frame f)
+        static readonly string[] PanelRows = { "COMBAT", "Jobs fully", "Operations completed", "Properties owned", "Property income", "Total cash banked", "Heists completed", "Heist assists", "Clean runs", "Upgrade attempts" };
+
+        internal static OcrLine StatsTitle(Frame f)
         {
             int scale = Math.Max(2, Math.Min(4, (int)Math.Ceiling(1000.0 / Math.Max(300, f.Height / 3))));
             var lines = Ocr.Read(f, new Rectangle(0, 0, f.Width, f.Height), scale, Prep.None);
 
             var upgrades = lines.Where(l => Parse.Has(l.Text, "YOUR UPGRADES")).ToList();
 
-            return lines.OrderByDescending(l => l.Box.Height).FirstOrDefault(l => Parse.Has(l.Text, "YOUR STATS")
+            var title = lines.OrderByDescending(l => l.Box.Height).FirstOrDefault(l => Parse.Has(l.Text, "YOUR STATS")
                                              && !upgrades.Any(u => Math.Abs(u.CenterY - l.CenterY) <= Math.Max(8, l.Box.Height) && u.Box.X > l.Box.Right));
+            if (title != null) return title;
+
+            return lines.OrderByDescending(l => l.Box.Height).FirstOrDefault(l => Regex.IsMatch(l.Text.Trim(), @"^YOUR\s*S[^\s]{0,4}$", RegexOptions.IgnoreCase)
+                                             && PanelRows.Count(r => lines.Any(x => x.Box.Y > l.Box.Bottom && x.Box.Height < l.Box.Height && x.Box.X >= l.Box.X - l.Box.Height && Parse.Has(x.Text, r))) >= 3);
         }
 
         internal Point FindMenuButton(Frame f)
@@ -176,7 +241,7 @@ namespace IdleMafiaBot
                     var c = f.Pixel(x, y);
                     bool grey = c.R >= 150 && c.G >= 150 && c.B >= 150
                         && Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B)) <= 40;
-                    bool gold = c.R >= 160 && c.G >= 120 && c.B <= 130 && c.R - c.B >= 70 && c.R >= c.G;
+                    bool gold = c.R >= 160 && c.G >= 120 && c.B <= 130 && c.R - c.B >= 70 && c.R >= c.G || EventOrange(c);
                     if (grey || gold) { if (++run > best) { best = run; bestAt = x; } }
                     else run = 0;
                 }
@@ -216,18 +281,20 @@ namespace IdleMafiaBot
                     var c = f.Pixel(x, y);
                     all++;
                     bool grey = c.R >= 150 && c.G >= 150 && c.B >= 150 && Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B)) <= 40;
-                    bool gold = c.R >= 160 && c.G >= 120 && c.B <= 130 && c.R - c.B >= 70 && c.R >= c.G;
+                    bool gold = c.R >= 160 && c.G >= 120 && c.B <= 130 && c.R - c.B >= 70 && c.R >= c.G || EventOrange(c);
                     if (!grey && !gold) dark++;
                 }
             return all > 0 && dark * 4 >= all * 3;
         }
 
-        static Point StatsClose(Frame f, OcrLine title)
+        internal static Point StatsClose(Frame f, OcrLine title)
         {
             int th = Math.Max(8, title.Box.Height);
             int x0 = title.Box.Right + 2 * th, y0 = Math.Max(0, title.Box.Y - th), y1 = Math.Min(f.Height, title.Box.Bottom + th);
 
-            Func<Color, bool> light = c => c.R >= 130 && c.G >= 130 && c.B >= 130 && Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B)) <= 30;
+            if (Bridge.On) { y0 = Math.Max(0, title.CenterY - th * 4 / 5); y1 = Math.Min(f.Height, title.CenterY + th * 4 / 5); }
+
+            Func<Color, bool> light = c => c.R >= 130 && c.G >= 130 && c.B >= 130 && Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B)) <= 34;
             int minX = -1, maxX = -1;
             for (int x = Math.Max(x0, f.Width / 2); x < f.Width; x++)
             {

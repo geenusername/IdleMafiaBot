@@ -46,7 +46,8 @@ namespace IdleMafiaBot
         public static int BestRoll(CrewRoll r) { return r == CrewRoll.Elite ? 7 : 6; }
 
         static readonly Regex HireRx = new Regex(@"^\s*(STREET|PROFESSIONAL|ELITE)\s*\$\s?([0-9OoIlS]{1,3}(?:[,.][0-9OoIlS]{1,3})*\s*[KMBT]?)\s*$", RegexOptions.IgnoreCase);
-        static readonly Regex UnlockRx = new Regex(@"^\s*UN[LI1]OCK\s*S[LI1]OT\s*\$\s?([0-9OoIlS]{1,3}(?:[,.][0-9OoIlS]{1,3})*\s*[KMBT]?)\s*$", RegexOptions.IgnoreCase);
+
+        static readonly Regex UnlockRx = new Regex(@"^\s*UN[LI1]OCK\s*S[LI1]OT\s*(?:[LI1]V[\s.:]*[0-9OoIlS]{1,4}\s*)?\$\s?([0-9OoIlS]{1,3}(?:[,.][0-9OoIlS]{1,3})*\s*[KMBT]?)\s*$", RegexOptions.IgnoreCase);
 
         internal static readonly Regex HenchmenRx = new Regex(@"([0-9]{1,3}?)\s*[O0]F\s*([0-9]{1,3})\s*HENCHMEN", RegexOptions.IgnoreCase);
 
@@ -80,11 +81,27 @@ namespace IdleMafiaBot
 
         static readonly Regex GluedRx = new Regex(@"^\s*((?:[""“”„″•'’-]\s*)?[A-Z][a-z]{2,}[a-z.'’]*[""”]?)(?:\s+\S{0,2}\s*\+\s*[0-9OoIlS].*|\s+\S{1,2})?$");
 
-        static readonly Regex TrainedRx = new Regex(@"(?:^|\s)\+\s?([1-9]|10)\s*$");
+        static readonly Regex TrainedRx = new Regex(@"(?:^|\s|(?<=[a-z]))\+\s?([1-9]|10)\s*$");
+
+        static readonly Regex TrainingToRx = new Regex(@"TRAINING\s*TO\s*LEVEL\s*(10|[1-9])\b", RegexOptions.IgnoreCase);
 
         internal static readonly Regex PowerInNameRx = new Regex(@"^(.*[A-Za-z.'’""”])\s+(?:[^\s+]{0,2}\s*)?\+\s*([0-9OoIlS]{1,5})\s*(A\s?[TI]\s?[TI]?\s?A\s?C\s?K|D\s?E\s?F\s?E\s?N\s?S\s?E)\b.*$", RegexOptions.IgnoreCase);
 
+        static readonly Regex LevelInNameRx = new Regex(@"^(.*[A-Za-z.'’""”])\s+\+\s?([1-9]|10)(?:\s+\S{1,2})?(\s+\S{0,2}\s*\+\s*[0-9OoIlS].*)?\s*$");
+
+        static readonly Regex PowerLeftRx = new Regex(@"^(.*[A-Za-z.'’""”])\s+\S{0,2}\s*\+\s*[0-9OoIlS]{2,5}\s*$");
+
+        internal static string LevelOffName(string name, ref int level)
+        {
+            var m = LevelInNameRx.Match(name ?? "");
+            if (!m.Success) return name;
+            if (level <= 0) level = int.Parse(m.Groups[2].Value);
+            return (m.Groups[1].Value + m.Groups[3].Value).Trim();
+        }
+
         static readonly Regex TrainLeftRx = new Regex(@"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\s*[lI1]eft\b", RegexOptions.IgnoreCase);
+
+        static readonly Regex HealRx = new Regex(@"^[0-9A-Z]{0,3}HEAI(NOW|SMIN)?$");
 
         static bool GoldText(Frame f, Rectangle box)
         {
@@ -120,6 +137,7 @@ namespace IdleMafiaBot
             public bool TrainGold;
             public bool Training;
             public int TrainLevel;
+            public int TrainingTo;
             public int TrainSecondsLeft = -1;
 
             public bool Stationed;
@@ -171,6 +189,10 @@ namespace IdleMafiaBot
             public bool Page;
             public bool TopInSight, FootInSight;
 
+            public OcrLine RecallAll;
+            public int RecallAllCount = -1;
+            public bool RecallAllGold;
+
             public bool AutoRolls;
             public List<CrewRow> Rolling = new List<CrewRow>();
 
@@ -205,12 +227,28 @@ namespace IdleMafiaBot
             return null;
         }
 
+        public static bool InOrder(List<CrewRow> crew, List<OwnStats> own, Func<CrewRow, bool> skip)
+        {
+            for (int i = crew.Count - 1; i >= 1; i--)
+                if (SortsAbove(crew[i], crew[i - 1], own) && (skip == null || !skip(crew[i]))) return false;
+            return true;
+        }
+
         public sealed class OwnStats
         {
             public string Name = "";
             public int Rarity = -1, Attack = -1, Defense = -1;
+            public int PrevAttack = -1, PrevDefense = -1;
             public int Sum { get { return Attack + Defense; } }
+
+            public bool Confirmed { get { return PrevAttack == Attack && PrevDefense == Defense; } }
             public override string ToString() { return "+" + Attack + "/+" + Defense; }
+        }
+
+        internal static bool OwnPlausible(int rarity, int v)
+        {
+            if (v > (int)Math.Ceiling(Settings.PerfectFor(rarity) * 1.1)) return false;
+            return v >= (rarity >= (int)Rarity.Secret ? 30 : rarity >= (int)Rarity.Epic ? 10 : 1);
         }
 
         public static OwnStats OwnOf(CrewRow row, List<OwnStats> own)
@@ -235,21 +273,35 @@ namespace IdleMafiaBot
         {
 
             if (own == null || row == null || row.Empty || row.Locked || row.Training || row.Stationed || row.Rarity < 0 || row.Attack < 0 || row.Defense < 0 || Parse.Key(row.Name).Length < 3) return;
-            own.RemoveAll(o => o.Rarity == row.Rarity && NamesAlike(o.Name, row.Name));
-            own.Add(new OwnStats { Name = row.Name, Rarity = row.Rarity, Attack = row.Attack, Defense = row.Defense });
+            if (!OwnPlausible(row.Rarity, row.Attack) || !OwnPlausible(row.Rarity, row.Defense)) return;
+            var old = own.Where(o => o.Rarity == row.Rarity && NamesAlike(o.Name, row.Name)).ToList();
+            own.RemoveAll(o => old.Contains(o));
+            var n = new OwnStats { Name = row.Name, Rarity = row.Rarity, Attack = row.Attack, Defense = row.Defense };
+            if (old.Count == 1) { n.PrevAttack = old[0].Attack; n.PrevDefense = old[0].Defense; }
+            own.Add(n);
         }
 
         public static CrewRow WeakestOwn(List<CrewRow> crew, List<OwnStats> own, int rarity, int min, out int unknown)
         {
-            unknown = 0;
+            int unconfirmed;
+            return WeakestOwn(crew, own, rarity, min, out unknown, out unconfirmed);
+        }
+
+        public static CrewRow WeakestOwn(List<CrewRow> crew, List<OwnStats> own, int rarity, int min, out int unknown, out int unconfirmed, Func<CrewRow, bool> can = null)
+        {
+            unknown = 0; unconfirmed = 0;
             CrewRow pick = null;
             int low = int.MaxValue;
-            foreach (var r in crew.Where(r => r.Rarity == rarity))
+            var mine = crew.Where(r => r.Rarity == rarity).ToList();
+            var of = mine.Select(r => OwnOf(r, own)).ToList();
+            for (int i = 0; i < mine.Count; i++)
             {
-                var o = OwnOf(r, own);
+                if (can != null && !can(mine[i])) continue;
+                var o = of[i];
                 if (o == null) { unknown++; continue; }
                 if (o.Attack >= min && o.Defense >= min) continue;
-                if (o.Sum < low) { pick = r; low = o.Sum; }
+                if (!o.Confirmed || of.Count(x => ReferenceEquals(x, o)) > 1) { unconfirmed++; continue; }
+                if (o.Sum < low) { pick = mine[i]; low = o.Sum; }
             }
             return pick;
         }
@@ -275,6 +327,22 @@ namespace IdleMafiaBot
                     return again;
             }
             return name;
+        }
+
+        static string NameStartAgain(Frame f, int s, List<OcrLine> pieces, OcrLine rarity, int h)
+        {
+            int left = rarity.Box.X - h, top = pieces.Min(l => l.Box.Y) - h / 2, right = pieces.Max(l => l.Box.Right) + h / 2;
+            var r = Rectangle.Intersect(Rectangle.FromLTRB(Math.Max(0, left), Math.Max(0, top), right, rarity.Box.Y), new Rectangle(0, 0, f.Width, f.Height));
+            if (r.Width < 10 || r.Height < 6) return null;
+            string seen = Parse.Key(string.Join(" ", pieces.Select(l => l.Text)));
+            foreach (var t in new[] { Tuple.Create(s + 1, Prep.None), Tuple.Create(s + 2, Prep.None), Tuple.Create(s + 1, Prep.WhiteText), Tuple.Create(s + 1, Prep.Contrast) })
+            {
+                var lines = Ocr.Read(f, r, t.Item1, t.Item2).OrderBy(l => l.Box.Y).ToList();
+                string again = TidyName(Regex.Replace(string.Join(" ", lines.Select(l => l.Text.Trim())), @"\s+", " "));
+                again = TrainedRx.Replace(again, "").Trim();
+                if (Parse.Key(again).Length > seen.Length && View.Distance(Parse.Key(again).Substring(Parse.Key(again).Length - seen.Length), seen) <= 2 && !PowerInNameRx.IsMatch(again)) return again;
+            }
+            return null;
         }
 
         internal static string TidyName(string n)
@@ -437,6 +505,8 @@ namespace IdleMafiaBot
             return View.Distance(x, y) <= Math.Max(minSlips, shorter / 6);
         }
 
+        static bool ColumnHeader(string text) { return Regex.IsMatch(Parse.Key(text), "^HENCHMAN(POWER)?(WEAPON)?$"); }
+
         static int RarityOf(string key)
         {
             for (int i = 0; i < RarityKeys.Length; i++) if (key == RarityKeys[i]) return i;
@@ -465,6 +535,21 @@ namespace IdleMafiaBot
                 all.Add(new OcrLine { Text = w.Text.Trim() + " " + price.Text.Trim(), Box = box });
             }
             return all;
+        }
+
+        static int HiresEnd(List<CrewRow> anchors, CrewRow row, Rectangle area)
+        {
+            int i = anchors.IndexOf(row);
+            if (i < 0 || i + 1 >= anchors.Count) return area.Bottom;
+            var next = anchors[i + 1];
+            int h = Math.Max(8, next.Anchor.Box.Height);
+            return next.Anchor.Box.Y - (next.Empty || next.Locked ? h / 2 : 5 * h / 2);
+        }
+
+        internal static double HirePointBack(double price, double cheaper)
+        {
+            double want = cheaper * 1000;
+            return want > 0 && Math.Abs(price - 10 * want) <= want * 0.01 ? want : price;
         }
 
         internal static double EliteB8(string digits, double professional, double street)
@@ -510,8 +595,23 @@ namespace IdleMafiaBot
                 if (k.Contains("AUTOEQUIPBEST")) page.Page = true;
                 if (k == "CREWIEADER") page.TopInSight = true;
                 if (k.StartsWith("RECAIIAII") || k.Contains("HENCHMENSTATIONED") || k.Contains("STATIONEDHENCHMEN") || k.Contains("NOHENCHMEN")) page.FootInSight = true;
+                if (k.StartsWith("RECAIIAII") && l.CenterX > area.X + area.Width / 2)
+                {
+                    page.RecallAll = l;
+                    var n = Regex.Match(l.Text, @"\(\s*([0-9OoIl]+)\s*\)");
+                    int c;
+                    if (n.Success && int.TryParse(Parse.Digits(n.Groups[1].Value), out c)) page.RecallAllCount = c;
+                    page.RecallAllGold = GoldText(f, l.Box);
+                }
+                if (k.Contains("NOHENCHMENSTATIONED") && page.RecallAllCount < 0) page.RecallAllCount = 0;
 
                 if (k.Contains("STOPAIIAUTOROII") || k.Contains("AIIAUTOROIIS")) page.AutoRolls = true;
+            }
+
+            if (!page.Page)
+            {
+                var title = lines.FirstOrDefault(l => { string k = Parse.Key(l.Text); return k.StartsWith("CREW") && k.Length <= 5 && l.Box.Y < area.Y + area.Height / 6; });
+                if (title != null && lines.Any(l => Parse.Key(l.Text) == "HENCHMEN" && l.Box.Y > title.Box.Bottom && l.Box.Y < title.Box.Bottom + 5 * title.Box.Height)) page.Page = true;
             }
 
             if (lines.Any(l => { string k = Parse.Key(l.Text); return k == "CIOSE" || k.Contains("INCREASEYOURIUCK"); })) page.Page = false;
@@ -520,7 +620,7 @@ namespace IdleMafiaBot
             if (!page.Page) return page;
             var anchors = new List<CrewRow>();
 
-            var columns = lines.FirstOrDefault(l => Parse.Key(l.Text) == "HENCHMAN");
+            var columns = lines.FirstOrDefault(l => ColumnHeader(l.Text));
             var weaponHead = columns == null ? null : lines.FirstOrDefault(l => Parse.Key(l.Text) == "WEAPON" && l.Box.X > columns.Box.Right
                                                                                 && Math.Abs(l.CenterY - columns.CenterY) <= Math.Max(8, columns.Box.Height));
 
@@ -532,7 +632,7 @@ namespace IdleMafiaBot
                        || lines.Any(u => u != l && Regex.IsMatch(Parse.Key(u.Text), "^(WEAPON|ARMOR|VEHICIE)$") && u.Box.Y >= l.Box.Bottom - 3
                                          && u.Box.Y <= l.Box.Bottom + gh && Math.Abs(u.Box.X - l.Box.X) <= gh)
                        || lines.Any(u => u != l && Math.Abs(u.CenterY - l.CenterY) <= gh / 2 && Math.Abs(u.Box.X - l.Box.X) > 4 * gh
-                                         && rarityWord(Parse.Key(u.Text)));
+                                         && !(weaponHead != null && u.Box.Right > weaponHead.Box.X) && rarityWord(Parse.Key(u.Text)));
             };
             foreach (var l in lines)
             {
@@ -553,7 +653,7 @@ namespace IdleMafiaBot
             anchors = anchors.OrderBy(a => a.Anchor.CenterY).ToList();
             if (anchors.Any(a => a.Locked)) page.FootInSight = true;
 
-            var header = lines.FirstOrDefault(l => Parse.Key(l.Text) == "HENCHMAN" && l.CenterX < area.X + area.Width * 0.45);
+            var header = lines.FirstOrDefault(l => ColumnHeader(l.Text) && l.CenterX < area.X + area.Width * 0.45);
             for (int i = 0; i < anchors.Count; i++)
             {
                 var row = anchors[i];
@@ -568,7 +668,7 @@ namespace IdleMafiaBot
             if (slots.Count > 0)
             {
                 int m = 2 * Math.Max(8, slots.Max(r => r.Anchor.Box.Height));
-                var band = Rectangle.Intersect(Rectangle.FromLTRB(area.Left, slots.Min(r => r.Top) - m, area.Right, slots.Max(r => r.Bottom) + m), area);
+                var band = Rectangle.Intersect(Rectangle.FromLTRB(area.Left, slots.Min(r => r.Top) - m, area.Right, slots.Max(r => r.Empty ? Math.Max(r.Bottom, HiresEnd(anchors, r, area)) : r.Bottom) + m), area);
                 if (band.Width > 0 && band.Height > 0) dark = Ocr.Read(f, band, s, Prep.DarkText);
             }
             for (int i = 0; i < anchors.Count; i++)
@@ -580,7 +680,9 @@ namespace IdleMafiaBot
                 if (row.Empty)
                 {
                     var eliteB8 = new List<Tuple<OcrLine, string>>();
-                    foreach (var l in HireJoined(dark.Concat(lines).Where(inBand).ToList()))
+
+                    int hiresEnd = HiresEnd(anchors, row, area);
+                    foreach (var l in HireJoined(dark.Concat(lines).Where(l => l.CenterY >= a.CenterY - h && l.CenterY < hiresEnd).ToList()))
                     {
                         var m = HireRx.Match(l.Text);
                         if (!m.Success) continue;
@@ -591,6 +693,8 @@ namespace IdleMafiaBot
                         if (!Parse.Money("$" + m.Groups[2].Value, out price) || price < 1000) { if (t == 2) eliteB8.Add(Tuple.Create(l, m.Groups[2].Value)); continue; }
                         row.Hire[t] = l; row.HirePrice[t] = price; row.HireGold[t] = GoldFace(f, l.Box);
                     }
+
+                    for (int t = 1; t < 3; t++) if (row.Hire[t] != null && row.Hire[t - 1] != null) row.HirePrice[t] = HirePointBack(row.HirePrice[t], row.HirePrice[t - 1]);
 
                     if (row.Hire[2] == null)
                         foreach (var e in eliteB8)
@@ -620,13 +724,35 @@ namespace IdleMafiaBot
                         row.Unlock = l; row.UnlockPrice = price; row.UnlockGold = GoldFace(f, l.Box);
                         break;
                     }
+
+                    if (row.Unlock == null)
+                        foreach (var l in unlock ? lines.Concat(dark).Where(inBand) : Enumerable.Empty<OcrLine>())
+                        {
+                            var m = Regex.Match(l.Text, @"^\s*UN[LI1]OCK\s*S[LI1]OT\s*5([0-9]{0,2}(?:[.,][0-9]{1,2})?\s*[KMBT])\s*$", RegexOptions.IgnoreCase);
+                            double price;
+                            if (!m.Success || !Regex.IsMatch(m.Groups[1].Value, "[0-9]") || !GoldFace(f, l.Box)
+                                || !Parse.Money("$1" + m.Groups[1].Value.Replace(" ", ""), out price) || price < 1000) continue;
+                            row.Unlock = new OcrLine { Text = "UNLOCK SLOT $1" + m.Groups[1].Value.Replace(" ", ""), Box = l.Box };
+                            row.UnlockPrice = price; row.UnlockGold = true;
+                            break;
+                        }
                 }
                 else
                 {
 
                     var nameLines = lines.Where(l => l != a && l.Box.Bottom <= a.Box.Y + 3 && l.Box.Y >= a.Box.Y - 4 * h && Math.Abs(l.Box.X - a.Box.X) <= 2 * h
-                                                     && Regex.IsMatch(l.Text, "[A-Za-z]{2}") && !Regex.IsMatch(Parse.Key(l.Text), "^(YOU|CREWIEADER|WITHYOU|HENCHMAN|POWER|TRAINING)$"))
+                                                     && Regex.IsMatch(l.Text, "[A-Za-z]{2}") && !Regex.IsMatch(Parse.Key(l.Text), "^(YOU|CREWIEADER|WITHYOU|HENCHMAN(POWER)?|POWER|TRAINING)$"))
                                          .OrderBy(l => l.Box.Y).ToList();
+
+                    string lostStart = null;
+                    if (nameLines.Count == 0)
+                    {
+                        var piece = lines.Where(l => l != a && l.Box.Bottom <= a.Box.Y + 3 && l.Box.Y >= a.Box.Y - 4 * h && l.Box.X > a.Box.X + 2 * h && l.Box.X < a.Box.X + 8 * h
+                                                     && Regex.IsMatch(l.Text, "[A-Za-z]{3}") && !PowerOnly(l.Text) && !StatWord(l.Text)
+                                                     && !Regex.IsMatch(Parse.Key(l.Text), "^(YOU|CREWIEADER|WITHYOU|HENCHMAN(POWER)?|POWER|TRAINING)$"))
+                                          .OrderBy(l => l.Box.Y).ToList();
+                        if (piece.Count > 0) { nameLines = piece; lostStart = NameStartAgain(f, s, piece, a, h); }
+                    }
                     var name = new List<string>();
                     foreach (var nl in nameLines)
                     {
@@ -647,13 +773,14 @@ namespace IdleMafiaBot
                         }
                         name.Add(text);
                     }
-                    row.Name = TidyName(Regex.Replace(string.Join(" ", name), @"\s+", " "));
+                    row.Name = lostStart ?? TidyName(Regex.Replace(string.Join(" ", name), @"\s+", " "));
                     if (nameLines.Count > 0 && CutName(row.Name)) row.Name = NameAgain(f, s, nameLines, a, h, row.Name);
 
                     var level = lines.Where(l => l != a && l.Box.Bottom <= a.Box.Y + 3 && l.Box.Y >= a.Box.Y - 4 * h && Math.Abs(l.Box.X - a.Box.X) <= 2 * h)
                                      .Select(l => TrainedRx.Match(l.Text)).FirstOrDefault(m => m.Success);
                     if (level != null) row.TrainLevel = int.Parse(level.Groups[1].Value);
                     row.Name = TrainedRx.Replace(row.Name, "").Trim();
+                    row.Name = LevelOffName(row.Name, ref row.TrainLevel);
 
                     if (header != null && a.Box.Y > header.CenterY && a.Box.Y - header.Box.Bottom < 3.5 * h) { row.Cut = true; row.Name = ""; }
 
@@ -672,6 +799,7 @@ namespace IdleMafiaBot
                         }
                         row.Name = Regex.Replace(inName.Groups[1].Value.Trim(), @"\s+[A-Z@©•]$", "");
                     }
+                    else if (PowerLeftRx.IsMatch(row.Name)) row.Name = PowerLeftRx.Match(row.Name).Groups[1].Value.Trim();
                     if (row.Attack < 0 && row.Defense >= 0) row.Attack = AttackAboveDefense(f, s, near);
 
                     if (!row.Cut && (row.Attack < 0 || row.Defense < 0))
@@ -718,6 +846,8 @@ namespace IdleMafiaBot
                     {
                         string k = Parse.Key(l.Text);
                         if ((k == "TRAINING" && l.CenterX < area.X + area.Width * 0.45) || k.StartsWith("TRAININGTO")) row.Training = true;
+                        var to = TrainingToRx.Match(l.Text);
+                        if (to.Success) row.TrainingTo = int.Parse(to.Groups[1].Value);
                         if ((k == "ONDUTY" && l.CenterX < area.X + area.Width * 0.45) || k.StartsWith("STATIONEDAT")) row.Stationed = true;
 
                         if ((k.StartsWith("RECAIIING") || k.StartsWith("RECALLING")) && l.CenterX < area.X + area.Width * 0.45) row.Stationed = true;
@@ -734,9 +864,12 @@ namespace IdleMafiaBot
                         if (k.StartsWith("STATIONEDAT")) row.StationedAt = Regex.Replace(l.Text, @"^.*?STATIONED\s*AT\s*", "", RegexOptions.IgnoreCase).Trim();
                         if (k == "RECAII" && l.CenterX > area.X + area.Width / 2) row.Recall = l;
                         if (k.StartsWith("RECOVERING")) row.Recovering = true;
-                        if (k.StartsWith("HEAI") && l.CenterX > area.X + area.Width / 2 && row.Heal == null)
+
+                        bool heal = HealRx.IsMatch(k) && l.CenterX > area.X + area.Width / 2;
+                        if (heal) row.Recovering = true;
+                        if ((k.StartsWith("HEAI") || heal) && l.CenterX > area.X + area.Width / 2 && row.Heal == null)
                         {
-                            row.Heal = l;
+                            row.Heal = k.StartsWith("HEAI") ? l : new OcrLine { Text = Regex.Replace(l.Text, @"^.{0,4}?(?=HEA[LI1])", "", RegexOptions.IgnoreCase), Box = l.Box };
 
                             int right = lines.Where(c => Math.Abs(c.CenterY - l.CenterY) < h && c.Box.X >= l.Box.X && c.Box.X - l.Box.Right < 3 * h
                                                          && (Parse.Key(c.Text).StartsWith("HEAI") || Parse.Key(c.Text) == "NOW" || Parse.Has(c.Text, "MIN")))
@@ -780,7 +913,7 @@ namespace IdleMafiaBot
                 {
                     var c = f.Pixel(x, y);
 
-                    if (c.R < 140 || c.R - c.G < 70 || c.R - c.B < 80 || c.G > 120 || c.B > 110 || c.B > c.G + 10) continue;
+                    if (c.R < 140 || c.R - c.G < 70 || c.R - c.B < 80 || c.G > 120 || c.B > 110 || c.B > c.G + 10 || EventOrange(c)) continue;
                     l = Math.Min(l, x); r = Math.Max(r, x); t = Math.Min(t, y); b = Math.Max(b, y); n++;
                 }
             if (r < 0) return null;
@@ -799,7 +932,7 @@ namespace IdleMafiaBot
                 {
                     if (x < 0 || y < 0 || x >= f.Width || y >= f.Height) continue;
                     var c = f.Pixel(x, y); n++;
-                    if (c.R >= 150 && c.R - c.G >= 70 && c.R - c.B >= 70) red++;
+                    if (c.R >= 150 && c.R - c.G >= 70 && c.R - c.B >= 70 && !EventOrange(c)) red++;
                 }
             return n > 0 && red * 10 >= n * 8;
         }
@@ -809,7 +942,7 @@ namespace IdleMafiaBot
 
             if (lines.Any(l => { string k = Parse.Key(l.Text); return k.StartsWith("DISMISS") && k.EndsWith("HENCHMAN") || k.Contains("AREYOUSURE"); })) return;
 
-            var buttons = lines.Where(l => { string k = Parse.Key(l.Text); return (k == "DISMISS" || k == "CONFIRM" || k == "CONFIRMDISMISS" || k == "STOP" || k == "TRAIN") && l.CenterX > area.X + area.Width * 0.75; }).ToList();
+            var buttons = lines.Where(l => { string k = Parse.Key(l.Text); return (k == "DISMISS" || k == "CONFIRM" || k == "CONFIRMDISMISS" || k == "STOP" || k == "TRAIN" || k == "MAXED") && l.CenterX > area.X + area.Width * 0.75; }).ToList();
             foreach (var d in buttons)
             {
                 int h = Math.Max(8, d.Box.Height);
@@ -831,7 +964,11 @@ namespace IdleMafiaBot
             }
         }
 
-        static int LookWaitMs(int look) { return look == 0 ? 250 : look < 3 ? 350 : 500; }
+        static int LookWaitMs(int look) { return Program.Reroller ? (look == 0 ? 120 : look < 3 ? 180 : 500 + 100 * (look - 3)) : look == 0 ? 250 : look < 3 ? 350 : 500; }
+
+        int hireReadAt = int.MinValue;
+        DateTime hireReadTime = DateTime.MinValue;
+        CrewRow hireRead;
 
         static bool StatWord(string t) { return Regex.IsMatch(Parse.Key(t ?? ""), "A[TI][TI]ACK|DEFENSE"); }
 
@@ -898,7 +1035,7 @@ namespace IdleMafiaBot
         }
 
         static bool IsArrowGlyph(Color c) { return c.R >= 165 && c.R <= 225 && Math.Abs(c.R - c.G) <= 8 && Math.Abs(c.G - c.B) <= 8; }
-        static bool IsArrowFace(Color c) { return Math.Abs(c.R - 38) <= 7 && Math.Abs(c.G - 38) <= 7 && Math.Abs(c.B - 40) <= 7; }
+        static bool IsArrowFace(Color c) { return Math.Abs(c.R - 38) <= 7 && Math.Abs(c.G - 38) <= 7 && Math.Abs(c.B - 40) <= 7 || EventFace(c); }
 
         static void FindArrows(Frame f, Rectangle area, CrewRow row, int h)
         {
@@ -1055,9 +1192,14 @@ namespace IdleMafiaBot
             catch (Exception) { }
         }
 
+        public Bitmap CrewFailPicture;
+        public int CrewFailPage = -1;
+
         public List<CrewRow> ReadWholeCrew(out CrewPage last, int step = 4)
         {
             last = null;
+            if (CrewFailPicture != null) { CrewFailPicture.Dispose(); CrewFailPicture = null; }
+            CrewFailPage = -1;
             CrewCountSeen = -1;
             CrewRollsSeen = false;
             CrewRollingSeen = null;
@@ -1075,8 +1217,14 @@ namespace IdleMafiaBot
 
                     for (int again = 0; again < 2 && !last.Page; again++)
                     {
-                        Wait(700);
+
+                        if (again == 0) { if (CrewFailPicture != null) CrewFailPicture.Dispose(); CrewFailPicture = new Bitmap(f.Bitmap); CrewFailPage = page; }
                         f.Dispose();
+                        f = null;
+                        CloseRulingOverPage();
+
+                        CloseTerritoryToasts();
+                        Wait(700);
                         f = Capture();
                         last = ReadCrew(f);
                     }
@@ -1092,7 +1240,7 @@ namespace IdleMafiaBot
                         }
                     }
                 }
-                finally { f.Dispose(); }
+                finally { if (f != null) f.Dispose(); }
                 if (!last.Page) break;
                 if (last.Henchmen >= 0 && CrewCountSeen < 0) CrewCountSeen = last.Henchmen;
 
@@ -1166,16 +1314,85 @@ namespace IdleMafiaBot
 
         public int RecallFrom(string district)
         {
-            int recalled = 0;
+            int n = RecallAll();
+            if (n >= 0) return n;
             string want = Parse.Key(district);
+            return RecallWhere(r => View.Distance(Parse.Key(r.StationedAt), want) <= 2, "not a RECALL of a henchman stationed at " + district);
+        }
+
+        public int RecallEveryone()
+        {
+            int n = RecallAll();
+            return n >= 0 ? n : RecallWhere(r => true, "not a RECALL of a stationed henchman");
+        }
+
+        int RecallAll()
+        {
+            CrewPage page;
+            using (var f = Capture()) page = ReadCrew(f);
+            if (!page.Page) return -1;
+            if (page.RecallAllCount == 0) return 0;
+            if (page.RecallAll != null && page.RecallAllCount > 0 && page.RecallAllGold)
+            {
+                int n = page.RecallAllCount;
+                PressCrew(page.RecallAll, Parse.Key(page.RecallAll.Text).StartsWith("RECAIIAII") && page.RecallAllGold, "not the crew page's gold RECALL ALL");
+                bool confirmed = false;
+                for (int look = 0; look < 5; look++)
+                {
+                    Wait(900);
+                    OcrLine confirm;
+                    using (var f = Capture()) { confirm = confirmed ? null : RecallAllConfirm(f); page = ReadCrew(f); }
+                    if (confirm != null)
+                    {
+                        confirmed = true;
+                        Snapshot("crew recall all confirm", 0, true);
+                        PressCrew(confirm, RecallAllConfirmRx.IsMatch(confirm.Text), "not the RECALL ALL HENCHMEN window's RECALL N");
+                        continue;
+                    }
+                    if (page.Page && page.RecallAllCount == 0) return n;
+                }
+                Snapshot("crew recall all not confirmed", 60);
+            }
+            return -1;
+        }
+
+        static readonly Regex RecallAllConfirmRx = new Regex(@"^\s*RECA[LlI1|]{2}\s*([0-9]{1,3})\s*$", RegexOptions.IgnoreCase);
+
+        internal OcrLine RecallAllConfirm(Frame f)
+        {
+            var lines = Ocr.Read(f, PageArea(f), PageScale(f), Prep.None);
+            var title = lines.FirstOrDefault(l => Parse.Key(l.Text).Contains("RECAIIAIIHENCHMEN"));
+            if (title == null) return null;
+            var cancel = lines.FirstOrDefault(l => Parse.Key(l.Text) == "CANCEI" && l.CenterY > title.Box.Bottom);
+            if (cancel == null) return null;
+            int h = Math.Max(8, cancel.Box.Height);
+            return lines.FirstOrDefault(l =>
+            {
+                var m = RecallAllConfirmRx.Match(l.Text);
+                int n;
+                return m.Success && int.TryParse(m.Groups[1].Value, out n) && n > 0 && l.Box.Right < cancel.Box.X
+                       && Math.Abs(l.CenterY - cancel.CenterY) <= h && l.CenterY > title.Box.Bottom;
+            });
+        }
+
+        public int CrewAway()
+        {
+            CrewPage page;
+            if (FindCrewRow(r => r.Stationed, out page, true) != null) return 1;
+            return page != null && page.Page ? 0 : -1;
+        }
+
+        int RecallWhere(Func<CrewRow, bool> which, string notIt)
+        {
+            int recalled = 0;
 
             var pressed = new HashSet<string>();
             for (int i = 0; i < 40; i++)
             {
                 CrewPage page;
-                var row = FindCrewRow(r => r.Stationed && r.Recall != null && !pressed.Contains(r.Key) && View.Distance(Parse.Key(r.StationedAt), want) <= 2, out page, true);
+                var row = FindCrewRow(r => r.Stationed && r.Recall != null && !pressed.Contains(r.Key) && which(r), out page, true);
                 if (row == null) break;
-                PressCrew(row.Recall, Parse.Key(row.Recall.Text) == "RECAII", "not a RECALL of a henchman stationed at " + district);
+                PressCrew(row.Recall, Parse.Key(row.Recall.Text) == "RECAII", notIt);
                 pressed.Add(row.Key);
                 recalled++;
                 Wait(900);
@@ -1319,7 +1536,7 @@ namespace IdleMafiaBot
                 {
 
                     var got = ReadCrew(f).Rows.Where(r => !r.Empty && !r.Locked && r.Top <= y && r.Bottom > y).FirstOrDefault();
-                    if (got != null && got.Rarity >= 0) return got;
+                    if (got != null && got.Rarity >= 0) { hireRead = got; hireReadAt = Environment.TickCount; hireReadTime = DateTime.UtcNow; return got; }
 
                     if (look == 0) CheckForPurchasePrompt(Ocr.Read(f, PopupArea(f), PopupScale(f), Prep.None));
                 }
@@ -1380,9 +1597,46 @@ namespace IdleMafiaBot
             return name != null;
         }
 
+        static readonly Regex TrainStartedRx = new Regex(@"started\s*training\s*to", RegexOptions.IgnoreCase);
+        static readonly Regex TrainShortRx = new Regex(@"costs?\b.{0,24}\bin\s*cash", RegexOptions.IgnoreCase);
+
+        internal static string TrainToastText(Frame f)
+        {
+            var area = Rectangle.FromLTRB(f.Width * 60 / 100, 0, f.Width - 2, f.Height / 4);
+            int s = View.ScaleFor(f, 14, 14.0 * f.Height / 1009);
+            string all = "";
+            foreach (int z in new[] { s, s + 1 })
+            {
+                all = string.Join(" ", Ocr.Read(f, area, z, Prep.None).OrderBy(l => l.Box.Y).Select(l => l.Text.Trim()));
+                if (TrainToast(all) != 0) return all;
+            }
+            return all;
+        }
+
+        internal static int TrainToast(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return 0;
+            return TrainShortRx.IsMatch(text) ? -1 : TrainStartedRx.IsMatch(text) ? 1 : 0;
+        }
+
+        internal static bool TrainToastNames(string text, string name)
+        {
+            var m = TrainStartedRx.Match(text ?? "");
+            if (!m.Success) return false;
+            string said = Parse.Key(text.Substring(0, m.Index));
+            var words = Regex.Split(name ?? "", @"[^\p{L}]+").Select(w => Parse.Key(w)).Where(w => w.Length >= 4).ToList();
+            return words.Count > 0 && words.Count(w => said.Contains(w)) >= Math.Min(2, words.Count);
+        }
+
         public string TrainWhy;
 
         public bool TrainBusy;
+
+        public CrewRow EmptyRowWithHires()
+        {
+            var p = CrewListEnd(-1);
+            return p.Rows.Where(r => r.Empty && r.Hire.Any(b => b != null)).LastOrDefault();
+        }
 
         public CrewRow EmptyRowNear(int y)
         {
@@ -1415,7 +1669,9 @@ namespace IdleMafiaBot
         {
             var w = NameWords(window);
             var r = NameWords(row);
-            if (w.Count < 2 || r.Count < 2 || !WordSame(w[0], r[0]) || !WordSame(w[w.Count - 1], r[r.Count - 1], 4)) return false;
+
+            bool surnameLost = Regex.IsMatch((row ?? "").TrimEnd(), @"[""“”„″']$") && w.Count == r.Count + 1;
+            if (w.Count < 2 || r.Count < 2 || !WordSame(w[0], r[0]) || (!surnameLost && !WordSame(w[w.Count - 1], r[r.Count - 1], 4))) return false;
 
             int n = r.Count, m = w.Count;
             var cost = new int[n + 1, m + 1];
@@ -1465,6 +1721,9 @@ namespace IdleMafiaBot
 
             var quoted = Regex.Replace(s ?? "", @"^(\S+\s+)(?:II|Il|lI|ll|U)\s?(?=[A-Z][a-z])", "$1\"");
             if (quoted != (s ?? "")) yield return quoted;
+
+            var tail = Regex.Match(s ?? "", @"^(.*\s[A-Z][A-Za-z]*)\s+([a-z]{1,4})\s*$");
+            if (tail.Success) { yield return tail.Groups[1].Value + tail.Groups[2].Value; yield return tail.Groups[1].Value; }
         }
 
         static readonly Regex DismissQuestionRx = new Regex(@"^(.+?)\s+[iIl]s\s*an?\s+([A-Za-z\s]+?)\s+h\s*e\s*n\s*c\s*h\s*m\s*a\s*n\b", RegexOptions.IgnoreCase);
@@ -1563,6 +1822,8 @@ namespace IdleMafiaBot
             if (found == null || picked == null || !NamedLike(found, picked)) return null;
 
             if ((found.Attack < 0 || found.Defense < 0) && !WholeNameSame(found.Name, picked.Name)) return null;
+
+            if (Program.Reroller && ReferenceEquals(found, hireRead) && Environment.TickCount - hireReadAt < 3000 && Win.LastInput <= hireReadTime) return found;
             for (int look = 0; look < 2; look++)
             {
                 if (look > 0) Wait(300);
@@ -1636,27 +1897,35 @@ namespace IdleMafiaBot
                     lookMs += Environment.TickCount - at;
                 }
             }
+            DismissWindow question = null;
             if (confirm == null)
             {
 
-                DismissWindow win = null;
-                for (int look = 0; look < 3 && win == null; look++)
+                for (int look = 0; look < 3 && question == null && confirm == null; look++)
                 {
                     if (look > 0) Wait(300);
-                    using (var f = Capture()) win = ReadDismissWindow(f, picked.Name);
+                    using (var f = Capture())
+                    {
+                        question = ReadDismissWindow(f, picked.Name);
+
+                        if (question == null && k == "DISMISS") confirm = confirmOnSpot(f);
+                    }
                 }
-                if (win == null) return false;
-                bool ours = win.Rarity >= 0 && win.Rarity == picked.Rarity && win.Names(picked.Name);
+            }
+            if (confirm == null)
+            {
+                if (question == null) return false;
+                bool ours = question.Rarity >= 0 && question.Rarity == picked.Rarity && question.Names(picked.Name);
                 if (!sure || !ours)
                 {
                     if (!ours) Snapshot("crew dismiss question unreadable", 60);
-                    log("Crew: the game asked \"are you sure?\" about " + (win.Name.Length > 0 ? win.Name : "a henchman") + " - pressed CANCEL"
+                    log("Crew: the game asked \"are you sure?\" about " + (question.Name.Length > 0 ? question.Name : "a henchman") + " - pressed CANCEL"
                         + (ours ? "" : " (not the henchman the bot picked, " + picked.Name + ")"));
-                    PressCrew(win.Cancel, Parse.Key(win.Cancel.Text) == "CANCEI", "not the dismiss window's CANCEL");
+                    PressCrew(question.Cancel, Parse.Key(question.Cancel.Text) == "CANCEI", "not the dismiss window's CANCEL");
                     Wait(500);
                     return false;
                 }
-                PressCrew(win.Dismiss, sure && ours && DismissButton(Parse.Key(win.Dismiss.Text)), "not the dismiss window's DISMISS for the henchman picked");
+                PressCrew(question.Dismiss, sure && ours && DismissButton(Parse.Key(question.Dismiss.Text)), "not the dismiss window's DISMISS for the henchman picked");
 
                 for (int look = 0; look < 6; look++)
                 {
@@ -1725,7 +1994,19 @@ namespace IdleMafiaBot
             public OcrLine Train, Cancel;
             public string Words = "";
 
-            public bool Names(string rowName) { return WindowNames(Name, rowName) || FirstNameLost(Name, rowName); }
+            public bool Names(string rowName) { return WindowNames(Name, rowName) || FirstNameLost(Name, rowName) || TrainNameClose(Name, rowName); }
+        }
+
+        internal static bool TrainNameClose(string window, string row)
+        {
+            var w = NameWords(window);
+            var r = NameWords(row);
+            if (w.Count < 2 || r.Count < 2 || !WordSame(w[0], r[0])) return false;
+            string x = Parse.Key(window), y = Parse.Key(row);
+            int n = Math.Min(x.Length, y.Length);
+            if (n < 12) return false;
+            return View.Distance(x.Substring(0, n), y.Substring(0, n)) <= n / 5
+                   || (WordSame(w[w.Count - 1], r[r.Count - 1], 4) && View.Distance(x, y) <= n / 4);
         }
 
         internal static bool FirstNameLost(string window, string row)
@@ -1743,6 +2024,96 @@ namespace IdleMafiaBot
 
         static readonly Regex TrainTimeRx = new Regex(@"^\s*(?:([0-9]+)\s*h[a-z]*\s*)?(?:([0-9]+)\s*m[a-z]*)?\s*$", RegexOptions.IgnoreCase);
         static readonly Regex TrainLevelRx = new Regex(@"\+\s*([0-9]{1,2})");
+
+        internal static double ReadLonePrice(Frame f, Rectangle box)
+        {
+            box = Rectangle.Intersect(box, new Rectangle(0, 0, f.Width, f.Height));
+            if (box.Width < 8 || box.Height < 8) return -1;
+            int x0 = int.MaxValue, y0 = int.MaxValue, x1 = -1, y1 = -1;
+            Func<Color, bool> ink = c => { int hi = Math.Max(c.R, Math.Max(c.G, c.B)), lo = Math.Min(c.R, Math.Min(c.G, c.B)); return hi >= 110 && hi - lo >= 60; };
+            for (int y = box.Y; y < box.Bottom; y++)
+                for (int x = box.X; x < box.Right; x++)
+                    if (ink(f.Pixel(x, y))) { x0 = Math.Min(x0, x); x1 = Math.Max(x1, x); y0 = Math.Min(y0, y); y1 = Math.Max(y1, y); }
+            if (x1 < 0 || y1 - y0 < 5 || x1 - x0 < 8) return -1;
+
+            int cut = -1;
+            for (int x = x0 + 1; x <= x1 && cut < 0; x++)
+            {
+                bool any = false;
+                for (int y = y0; y <= y1 && !any; y++) any = ink(f.Pixel(x, y));
+                if (!any) cut = x;
+            }
+            if (cut < 0 || cut - x0 > (y1 - y0 + 1) * 0.8) return -1;
+            while (cut <= x1 && !Enumerable.Range(y0, y1 - y0 + 1).Any(y => ink(f.Pixel(cut, y)))) cut++;
+            if (x1 - cut < 6) return -1;
+            var r = Rectangle.FromLTRB(cut - 1, y0 - 1, x1 + 2, y1 + 2);
+            int m = Math.Max(6, r.Height);
+            foreach (int copies in new[] { 3, 2 })
+            {
+                var bmp = new Bitmap(2 * m + copies * r.Width + (copies - 1) * m, r.Height + 2 * m, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(bmp)) g.Clear(Color.White);
+                for (int y = 0; y < r.Height; y++)
+                    for (int x = 0; x < r.Width; x++)
+                        if (ink(f.Pixel(r.X + x, r.Y + y)))
+                            for (int k = 0; k < copies; k++) bmp.SetPixel(m + k * (r.Width + m) + x, m + y, Color.Black);
+                using (var copy = new Frame(bmp))
+                    foreach (int zoom in new[] { 1, 2, 3 })
+                    {
+                        string text = Regex.Replace(Ocr.ReadText(copy, new Rectangle(0, 0, copy.Width, copy.Height), zoom, Prep.None), @"(?<![A-Za-z])[Il](?=[0-9.,]*\s?[KMBT]\b)", "1");
+
+                        text = Regex.Replace(text, @"(?<![A-Za-z0-9])S(?=[0-9.,]*\s?[KMBT]\b)", "5");
+                        var parts = Regex.Matches(text, @"(?<![0-9.,])[0-9]{1,3}(?:[.,][0-9]{1,2})?\s?[KMBT]\b")
+                                         .Cast<Match>().Select(x => "$" + Regex.Replace(x.Value, @"\s", "").Replace(',', '.')).ToList();
+                        double v;
+                        if (parts.Count == copies && parts.All(p => p == parts[0]) && Parse.Money(parts[0], out v) && v >= 1000) return v;
+                    }
+            }
+            return -1;
+        }
+
+        internal static double TrainMoney(string s)
+        {
+            double v;
+            s = s.Trim();
+            if (Parse.Money(s, out v) && v >= 1000) return v;
+            var e8 = Regex.Match(s, @"^\$\s?([0-9]{1,3}(?:[.,][0-9]{1,2})?)8$");
+            return e8.Success && Parse.Money("$" + e8.Groups[1].Value.Replace(',', '.') + "B", out v) && v >= 1e9 ? v : -1;
+        }
+
+        internal static double PriceUnderCost(Frame f, OcrLine cost)
+        {
+            Func<string, double> money = TrainMoney;
+            double price = -1;
+            int hc = Math.Max(8, cost.Box.Height);
+            var box = Rectangle.Intersect(new Rectangle(cost.CenterX - 6 * hc, cost.Box.Bottom + 1, 12 * hc, 5 * hc), new Rectangle(0, 0, f.Width, f.Height));
+            foreach (var tryRead in new[] { Tuple.Create(Prep.None, 1), Tuple.Create(Prep.Contrast, 1), Tuple.Create(Prep.Contrast, 2), Tuple.Create(Prep.None, 2) })
+            {
+                if (box.Width < 8 || box.Height < 8) break;
+                var v = Ocr.Read(f, box, tryRead.Item2, tryRead.Item1, true).Where(l => l.Text.Contains("$")).Select(l => money(l.Text)).FirstOrDefault(x => x > 0);
+                if (v > 0) { price = v; break; }
+            }
+
+            for (int div = 2; div <= 3 && price <= 0 && hc >= 10 && box.Width >= 8 * div && box.Height >= 8 * div; div++)
+                try
+                {
+                    var small = new Bitmap(box.Width / div, box.Height / div);
+                    using (var g = Graphics.FromImage(small))
+                    {
+                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                        g.DrawImage(f.Bitmap, new Rectangle(0, 0, small.Width, small.Height), box, GraphicsUnit.Pixel);
+                    }
+                    using (var sf = new Frame(small))
+                        foreach (int zoom in new[] { 1, 2 })
+                        {
+                            var v = Ocr.Read(sf, new Rectangle(0, 0, sf.Width, sf.Height), zoom, Prep.Contrast, true).Where(l => l.Text.Contains("$")).Select(l => money(l.Text)).FirstOrDefault(x => x > 0);
+                            if (v > 0) { price = v; break; }
+                        }
+                }
+                catch (Exception) { }
+
+            if (price <= 0) price = ReadLonePrice(f, box);
+            return price;
+        }
 
         public TrainWindow ReadTrainWindow(Frame f)
         {
@@ -1800,46 +2171,11 @@ namespace IdleMafiaBot
             Func<OcrLine, OcrLine> under = label => label == null ? null : inside.Where(l => l != label && l.Box.Y > label.Box.Bottom - 2 && l.Box.Y < label.Box.Bottom + 3 * h
                                                                                          && Math.Abs(l.CenterX - label.CenterX) < 2 * h).OrderBy(l => l.Box.Y).FirstOrDefault();
 
-            Func<string, double> money = s =>
-            {
-                double v;
-                s = s.Trim();
-                if (Parse.Money(s, out v) && v >= 1000) return v;
-                var e8 = Regex.Match(s, @"^\$\s?([0-9]{1,3}(?:[.,][0-9]{1,2})?)8$");
-                return e8.Success && Parse.Money("$" + e8.Groups[1].Value.Replace(',', '.') + "B", out v) && v >= 1e9 ? v : -1;
-            };
+            Func<string, double> money = TrainMoney;
             var p = under(cost);
             if (p != null) w.Price = money(p.Text);
 
-            if (w.Price <= 0 && cost != null)
-            {
-                int hc = Math.Max(8, cost.Box.Height);
-                var box = Rectangle.Intersect(new Rectangle(cost.CenterX - 6 * hc, cost.Box.Bottom + 1, 12 * hc, 5 * hc), new Rectangle(0, 0, f.Width, f.Height));
-                foreach (var tryRead in new[] { Tuple.Create(Prep.None, 1), Tuple.Create(Prep.Contrast, 1), Tuple.Create(Prep.Contrast, 2), Tuple.Create(Prep.None, 2) })
-                {
-                    if (box.Width < 8 || box.Height < 8) break;
-                    var v = Ocr.Read(f, box, tryRead.Item2, tryRead.Item1, true).Where(l => l.Text.Contains("$")).Select(l => money(l.Text)).FirstOrDefault(x => x > 0);
-                    if (v > 0) { w.Price = v; break; }
-                }
-
-                for (int div = 2; div <= 3 && w.Price <= 0 && hc >= 14 && box.Width >= 8 * div && box.Height >= 8 * div; div++)
-                    try
-                    {
-                        var small = new Bitmap(box.Width / div, box.Height / div);
-                        using (var g = Graphics.FromImage(small))
-                        {
-                            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                            g.DrawImage(f.Bitmap, new Rectangle(0, 0, small.Width, small.Height), box, GraphicsUnit.Pixel);
-                        }
-                        using (var sf = new Frame(small))
-                            foreach (int zoom in new[] { 1, 2 })
-                            {
-                                var v = Ocr.Read(sf, new Rectangle(0, 0, sf.Width, sf.Height), zoom, Prep.Contrast, true).Where(l => l.Text.Contains("$")).Select(l => money(l.Text)).FirstOrDefault(x => x > 0);
-                                if (v > 0) { w.Price = v; break; }
-                            }
-                    }
-                    catch (Exception) { }
-            }
+            if (w.Price <= 0 && cost != null) w.Price = PriceUnderCost(f, cost);
             var t = under(time);
             var tm = t != null ? TrainTimeRx.Match(t.Text) : Match.Empty;
             if (tm.Success && (tm.Groups[1].Success || tm.Groups[2].Success))
@@ -1871,7 +2207,7 @@ namespace IdleMafiaBot
             return w;
         }
 
-        public int TrainHenchman(CrewRow found, CrewRow picked, double cash, double keep, out TrainWindow offer)
+        public int TrainHenchman(CrewRow found, CrewRow picked, double cash, double keep, int upTo, out TrainWindow offer)
         {
             offer = null; TrainBusy = false;
             var row = RowToPress(found, picked);
@@ -1881,6 +2217,7 @@ namespace IdleMafiaBot
             if (TrainWhy != null) return -1;
             TrainWhy = "the training window didn't read";
             PressCrew(row.Train, Parse.Key(row.Train.Text) == "TRAIN" && row.TrainGold && !(row.Training && row.TrainSecondsLeft > 0), "not a row's gold TRAIN");
+            bool rulingShut = false;
             for (int look = 0; look < 5 && (offer == null || offer.Train == null); look++)
             {
                 Wait(look == 0 ? 500 : 300);
@@ -1888,6 +2225,8 @@ namespace IdleMafiaBot
                 {
                     CheckForPurchasePrompt(Ocr.Read(f, PopupArea(f), PopupScale(f), Prep.None));
                     offer = ReadTrainWindow(f);
+
+                    if ((offer == null || offer.Train == null) && !rulingShut && CloseRulingFamily(f)) { rulingShut = true; look--; }
                 }
             }
             if (offer == null || offer.Train == null)
@@ -1906,10 +2245,19 @@ namespace IdleMafiaBot
             }
             Snapshot("crew train window", 0, true);
             bool named = offer.Names(picked.Name);
+            int windowLevel = offer.ToLevel;
 
             if (named && offer.ToLevel < 1 && row.TrainLevel > 0 && row.TrainLevel < 10) offer.ToLevel = row.TrainLevel + 1;
             bool ours = named && (offer.ToLevel <= 0 || offer.ToLevel <= 10 && (row.TrainLevel <= 0 || offer.ToLevel == row.TrainLevel + 1));
             bool afford = offer.Price > 0 && offer.Price <= cash - Math.Max(0, keep);
+
+            if (ours && upTo < 10 && (windowLevel <= 0 || windowLevel > upTo || offer.ToLevel > upTo))
+            {
+                TrainWhy = picked.Name + "'s training window offers " + (windowLevel > 0 ? "+" + windowLevel : "a level that didn't read") + ", over Train up to +" + upTo + " - pressed CANCEL";
+                PressCrew(offer.Cancel, Parse.Key(offer.Cancel.Text) == "CANCEI", "not the training window's CANCEL");
+                Wait(500);
+                return -2;
+            }
             if (!ours || !afford)
             {
 
@@ -1927,13 +2275,19 @@ namespace IdleMafiaBot
                 return 0;
             }
             PressCrew(offer.Train, ours && afford && Parse.Key(offer.Train.Text) == "TRAIN", "not the training window's TRAIN for the henchman picked within the cash on hand");
-            for (int look = 0; look < 5; look++)
+
+            bool cashShort = false;
+            for (int look = 0; look < 5 && !cashShort; look++)
             {
                 Wait(look == 0 ? 600 : 400);
                 using (var f = Capture())
                 {
                     if (look == 0) CheckForPurchasePrompt(Ocr.Read(f, PopupArea(f), PopupScale(f), Prep.None));
                     if (ReadCrew(f).Rows.Any(r => r.Training && !r.Cut && r.Rarity == row.Rarity && WholeNameSame(r.Name, row.Name))) { Snapshot("crew training started", 0, true); return 1; }
+                    string said = TrainToastText(f);
+                    int answer = TrainToast(said);
+                    if (answer > 0 && TrainToastNames(said, picked.Name)) return 1;
+                    cashShort = answer < 0;
                 }
             }
 
@@ -1946,6 +2300,7 @@ namespace IdleMafiaBot
             }
 
             if (busy) { TrainWhy = "the game says the crew is being updated (\"try again shortly\")"; TrainBusy = true; return -1; }
+            if (cashShort) { TrainWhy = "the game says the cash on hand is short for it"; return 0; }
             TrainWhy = "the training wasn't seen starting after the window's TRAIN";
             Snapshot("crew training not started", 60);
             return -1;
@@ -1958,7 +2313,8 @@ namespace IdleMafiaBot
             box = Rectangle.Empty;
             const string key = "AUTOSORTCREW";
             var lines = SplitHeaderLine(f, CrewHeaderRead(f), key);
-            var button = lines.FirstOrDefault(l => Parse.Key(l.Text) == key);
+
+            var button = lines.FirstOrDefault(l => Parse.Key(l.Text) == key) ?? LostAuto(lines, "SORTCREW");
             if (button == null)
             {
                 why = lines.Any(l => Parse.Key(l.Text).Contains("AUTOSORT")) ? "its text ran together with other words" : "it wasn't found on the Crew page";
@@ -1966,7 +2322,7 @@ namespace IdleMafiaBot
             }
             var b = ButtonBox(f, button.Box);
             if (!HeaderFrameFits(f, b, button.Box)) { why = "its button's frame wasn't found around it"; return null; }
-            var other = lines.FirstOrDefault(l => l != button && b.Contains(l.CenterX, l.CenterY));
+            var other = lines.FirstOrDefault(l => l != button && !button.Box.Contains(l.Box) && b.Contains(l.CenterX, l.CenterY));
             if (other != null) { why = "\"" + other.Text + "\" is inside its frame too"; return null; }
             foreach (var u in lines.Where(l => l != button && HeaderKeys.Any(k => k != key && Parse.Key(l.Text).Contains(k))))
             {
@@ -1980,13 +2336,19 @@ namespace IdleMafiaBot
 
         public bool AutoSortCrew(out string why)
         {
-            OcrLine button;
-            Rectangle box;
-            using (var f = Capture())
+            OcrLine button = null;
+            Rectangle box = Rectangle.Empty;
+            why = null;
+
+            for (int look = 0; look < 2; look++)
             {
-                why = !ReadCrew(f).Page ? "not on the Crew page" : ReadDismissWindow(f) != null || ReadTrainWindow(f) != null ? "a window is open over the Crew page" : null;
-                if (why != null) return false;
-                button = FindAutoSort(f, out box, out why);
+                using (var f = Capture())
+                {
+                    why = !ReadCrew(f).Page ? "not on the Crew page" : ReadDismissWindow(f) != null || ReadTrainWindow(f) != null ? "a window is open over the Crew page" : null;
+                    if (why == null) button = FindAutoSort(f, out box, out why);
+                }
+
+                if (button != null || look > 0 || !(CloseRulingOverPage() | CloseTerritoryToasts())) break;
             }
             if (button == null) return false;
             Press(button.Text, box.X + box.Width / 2, box.Y + box.Height / 2, 800);

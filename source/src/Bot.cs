@@ -14,6 +14,8 @@ namespace IdleMafiaBot
         public int TakedownAttacks, StaminaGiven, Bought, Collected, Hired, Rerolls;
         public int BossesBeaten, Properties;
         public int HeistsStarted;
+        public int HeistsPaid, HeistsFailed;
+        public double Played;
         public double CrewCash;
         public double FightCash;
         public Counters Copy() { return (Counters)MemberwiseClone(); }
@@ -30,7 +32,9 @@ namespace IdleMafiaBot
             {
                 int eq = part.IndexOf('=');
                 if (eq <= 0) continue;
-                var f = typeof(Counters).GetField(part.Substring(0, eq).Trim());
+
+                string name = part.Substring(0, eq).Trim();
+                var f = typeof(Counters).GetFields().FirstOrDefault(x => x.Name == name);
                 double v;
                 if (f == null || !double.TryParse(part.Substring(eq + 1), NumberStyles.Float, CultureInfo.InvariantCulture, out v) || v < 0) continue;
                 if (f.FieldType == typeof(int)) f.SetValue(c, (int)Math.Min(int.MaxValue, v));
@@ -91,8 +95,15 @@ namespace IdleMafiaBot
         }
     }
 
-    sealed class Bot
+    sealed partial class Bot
     {
+
+#if ANDROID
+        const string Device = "the phone", Input = "the screen";
+#else
+        const string Device = "the PC", Input = "the mouse/keyboard";
+#endif
+
         public readonly Settings S;
         public readonly Counters Count = new Counters();
 
@@ -100,15 +111,26 @@ namespace IdleMafiaBot
 
         public readonly StatsCard Stats;
         public readonly RemoteControl Remote;
+        public readonly PhoneRemote Phone;
+
+        public readonly Leaderboard Board;
         public List<JobInfo> Catalog;
 
         public volatile List<JobInfo> CatalogView;
-        readonly string dir, catalogFile, logFile;
-        readonly object logLock = new object();
+        readonly string dir, logFile;
+        string catalogFile;
+        static readonly object logLock = new object();
         Game game;
         Thread thread;
         volatile bool stop;
         volatile bool scanRequested, checkRequested;
+
+        volatile bool finishing, keepRoll, stopAgain;
+        volatile int finishEnd;
+
+        bool Halted { get { return HaltedNow(stop, finishing && !stopAgain, Environment.TickCount, finishEnd); } }
+
+        internal static bool HaltedNow(bool stop, bool finishing, int now, int end) { return stop && !(finishing && end - now > 0); }
 
         public event Action<string> Logged;
         public event Action<string> StateChanged;
@@ -143,18 +165,33 @@ namespace IdleMafiaBot
             CatalogView = Catalog.Select(j => j.Copy()).ToList();
             level = s.LastLevel;
             crewUnequipped = s.CrewGearOff;
+            ownOpenBefore = s.CrewOpenBefore;
             if (s.ScreenFirst) RobloxWindow.ScreenFirst = true;
             Discord = new Discord(s, Log);
             HeaderRead += NoteTicks;
             Stats = new StatsCard(this, s, Log, SaveSettings);
             Remote = new RemoteControl(s, Log, SaveSettings, Stats);
+            Phone = new PhoneRemote(this, s, Log, SaveSettings, dir);
+            Board = new Leaderboard(this, s, Log, SaveSettings);
         }
 
         public bool Running { get { return thread != null && thread.IsAlive; } }
 
+        public volatile bool Retired;
+
+        public void Retire()
+        {
+            Retired = true;
+            Discord.Close();
+            Stats.End();
+            Remote.End();
+            Phone.End();
+            Board.End();
+        }
+
         public bool Once;
 
-        public void Start() { Begin(false); }
+        public void Start() { ProHeldBack = new List<string>(); if (Program.Reroller) StartRerollOnly(); else Begin(false); }
 
         public void RequestScan() { Begin(true); }
 
@@ -168,12 +205,458 @@ namespace IdleMafiaBot
             scanRequested = scan;
             checkRequested = check;
             stop = false;
+            finishing = keepRoll = stopAgain = false;
             thread = new Thread(Run) { IsBackground = true, Name = "bot" };
+#if !ANDROID
             thread.SetApartmentState(ApartmentState.MTA);
+#endif
             thread.Start();
         }
 
-        public void Stop() { stop = true; stopWhy = null; }
+        public void Stop() { Stop(false); }
+
+        public void Stop(bool keep)
+        {
+
+            if (keep) keepRoll = true;
+            if (stop) { stopAgain = true; finishing = false; }
+            stop = true; stopWhy = null;
+            List<Bot> others;
+            lock (partners) others = partners.ToList();
+            foreach (var p in others) p.Stop(keep);
+        }
+
+        public bool StopPressed { get { return stop; } }
+
+        public bool OwnRollRuns
+        {
+            get
+            {
+                var r = autoRun;
+                if (r != null && r.Running) return true;
+                List<Bot> others;
+                lock (partners) others = partners.ToList();
+                return others.Any(p => p.OwnRollRuns);
+            }
+        }
+
+        volatile Turns turns;
+        readonly List<Bot> partners = new List<Bot>();
+        Bot lead;
+        volatile string who;
+        DateTime idleUntil;
+
+        bool Rejoins { get { return S.Rejoin && turns == null; } }
+
+        bool Reconnects { get { rejoiner.InTurns = turns != null; return S.Rejoin; } }
+
+        static readonly TimeSpan TurnLength = TimeSpan.FromMinutes(3);
+        DateTime turnStarted = DateTime.MaxValue;
+
+        bool TurnUp(string task)
+        {
+            return turns != null && task != "bank" && DateTime.UtcNow - turnStarted >= TurnLength;
+        }
+
+        static readonly HashSet<string> Chores = new HashSet<string> { "properties", "safehouse upgrade", "gear", "read safehouse", "game stats",
+            "animals", "crew", "skill points", "family", "relist", "rerolls" };
+        static readonly TimeSpan ChoreGap = TimeSpan.FromMinutes(30);
+        DateTime choresHeld = DateTime.MinValue;
+
+        void HoldChores(List<string> due, DateTime now)
+        {
+            if (turns == null || now >= choresHeld) return;
+
+            bool rolling = autoRun != null && autoRun.Running;
+            due.RemoveAll(t => Chores.Contains(t) && !(t == "properties" && propRecheck) && !(t == "rerolls" && rolling));
+        }
+
+        void ChoresRan(List<string> due, List<string> left)
+        {
+            if (turns == null || !due.Any(Chores.Contains) || left.Any(Chores.Contains)) return;
+            choresHeld = DateTime.UtcNow + ChoreGap;
+        }
+
+        void SayTurnUp(List<string> left)
+        {
+            if (left.Count == 0) return;
+            Log("Turn: its " + TurnLength.TotalMinutes + " minutes are up - " + string.Join(", ", left) + " wait for " + S.Account + "'s next turn");
+        }
+
+        public bool InTurns { get { return turns != null; } }
+
+        public string PresenceLine()
+        {
+            if (!Running) return null;
+            var h = last;
+            int lv = h != null && h.Level > 0 ? h.Level : S.LastLevel;
+            var t = turns;
+            int n = t != null ? Math.Max(1, t.Count) : 1;
+            string line = lv > 0 ? "Level " + lv.ToString(CultureInfo.InvariantCulture) : "In the game";
+            if (n > 1) line += ", " + n + " accounts";
+            return line;
+        }
+
+        internal const int MaxFreePartners = 1;
+
+        public List<string> ProHeldBack = new List<string>();
+
+        internal static List<Instance> ProCap(List<Instance> others, out List<string> held, string first = "")
+        {
+            held = new List<string>();
+            if (License.Pro || others.Count <= MaxFreePartners) return others;
+
+            if (!string.IsNullOrEmpty(first)) others = others.OrderBy(i => Accounts.Same(i.Name, first) ? 0 : 1).ToList();
+            held = others.Skip(MaxFreePartners).Select(i => i.Name).ToList();
+            return others.Take(MaxFreePartners).ToList();
+        }
+
+        public void StartAll(List<Instance> others)
+        {
+            if (Running) return;
+            List<Bot> made;
+            lock (partners)
+            {
+                partners.Clear();
+                List<string> held;
+                foreach (var i in ProCap(others.Where(i => i.Name != null && i.Handle != pinned).ToList(), out held, S.PlaysWith)) partners.Add(Partner(i));
+                ProHeldBack = held;
+                made = partners.ToList();
+            }
+            if (ProHeldBack.Count > 0)
+                Log("Turns: " + string.Join(", ", ProHeldBack) + (ProHeldBack.Count == 1 ? " isn't" : " aren't") + " played - more than 2 accounts at once needs Pro");
+            if (made.Count == 0) { Start(); return; }
+            who = S.Account;
+            var t = new Turns(new[] { this }.Concat(made));
+            foreach (var p in made) p.turns = t;
+            turns = t;
+            Log("Playing " + (made.Count + 1) + " accounts in turns: " + string.Join(", ", new[] { S.Account }.Concat(made.Select(p => p.S.Account)))
+                + " - one round each, the fullest bars first. After a disconnect it presses Reconnect in that account's window, but never starts Roblox again.");
+            foreach (var p in made) p.Begin(false);
+            Begin(false);
+        }
+
+        public void StartAllWhenSeen()
+        {
+            new Thread(() =>
+            {
+
+                List<Instance> ready = null;
+                for (var until = DateTime.UtcNow.AddMinutes(2); !Running && DateTime.UtcNow < until; Thread.Sleep(1000))
+                {
+                    var seen = InstancesSeen;
+                    if (seen == null || seen.Count(i => i.Name != null) < 2 || !seen.Any(i => i.Name != null && i.Handle == pinned)) continue;
+                    ready = seen;
+                    if (seen.All(i => i.Name != null)) break;
+                }
+                if (Running) return;
+                if (ready != null) { StartAll(ready); return; }
+                Log("Turns: the other accounts' Roblox windows weren't read again - " + (S.Account.Length > 0 ? S.Account : "this account") + " plays alone");
+                Start();
+            }) { IsBackground = true, Name = "turns again" }.Start();
+        }
+
+        Bot Partner(Instance i)
+        {
+            string ini = Accounts.Ini(dir, i.Name);
+            bool copy = !File.Exists(ini) && S.Account.Length > 0;
+            var theirs = new Settings();
+            theirs.TakeAccountFields(copy ? Accounts.NewFrom(S) : Settings.Load(ini));
+            theirs.Account = i.Name;
+            var p = new Bot(theirs, dir) { lead = this, who = i.Name, pinned = i.Handle };
+            p.Discord.Pc = S;
+            p.accountIniAt = IniTime(ini);
+            p.FromLead();
+            p.UseAccountFiles();
+            p.Logged += line => { var h = Logged; if (h != null) h(line); };
+            if (copy)
+            {
+                p.Log("Account: " + i.Name + " is new here: it starts with " + S.Account + "'s settings and the game's job list.");
+                p.SaveSettings();
+            }
+            return p;
+        }
+
+        DateTime accountIniAt;
+
+        static DateTime IniTime(string ini)
+        {
+            try { return File.Exists(ini) ? File.GetLastWriteTimeUtc(ini) : DateTime.MinValue; }
+            catch (Exception) { return DateTime.MinValue; }
+        }
+
+        void SavedOwn() { if (lead != null) accountIniAt = IniTime(Accounts.Ini(dir, S.Account)); }
+
+        void FromLead()
+        {
+            var l = lead;
+            if (l == null) return;
+            string ini = Accounts.Ini(dir, S.Account), name = S.Account;
+            var at = IniTime(ini);
+            if (at != DateTime.MinValue && at != accountIniAt)
+            {
+                var theirs = Settings.Load(ini);
+                if (theirs.Unreadable == null)
+                {
+                    S.TakeAccountFields(theirs);
+                    S.Account = name;
+                    Log("Settings: " + name + "'s own settings were changed - they're used from this turn on");
+                }
+                accountIniAt = at;
+            }
+
+            bool screenFirst = S.ScreenFirst;
+            S.TakePcFields(l.S);
+            S.ScreenFirst |= screenFirst;
+            S.StatsLink = "";
+            S.RemoteControl = false;
+        }
+
+        void UseAccountFiles()
+        {
+            catalogFile = Accounts.Jobs(dir, S.Account);
+            catalogBuiltIn = !File.Exists(catalogFile);
+            Catalog = GameData.LoadCatalog(catalogFile);
+            CatalogView = Catalog.Select(j => j.Copy()).ToList();
+            level = S.LastLevel;
+        }
+
+        int BarsNeed()
+        {
+            var h = Instances.HeaderIn(pinned, S);
+            if (h == null || (h.Energy < 0 && h.Stamina < 0)) h = last;
+            return h == null ? 0 : FullestBar(h);
+        }
+
+        internal static int FullestBar(Header h)
+        {
+            int e = h.EnergyMax > 0 && h.Energy >= 0 ? h.Energy * 100 / h.EnergyMax : 0;
+            int s = h.StaminaMax > 0 && h.Stamina >= 0 ? h.Stamina * 100 / h.StaminaMax : 0;
+            return Math.Min(100, Math.Max(e, s));
+        }
+
+        void Turn()
+        {
+            var t = turns;
+            if (t == null) { Tick(); return; }
+            if (DateTime.UtcNow < idleUntil) { Sleep(500); return; }
+            if (WaitingInTurns()) return;
+            FromLead();
+            int need = BarsNeed();
+            double weight = Turns.Weight(S.Priority);
+            if (!t.Take(this, need, () => stop, 0, weight))
+            {
+
+                State("Another account is playing - " + (S.Account.Length > 0 ? S.Account : "this one") + " waits for its turn");
+                if (!t.Take(this, need, () => stop, 15000, weight)) return;
+            }
+            FromLead();
+            turnStarted = DateTime.UtcNow;
+            try
+            {
+
+                if (WaitingInTurns()) return;
+                if (game.Win.Find() && !game.Win.Minimized && !game.Win.IsForeground)
+                {
+                    State("Bringing " + S.Account + "'s Roblox window to the front for its turn");
+                    game.Win.Front();
+                    Sleep(400);
+                }
+                Tick();
+            }
+            finally { t.Pass(this); }
+        }
+
+        bool WaitingInTurns()
+        {
+            if (!S.WaitWhileBusy || !game.Win.UserActiveWithin(S.IdleSeconds * 1000)) return false;
+            State("Waiting until you stop using " + Input + " (several accounts in turns)");
+            Sleep(1500);
+            return true;
+        }
+
+        public event Action<List<Instance>> InstancesChanged;
+        public List<Instance> InstancesSeen { get; private set; }
+        volatile IntPtr pinned;
+
+        public IntPtr Pinned { get { return pinned; } }
+
+        public bool PlayOn(Instance which)
+        {
+            if (Running || which == null || which.Name == null) return false;
+            pinned = which.Handle;
+            var seen = InstancesSeen;
+            RobloxWindow.Taken = seen == null ? new IntPtr[0] : seen.Where(i => i.Handle != which.Handle).Select(i => i.Handle).ToArray();
+            lock (accountLock)
+            {
+                if (S.Account.Length == 0) Adopt(which.Name);
+                else if (!Accounts.Same(which.Name, S.Account) && !string.Equals(Profile.Key(which.Name), Profile.Key(S.Account), StringComparison.OrdinalIgnoreCase)) SwitchAccount(which.Name);
+            }
+
+            var kept = KeptHeader(which.Name);
+            if (kept != null)
+            {
+                last = kept;
+                var hr = HeaderRead;
+                if (hr != null) hr(kept);
+            }
+            lookNow.Set();
+            return true;
+        }
+
+        readonly Dictionary<IntPtr, DateTime> autoReadTried = new Dictionary<IntPtr, DateTime>();
+
+        void ReadUnreadByItself(RobloxWindow win)
+        {
+            var list = InstancesSeen;
+            if (Running || list == null || list.Count < 2 || win.UserActiveWithin(15000)) return;
+            var now = DateTime.UtcNow;
+            DateTime at;
+            var which = list.FirstOrDefault(i => i.Name == null && !i.Minimized && !i.Small && !(autoReadTried.TryGetValue(i.Handle, out at) && now - at < TimeSpan.FromMinutes(5)));
+            if (which == null) return;
+            autoReadTried[which.Handle] = now;
+            if (ReadWindow(which)) Log("Account: read " + which.Name + "'s Roblox window by itself (it was behind another)");
+        }
+
+        public bool ReadWindow(Instance which)
+        {
+            if (Running || which == null) return false;
+            if (which.Name != null) return true;
+            var g = new Game(msg => { }, () => false);
+            g.Win.Pinned = which.Handle;
+            g.Win.NoFallback = true;
+            Header head = null;
+            string why = null;
+            try
+            {
+                if (!g.Win.Find() || g.Win.Minimized || !g.Win.Front()) { Log("Account: couldn't bring that Roblox window to the front - is it minimized?"); return false; }
+
+                string before = null;
+                int alike = 0, closed = 0;
+                for (int tries = 0; tries < 6 && head == null; tries++)
+                {
+                    Thread.Sleep(tries == 0 ? 400 : 800);
+                    bool covered = false;
+                    using (var f = g.Win.Capture())
+                    {
+                        if (Instance.TooSmall(f.Width, f.Height))
+                        {
+                            why = "that window is " + f.Width + "x" + f.Height + ", too small to read - make it at least 800x600";
+                            break;
+                        }
+                        var v = g.ViewOf(f);
+                        if (v.Problem != null)
+                        {
+                            why = "the game's top bar or menu didn't show in it - a window of the game or Roblox's menu may lie over them";
+                            before = null; alike = 0;
+                            covered = true;
+                        }
+                        else
+                        {
+                            g.SeedMax(S.BarMax);
+                            var h = g.ReadHeader(f, v);
+                            string n = Instances.NameOf(h, dir);
+                            if (n == null)
+                            {
+                                why = h == null || string.IsNullOrWhiteSpace(h.Name) ? "no name read in its top bar" : "its top bar read \"" + h.Name.Trim() + "\", not a Roblox name";
+                                before = null; alike = 0;
+                            }
+                            else
+                            {
+                                alike = n == before ? alike + 1 : 1;
+                                before = n;
+                                if (Directory.Exists(Accounts.Folder(dir, n))) head = h;
+                                else if (alike >= 2)
+                                {
+                                    string again = g.NameAgain(f);
+                                    if (alike >= 3 || (again != null && Accounts.Alike(Accounts.Known(dir, Accounts.Tidy(again.Trim())), n))) head = h;
+                                    else why = "its name read \"" + n + "\"" + (again == null ? ", but not at another zoom" : ", but \"" + again.Trim() + "\" at another zoom");
+                                }
+                            }
+                        }
+                    }
+
+                    if (covered && closed < 3 && g.CloseTerritoryToasts())
+                    {
+                        closed++;
+                        tries--;
+                        g.ForgetView();
+                        Log("Account: closed the game's notification over that Roblox window's top bar");
+                    }
+                }
+            }
+            catch (Exception) { }
+            finally { g.Win.EndAct(true, false); }
+            if (head == null)
+            {
+                Log("Account: couldn't read the name in that Roblox window" + (why != null ? " (" + why + ")" : "") + " - is Idle Mafia Game open in it, with its top bar showing?");
+                return false;
+            }
+
+            string name = Accounts.Tidy(head.Name.Trim());
+
+            foreach (var i in (InstancesSeen ?? new List<Instance>()).Where(i => i.Handle == which.Handle).Concat(new[] { which }))
+            {
+                i.Name = name;
+                i.Head = head;
+            }
+            KeepProfile(name);
+            KeepHeader(head);
+            var changed = InstancesChanged;
+            if (changed != null && InstancesSeen != null) changed(InstancesSeen);
+            return true;
+        }
+
+        readonly Dictionary<string, Header> headers = new Dictionary<string, Header>(StringComparer.OrdinalIgnoreCase);
+        readonly AutoResetEvent lookNow = new AutoResetEvent(false);
+
+        void KeepHeader(Header h)
+        {
+            if (h == null || !Accounts.Plausible(h.Name)) return;
+            lock (headers) headers[Profile.Key(h.Name.Trim())] = h;
+        }
+
+        Header KeptHeader(string name)
+        {
+            Header h;
+            lock (headers) return headers.TryGetValue(Profile.Key(name.Trim()), out h) ? h : null;
+        }
+
+        void LookForInstances(Game reader)
+        {
+            var before = InstancesSeen;
+            var now = Instances.Read(before, S, dir);
+            if (Instances.SameWindows(before, now)) return;
+            InstancesSeen = now;
+            if (now.Count > 1)
+            {
+                foreach (var i in now.Where(i => i.Name != null)) { KeepProfile(i.Name); KeepHeader(i.Head); }
+
+                if (pinned == IntPtr.Zero || !now.Any(i => i.Handle == pinned))
+                {
+
+                    var own = Instances.Pick(now, S.Account, pinned != IntPtr.Zero);
+                    if (own == null || !PlayOn(own))
+                        if (pinned != IntPtr.Zero && !now.Any(i => i.Handle == pinned)) { pinned = IntPtr.Zero; RobloxWindow.Taken = new IntPtr[0]; }
+                }
+                else RobloxWindow.Taken = now.Where(i => i.Handle != pinned).Select(i => i.Handle).ToArray();
+            }
+            else { pinned = IntPtr.Zero; RobloxWindow.Taken = new IntPtr[0]; }
+            reader.Win.Pinned = pinned;
+            var h = InstancesChanged;
+            if (h != null) h(now);
+        }
+
+        void KeepProfile(string name)
+        {
+            if (Directory.Exists(Accounts.Folder(dir, name))) return;
+            try
+            {
+                Directory.CreateDirectory(Accounts.Folder(dir, name));
+                Log("Account: " + name + " is open in a Roblox window (accounts\\" + Profile.Key(name) + ")");
+            }
+            catch (Exception e) { Log("Couldn't make " + name + "'s folder: " + e.Message); }
+        }
 
         public void StartWatching()
         {
@@ -184,12 +667,15 @@ namespace IdleMafiaBot
                 var win = reader.Win;
                 win.ScreenOnly = true;
                 string seen = null;
-                while (true)
+                while (!Retired)
                 {
                     try
                     {
                         if (!Running)
                         {
+                            LookForInstances(reader);
+                            ReadUnreadByItself(win);
+                            win.Pinned = pinned;
 
                             string state = !win.Find() ? "not running" : win.Minimized ? "minimized"
                                          : RobloxWindow.ScreenFirst && !win.InSight() ? "covered" : null;
@@ -209,10 +695,11 @@ namespace IdleMafiaBot
                             }
                             if (h != null)
                             {
+                                KeepHeader(h);
 
                                 bool other = !string.IsNullOrWhiteSpace(h.Name) && OtherAccount(h.Name);
 
-                                if (h.Level > 0 && !other) { if (level > 0 && h.Level > level) levelledStopped = true; level = h.Level; S.LastLevel = level; }
+                                if (h.Level > 0 && !other && TakeLevel(h.Level)) { if (level > 0 && h.Level > level) levelledStopped = true; level = h.Level; S.LastLevel = level; }
                                 var before = last;
                                 last = h;
                                 var hr = HeaderRead;
@@ -225,9 +712,12 @@ namespace IdleMafiaBot
                     catch (Exception e)
                     {
 
-                        if (MemoryShort(e)) { SayMemory(); Thread.Sleep(60000); }
+                        bool memory;
+                        try { memory = MemoryShort(e); if (memory) SayMemory(); }
+                        catch (Exception) { memory = true; }
+                        if (memory) Thread.Sleep(60000);
                     }
-                    Thread.Sleep(Running ? 5000 : 3000);
+                    lookNow.WaitOne(Running ? 5000 : 3000);
                 }
             }) { IsBackground = true, Name = "watch" };
             watcher.Start();
@@ -235,7 +725,8 @@ namespace IdleMafiaBot
 
         public void Log(string msg)
         {
-            string line = DateTime.Now.ToString("HH:mm:ss") + "  " + msg, problem = null;
+            var w = who;
+            string line = DateTime.Now.ToString("HH:mm:ss") + "  " + (w != null ? "[" + w + "] " : "") + msg, problem = null;
             lock (logLock)
             {
 
@@ -255,6 +746,7 @@ namespace IdleMafiaBot
                 try { File.AppendAllText(logFile, DateTime.Now.ToString("yyyy-MM-dd ") + line + Environment.NewLine); }
                 catch (Exception e) { if (!logBroken) problem = DateTime.Now.ToString("HH:mm:ss") + "  Can't write the log file: " + e.Message; logBroken = true; }
             }
+            ShareShots.Note(line);
             var h = Logged;
             if (h != null) { h(line); if (problem != null) h(problem); }
         }
@@ -272,14 +764,30 @@ namespace IdleMafiaBot
         void Run()
         {
             Native.RealPixels();
-            game = new Game(Log, () => stop) { ProblemsDir = Path.Combine(dir, "problems"), CollectFights = CollectFights };
+            game = new Game(Log, () => Halted) { ProblemsDir = Path.Combine(dir, "problems"), CollectFights = CollectFights };
+            game.Win.Pinned = pinned;
+            game.Win.NoFallback = turns != null;
+            game.Tag = turns != null ? who : null;
+            idleUntil = DateTime.MinValue;
             game.SeedMax(S.BarMax);
             game.UserBack = () => acting && S.WaitWhileBusy && game.Win.UserInputSinceBot();
 
-            game.Saved = (reason, file) => Discord.Problem("picture " + reason, "⚠️ Problem: " + reason,
-                file != null ? "The bot carries on. The picture is in its problems folder too." : "The bot carries on. The picture is in its problems folder (not sent: another window was over Roblox).",
+            game.Saved = (reason, file) => Discord.Problem("picture " + reason, "⚠️ " + (reason.Length > 0 ? char.ToUpper(reason[0]) + reason.Substring(1) : "A problem"),
+                file != null ? "It carries on." : "It carries on. No picture, a window was over Roblox.",
                 file != null ? (Func<byte[]>)(() => Discord.JpgOf(file)) : null, true, 180);
+            game.BotCheckSeen = BotCheckOver;
+
+            ShareShots.On = () => S.ShareShots;
+            ShareShots.TaskNow = () => taskNow;
+            ShareShots.Log = Log;
+            ShareShots.Dir = game.ProblemsDir;
+            ShareShots.SettingsNow = () => S;
+            ShareShots.SystemNow = () => ProblemReport.ShareSystem(ProblemReport.RobloxWindowInfo(pinned));
+
+            ShopShare.On = () => S.ShareShots && !Program.Whale && !Program.Reroller;
+            ShopShare.Log = Log;
             game.Failed = TaskFailed;
+            game.ShipmentSeen = ShipmentPing;
             ShowStuck();
             DiscordStart();
             firstSeen.Clear();
@@ -288,21 +796,27 @@ namespace IdleMafiaBot
             DateTime now = DateTime.UtcNow;
             nextOps = nextBosses = nextPlaytime = nextContracts = nextCrates = nextHeists = nextFights = nextBank = nextPoints = nextJobs = nextLearn = nextGameStats = now;
             nextBosses = BossesDoneUntil(now);
+            ResetExpState();
             ResetMenuNumbers();
             fullClock.Reset();
             ResetFamily(now);
+            LoadDefence();
             nextEquip = nextShop = nextSafehouse = nextReroll = nextMarket = now;
 
             nextUpgrade = nextCrew = nextCrewSlot = now;
             if (levelledStopped) { levelledStopped = false; PropertiesLevelUp(); }
             propRecheck = true;
-            nextBriefcases = nextEvents = nextGlobalBoss = now; globalBossSaid = null; badgeSig = eventsSig = null; eventsOn.Clear(); briefcasesSaid = null;
+            nextBriefcases = nextEvents = nextGlobalBoss = nextKnock = now; ResetGlobalBoss(); badgeSig = eventsSig = null; eventsOn.Clear(); briefcasesSaid = null; ResetSafe();
             rerollCrew = null; rerollSaid = null;
             lastBank = DateTime.MinValue;
             learnedThisRun = false; foldDue = true;
             lastError = null;
             frontFails = 0;
             rejoiner = new Rejoiner();
+#if LINUX
+
+            rejoiner.Playing(now);
+#endif
             dialogSeen = null;
             dialogUp = disconnectHint = robloxUsed = false;
             robloxUsedAt = DateTime.MinValue;
@@ -313,21 +827,34 @@ namespace IdleMafiaBot
             string ocr = Ocr.Check();
             Log((scanRequested ? "Scanning the game screens" : checkRequested ? "Checking your game" : "Bot started") + " - version " + Program.Version
                 + (ocr == null ? ", reading text in " + Ocr.Language : ""));
+            bool play = !scanRequested && !checkRequested, needUser = false;
+            if (play && autoRun == null) RestoreRun();
             try
             {
                 if (ocr != null) { Log("Problem: " + ocr); Info("ocr", ocr); stopWhy = ocr; return; }
+
+                string held = play ? VersionGate() : null;
+                if (held != null) { Log("Problem: " + held); Info("version", held); return; }
                 while (!stop)
                 {
-                    try { Tick(); lastError = null; }
+                    try
+                    {
+                        if (play && DateTime.UtcNow >= nextVersionGate)
+                        {
+                            string old = VersionGate();
+                            if (old != null) { Log("Problem: " + old); Info("version", old); break; }
+                        }
+                        Turn(); lastError = null;
+                    }
                     catch (StopException) { break; }
-                    catch (NeedUserException e) { Log(e.Message); stop = true; stopWhy = e.Message; }
+                    catch (NeedUserException e) { Log(e.Message); stop = true; stopWhy = e.Message; needUser = true; }
                     catch (UserBusyException)
                     {
 
-                        if (!waitingForUser) Log(S.WaitWhileBusy ? "You started using the PC - stopped for now, waiting until you've been idle for " + S.IdleSeconds + " s"
+                        if (!waitingForUser) Log(S.WaitWhileBusy ? "You started using " + Device + " - stopped for now, waiting until you've been idle for " + S.IdleSeconds + " s"
                                                                  : "The mouse moved during a click - trying again in a moment");
                         waitingForUser = true;
-                        State("Waiting until you stop using the mouse/keyboard");
+                        State("Waiting until you stop using " + Input);
                         if (S.WaitWhileBusy) Sleep(S.IdleSeconds * 1000);
                         else
                         {
@@ -350,7 +877,7 @@ namespace IdleMafiaBot
                         repeats = e.Message == lastError ? repeats + 1 : 0;
                         lastError = e.Message;
                         if (repeats == 0) Log("Stopped this round: " + e.Message);
-                        State("Stopped this round: " + e.Message + " - looking again shortly");
+                        State("Stopped this round (" + e.Message + "), looking again shortly");
                         if (e.Message == Game.Disconnected) disconnectHint = true;
                         game.ForgetView();
                         Sleep(repeats > 2 ? 60000 : 10000);
@@ -368,24 +895,60 @@ namespace IdleMafiaBot
                         repeats = e.Message == lastError ? repeats + 1 : 0;
                         lastError = e.Message;
                         if (repeats % 20 == 0) Log("Problem: " + e.Message + (repeats > 0 ? " (again, " + (repeats + 1) + " times)" : ""));
+
+                        if (firstSeen.Add("loop error " + e.GetType().Name + " " + e.Message))
+                        {
+                            LogDetails(e.ToString());
+
+                            if (!memory) CrashReports.Record(e, "round", false);
+                        }
                         if (!memory) SnapshotOnce("error " + e.Message);
                         if (repeats == 3) Discord.Problem("error " + e.Message, "⚠️ The same problem keeps coming back", ProblemReport.NoUser(e.Message), Shot, true, 180);
                         if (memory) WaitForMemory(SayMemory());
                         else Sleep(repeats > 5 ? 15000 : 3000);
                     }
                 }
+
+                if (play && !needUser && !keepRoll) StopRollAtEnd();
             }
             finally
             {
                 RerollOnly = false;
                 FightOnly = false;
                 try { FoldTotals(); } catch (Exception) { }
-                Log("Bot stopped");
+                var t = turns;
+                if (t != null)
+                {
 
-                if (stopWhy != null) Discord.Problem("stopped", "\U0001F6D1 The bot stopped", stopWhy + "\nPress Start in the bot's window to go on.", Shot, false, 0);
+                    t.Leave(this);
+                    if (lead == null)
+                    {
+                        List<Bot> others;
+                        lock (partners) others = partners.ToList();
+
+                        foreach (var p in others) if (!p.stop) p.Stop(keepRoll || needUser);
+                        foreach (var p in others) { var th = p.thread; if (th != null) th.Join((RollStopSeconds + 5) * 1000); }
+                        lock (partners) partners.Clear();
+                    }
+                    turns = null;
+                }
+                Log("Bot stopped");
+#if ANDROID
+                global::IdleMafiaBot.Phone.KeyboardBack();
+#endif
+                if (lead == null) who = null;
+
+                if (stopWhy != null) { var said = StoppedMessage(stopWhy); Discord.Problem("stopped", said[0], said[1], Shot, false, 0); }
                 stopWhy = null;
+                if (lead != null) Discord.Close();
                 State("Stopped");
             }
+        }
+
+        internal string[] StoppedMessage(string why)
+        {
+            if (lead == null) return new[] { "\U0001F6D1 The macro stopped", why };
+            return new[] { "\U0001F6D1 " + S.Account + " stopped", why + "\nThe other accounts play on." };
         }
 
         void Sleep(int ms)
@@ -416,11 +979,18 @@ namespace IdleMafiaBot
             return false;
         }
 
+        static bool PcNearItsEnd()
+        {
+            long total, free, more;
+            return Native.PcMemory(out total, out free, out more) && more >= 0 && more < 256L * 1024 * 1024;
+        }
+
         internal bool MemoryShort(Exception e)
         {
             lock (memoryLock)
             {
-                if (MemoryCause(e) == null && !(PictureFailed(e) && DateTime.UtcNow < memoryAt.AddMinutes(5))) return false;
+
+                if (MemoryCause(e) == null && !(PictureFailed(e) && (DateTime.UtcNow < memoryAt.AddMinutes(5) || PcNearItsEnd()))) return false;
                 memoryAt = DateTime.UtcNow;
                 return true;
             }
@@ -465,15 +1035,16 @@ namespace IdleMafiaBot
         void Tick()
         {
             DiscordSummary();
+            DailySummary();
             if (!game.Win.Find())
             {
 
                 dialogUp = false;
                 bool touched = rejoiner.Active ? Native.LastInputTick() != stepInput : game.Win.UserInputSinceBot();
-                var step = rejoiner.OnClosed(DateTime.UtcNow, touched, S.Rejoin, robloxUsed);
-                Away("closed", "⚠️ Roblox isn't open", S.Rejoin && (step != Rejoiner.Step.Wait || rejoiner.Active) ? "The bot starts the game again." : "The bot waits until Roblox is open again.");
+                var step = rejoiner.OnClosed(DateTime.UtcNow, touched, Rejoins, robloxUsed);
+                Away("closed", "⚠️ Roblox isn't open", Rejoins && (step != Rejoiner.Step.Wait || rejoiner.Active) ? "Starting it again." : "Waiting until it's open again.");
                 if (TakeRejoinStep(step)) return;
-                State(rejoiner.Status ?? "Waiting for Roblox to be opened...");
+                State(rejoiner.Status ?? (RobloxWindow.All().Count > 0 ? S.Account + "'s Roblox window is closed - open it again, or press Stop and pick another account" : "Waiting for Roblox to be opened..."));
                 Sleep(4000);
                 return;
             }
@@ -484,17 +1055,32 @@ namespace IdleMafiaBot
             {
 
                 string unreadable = null;
+                bool leftAnimals = false, toastsOver = false;
                 Game.Disconnect dialog = null;
                 bool looked;
                 using (var f = game.Capture())
                 {
                     var v = game.ViewOf(f);
-                    if (v.Problem != null)
+
+                    string other = RobloxWindow.OtherWindow();
+                    robloxCheckUp = other != null;
+                    if (other != null)
+                        unreadable = "Roblox opened its own \"" + other + "\" window beside the game. Only you can do this Roblox check. "
+                                     + "Join the game once with this account on a phone or another PC, then restart Roblox here";
+                    else if (v.Problem != null)
                     {
-                        unreadable = v.Language != null ? v.Problem : string.Format("Can't read the game in this {0}x{1} window: {2}", f.Width, f.Height, v.Problem);
+                        unreadable = v.Language != null ? v.Problem : string.Format("Can't read the game in this {0}x{1} window. {2}", f.Width, f.Height, v.Problem);
                         NoteLoading(f);
 
-                        if (DateTime.UtcNow >= nextRulingLook && !(S.WaitWhileBusy && game.Win.UserActiveWithin(15000))) { nextRulingLook = DateTime.UtcNow.AddMinutes(1); if (game.CloseRulingFamily(f)) game.ForgetView(); }
+                        if (DateTime.UtcNow >= nextRulingLook && !(S.WaitWhileBusy && game.Win.UserActiveWithin(15000)))
+                        {
+                            nextRulingLook = DateTime.UtcNow.AddMinutes(1);
+                            if (game.CloseRulingFamily(f)) game.ForgetView();
+
+                            else if (game.ReadAnimalsWindow(f) != null || !Game.TraitsX(f).IsEmpty) leftAnimals = true;
+
+                            else { string said; toastsOver = !game.AnyToastX(f, out said).IsEmpty || !Game.GreenToastX(f).IsEmpty || !Game.RedToastX(f).IsEmpty || !Game.OrangeToastX(f).IsEmpty; }
+                        }
                     }
                     else
                     {
@@ -505,10 +1091,18 @@ namespace IdleMafiaBot
                     }
                     looked = LookForDisconnect(f, h == null || (h.Energy < 0 && h.Stamina < 0 && h.Health < 0), ref dialog);
                 }
+                if (leftAnimals)
+                {
+                    Log("Closing the Animals window left open over the game's menu");
+                    if (game.CloseAnimals()) { game.ForgetView(); return; }
+                }
+                if (toastsOver && game.CloseTerritoryToasts()) { game.ForgetView(); return; }
                 NoteEmptyPictures();
                 if (looked) dialogUp = dialog != null;
                 if (unreadable != null || dialogUp) readOk = false;
-                if (unreadable != null && !dialogUp && !rejoiner.Active) Away("unreadable", "⚠️ The bot can't read the game", unreadable);
+                if (unreadable != null && !dialogUp && !rejoiner.Active) Away("unreadable", "⚠️ Can't read the game", unreadable);
+
+                if (unreadable != null && !dialogUp && !robloxUsed && game.Win.Handle == readHandle) rejoiner.Playing(DateTime.UtcNow);
                 if (unreadable != null || dialogUp || (rejoiner.Active && !looked))
                 {
 
@@ -520,7 +1114,7 @@ namespace IdleMafiaBot
 
                 if (!string.IsNullOrWhiteSpace(h.Name) && NoteAccount(h.Name))
                 {
-                    State("Another account is in Roblox: taking its own settings");
+                    State("Another account is in Roblox, taking its own settings");
                     Sleep(2500);
                     return;
                 }
@@ -529,17 +1123,27 @@ namespace IdleMafiaBot
                 bool xpUp = h.Level <= 0 && h.XpNext > 0 && h.XpNext == xpNextLast && xpNextSeen > 0 && h.XpNext > xpNextSeen;
                 if (h.XpNext > 0 && h.XpNext == xpNextLast) xpNextSeen = h.XpNext;
                 xpNextLast = h.XpNext;
-                if (xpUp) { game.MenuChanged(); PropertiesLevelUp(); nextBosses = DateTime.UtcNow; S.BossesDoneUntil = ""; }
-                if (h.Level > 0)
+                if (xpUp) { game.MenuChanged(); PropertiesLevelUp(); BossesLevelUp(level > 0 ? level + 1 : 0); }
+                if (h.Level > 0 && TakeLevel(h.Level))
                 {
 
-                    if (h.Level > level) { game.MenuChanged(); PropertiesLevelUp(); if (level > 0) { nextBosses = DateTime.UtcNow; S.BossesDoneUntil = ""; } }
+                    if (h.Level > level) { game.MenuChanged(); PropertiesLevelUp(); if (level > 0) BossesLevelUp(h.Level); }
                     level = h.Level;
                     S.LastLevel = level;
                     LevelPing(h.Level, h.XpNext);
                 }
+
+                else if (Game.LevelFitsXp(level, h.XpNext) == false && h.XpNext == xpNextSeen)
+                {
+                    Log("The level kept (" + level + ") doesn't fit the XP bar (" + h.XpNext + " to the next) - forgotten until it reads again");
+                    level = -1;
+                    S.LastLevel = -1;
+                }
                 S.BarMax = game.KnownMax;
                 last = h;
+                NoteBarsMoving(h, DateTime.UtcNow);
+                NoteHealth(h.Health, h.HealthMax, DateTime.UtcNow);
+                NoteBarsUnread(h, DateTime.UtcNow);
                 var hr = HeaderRead;
                 if (hr != null) hr(h);
 
@@ -554,7 +1158,7 @@ namespace IdleMafiaBot
             {
                 if (S.WaitWhileBusy && game.Win.UserActiveWithin(S.IdleSeconds * 1000))
                 {
-                    State("Waiting until you stop using the mouse/keyboard (scan ready)");
+                    State("Waiting until you stop using " + Input + " (scan ready)");
                     Sleep(1500);
                     return;
                 }
@@ -570,7 +1174,7 @@ namespace IdleMafiaBot
 
                 if (S.WaitWhileBusy && game.Win.UserActiveWithin(S.IdleSeconds * 1000))
                 {
-                    State("Waiting until you stop using the mouse/keyboard (check ready)");
+                    State("Waiting until you stop using " + Input + " (check ready)");
                     Sleep(1500);
                     return;
                 }
@@ -586,10 +1190,13 @@ namespace IdleMafiaBot
                 if (game.Win.Handle == readHandle && readOk) rejoiner.Playing(DateTime.UtcNow);
                 if (S.WaitWhileBusy && game.Win.UserActiveWithin(S.IdleSeconds * 1000))
                 {
-                    State("Roblox is minimized - restoring it once you stop using the mouse/keyboard");
+                    State("Roblox is minimized - restoring it once you stop using " + Input);
+
+                    if (!minimizedIdleSaid) { Log("Roblox is minimized - restoring it once you've been idle for " + S.IdleSeconds + " s (you're using " + Device + ")"); minimizedIdleSaid = true; }
                     Sleep(1500);
                     return;
                 }
+                minimizedIdleSaid = false;
                 if (frontFails == 0) Log("Roblox is minimized - restoring it");
                 Act(delegate { });
                 return;
@@ -602,30 +1209,41 @@ namespace IdleMafiaBot
 
                 if (S.WaitWhileBusy && game.Win.UserActiveWithin(S.IdleSeconds * 1000))
                 {
-                    State("Waiting until you stop using the mouse/keyboard (only rerolling)");
+                    State("Waiting until you stop using " + Input + " (only rerolling)");
                     Sleep(1500);
                     return;
                 }
 
-                if (DateTime.UtcNow < nextReroll)
+                bool goDue = DateTime.UtcNow >= nextReroll;
+                if (!goDue && !RollStopDue(DateTime.UtcNow))
                 {
-                    State("Only rerolling: the next go at " + nextReroll.ToLocalTime().ToString("HH:mm"));
+                    State("Only rerolling, the next go at " + nextReroll.ToLocalTime().ToString("HH:mm"));
                     Sleep(2000);
                     return;
                 }
                 if (DisconnectBeforeRound()) return;
                 State("Working: only rerolling the crew");
-                Act(delegate
+
+                if (Act(delegate
                 {
-                    Log("Doing: only rerolling the crew" + (h.Cash >= 0 ? " (" + M(h.Cash) + " on hand)" : ""));
+                    if (goDue) Log("Doing: only rerolling the crew" + (h.Cash >= 0 ? " (" + M(h.Cash) + " on hand)" : ""));
                     CloseEventWindow();
 
                     if (GearBackDue(DateTime.UtcNow)) RunTask("gear back", h);
+
+                    if (RollStopDue(DateTime.UtcNow)) RunTask(RollStopTask, h);
+                    if (!goDue) return;
+
+                    var brk = rerollerBreak;
+                    rerollerBreak = null;
+                    if (Program.Reroller && brk != null)
+                        foreach (var t in brk.Split(new[] { ", " }, StringSplitOptions.RemoveEmptyEntries))
+                            if ((t == "jobs" && S.RerollerJobs) || (t == "give stamina" && S.RerollerGifts)) { Log("Doing: " + t + " (a full bar)"); RunTask(t, last ?? h); }
                     taskNow = "rerolls";
                     failedNow = neutralNow = false;
                     try { DoRerolls(true); if (!failedNow && !neutralNow) TaskWorked("rerolls"); }
                     finally { taskNow = null; if (failedNow) StreakCheck("rerolls"); }
-                });
+                })) waitingForUser = false;
                 return;
             }
 
@@ -634,30 +1252,34 @@ namespace IdleMafiaBot
 
                 if (S.WaitWhileBusy && game.Win.UserActiveWithin(S.IdleSeconds * 1000))
                 {
-                    State("Waiting until you stop using the mouse/keyboard (only fighting)");
+                    State("Waiting until you stop using " + Input + " (only fighting)");
                     Sleep(1500);
                     return;
                 }
-                if (DateTime.UtcNow < nextFights)
+
+                bool goDue = DateTime.UtcNow >= nextFights;
+                if (!goDue && !RollStopDue(DateTime.UtcNow))
                 {
-                    State("Only fighting: the next go at " + nextFights.ToLocalTime().ToString("HH:mm"));
+                    State("Only fighting, the next go at " + nextFights.ToLocalTime().ToString("HH:mm"));
                     Sleep(2000);
                     return;
                 }
                 if (DisconnectBeforeRound()) return;
                 State("Working: only fighting players");
-                Act(delegate
+                if (Act(delegate
                 {
-                    Log(string.Format("Doing: only fighting players   (stamina {0}/{1}, health {2}/{3})", h.Stamina, h.StaminaMax, h.Health, h.HealthMax));
+                    if (goDue) Log(string.Format("Doing: only fighting players   (stamina {0}/{1}, health {2}/{3})", h.Stamina, h.StaminaMax, h.Health, h.HealthMax));
                     CloseEventWindow();
                     if (GearBackDue(DateTime.UtcNow)) RunTask("gear back", h);
+                    if (RollStopDue(DateTime.UtcNow)) RunTask(RollStopTask, h);
+                    if (!goDue) return;
                     taskNow = "fights";
                     failedNow = neutralNow = false;
                     int fought = 0;
                     try { fought = DoFights(100, S.OnlyFightsSpendAll ? 0 : AboveKept); if (!failedNow && !neutralNow) TaskWorked("fights"); }
                     finally { taskNow = null; if (failedNow) StreakCheck("fights"); }
                     AfterFightOnly(fought);
-                });
+                })) waitingForUser = false;
                 return;
             }
 
@@ -675,14 +1297,15 @@ namespace IdleMafiaBot
                     return;
                 }
                 State("Running - nothing to do right now");
+                if (turns != null) { idleUntil = DateTime.UtcNow.AddSeconds(60); return; }
                 Sleep(2500);
                 return;
             }
             if (S.WaitWhileBusy && game.Win.UserActiveWithin(S.IdleSeconds * 1000))
             {
-                if (!waitingForUser) Log("You're using the PC - waiting until you've been idle for " + S.IdleSeconds + " s (" + string.Join(", ", due) + " ready)");
+                if (!waitingForUser) Log("You're using " + Device + " - waiting until you've been idle for " + S.IdleSeconds + " s (" + string.Join(", ", due) + " ready)");
                 waitingForUser = true;
-                State("Waiting until you stop using the mouse/keyboard (" + string.Join(", ", due) + " ready)");
+                State("Waiting until you stop using " + Input + " (" + string.Join(", ", due) + " ready)");
                 Sleep(1500);
                 return;
             }
@@ -695,16 +1318,26 @@ namespace IdleMafiaBot
                 Log(string.Format("Doing: {0}   (energy {1}/{2}, stamina {3}/{4}, health {5}/{6})",
                     string.Join(", ", due), h.Energy, h.EnergyMax, h.Stamina, h.StaminaMax, h.Health, h.HealthMax));
                 CloseEventWindow();
+                var left = new List<string>();
                 for (int i = 0; i < due.Count && !RerollOnly && !FightOnly; i++)
                 {
+                    if (i > 0 && GlobalBossCuts(due[i])) break;
+                    if (TurnUp(due[i])) { left.Add(due[i]); continue; }
                     State("Working: " + Doing(due, i));
+                    NoteRound(due, i);
                     game.Check();
 
                     if (i > 0) TerritoryCheck();
+
+                    if (i > 0 && ShopFeedDue(DateTime.UtcNow)) RunTask("shop feed", h);
+
+                    if (i > 0 && ShopShareShotDue(DateTime.UtcNow)) RunTask("shop share", h);
                     RunTask(due[i], h);
                     BossesAfter(due, i);
                     BankNext(due, i);
                 }
+                SayTurnUp(left);
+                ChoresRan(due, left);
                 if (!due.Contains("learn jobs") || RerollOnly || FightOnly) return;
 
                 Header h2;
@@ -715,15 +1348,24 @@ namespace IdleMafiaBot
                 more.Remove("learn jobs");
                 if (more.Count == 0) return;
                 Log(string.Format("Doing: {0}   (energy {1}/{2}, stamina {3}/{4})", string.Join(", ", more), h2.Energy, h2.EnergyMax, h2.Stamina, h2.StaminaMax));
+                left.Clear();
                 for (int i = 0; i < more.Count; i++)
                 {
+                    if (GlobalBossCuts(more[i])) break;
+                    if (TurnUp(more[i])) { left.Add(more[i]); continue; }
                     State("Working: " + Doing(more, i));
+                    NoteRound(more, i);
                     game.Check();
+                    if (ShopFeedDue(DateTime.UtcNow)) RunTask("shop feed", h2);
+                    if (ShopShareShotDue(DateTime.UtcNow)) RunTask("shop share", h2);
                     RunTask(more[i], h2);
                     BossesAfter(more, i);
                     BankNext(more, i);
                 }
+                SayTurnUp(left);
+                ChoresRan(more, left);
             });
+            NoteRound(null, 0);
             if (acted) waitingForUser = false;
             if (Once && acted) { Log("Test round finished: " + Count); stop = true; }
         }
@@ -746,13 +1388,15 @@ namespace IdleMafiaBot
         static string Doing(List<string> tasks, int i)
         {
             var rest = tasks.Skip(i + 1).ToList();
-            return tasks[i] + (rest.Count == 0 ? "" : ". Next: " + string.Join(", ", rest.Take(3)) + (rest.Count > 3 ? " and " + (rest.Count - 3) + " more" : ""));
+            return tasks[i] + (rest.Count == 0 ? "" : ". Then " + string.Join(", ", rest.Take(3)) + (rest.Count > 3 ? " and " + (rest.Count - 3) + " more" : ""));
         }
 
         bool acting;
 
         bool Act(Action work)
         {
+
+            if (S.WaitWhileBusy && game.Win.UserActiveWithin(S.IdleSeconds * 1000)) throw new UserBusyException();
             if (!game.Win.BeginAct())
             {
 
@@ -784,8 +1428,8 @@ namespace IdleMafiaBot
             bool energyFull = h.EnergyMax > 0 && h.Energy >= h.EnergyMax;
             bool staminaFull = h.StaminaMax > 0 && h.Stamina >= h.StaminaMax;
             if (!energyFull && !staminaFull) return;
-            int at = due.TakeWhile(t => t == "gear back" || t == "events" || t == "tutorial" || t == "operations").Count();
-            var first = due.Skip(at).Where(t => (energyFull && (t == "heists" || t == "jobs"))
+            int at = due.TakeWhile(t => t == RollStopTask || t == "gear back" || t == "events" || t == "tutorial" || t == "operations").Count();
+            var first = due.Skip(at).Where(t => (energyFull && (t == "fortify" || t == "heists" || t == "jobs"))
                 || (staminaFull && (t == "takedown" || t == "give stamina" || t == "bosses" || t == "fights"))).ToList();
             if (first.Count == 0) return;
             foreach (var t in first) due.Remove(t);
@@ -826,6 +1470,7 @@ namespace IdleMafiaBot
         void NoteFullBars(Header h)
         {
             var now = DateTime.UtcNow;
+            NoteStatsHeader(h, now);
             fullClock.Note(now, new bool?[] { h.EnergyMax > 0 && h.Energy >= 0 ? (bool?)(h.Energy >= h.EnergyMax) : null,
                                               h.StaminaMax > 0 && h.Stamina >= 0 ? (bool?)(h.Stamina >= h.StaminaMax) : null });
             if ((now - fullShown).TotalSeconds >= 20)
@@ -849,27 +1494,75 @@ namespace IdleMafiaBot
 
         List<string> WhatIsDue(Header h, bool rerolls = true)
         {
+            if (Program.Whale) S.WhaleOnly(); else S.MacroOnly();
+            if (Program.Reroller) S.RerollerOnly();
             var now = DateTime.UtcNow;
             var due = new List<string>();
 
+            bool rollStop = RollStopDue(now);
+            if (rollStop) due.Add(RollStopTask);
+
+            if (checkAsk != null || closeCheckDue) due.Insert(0, "bot check");
+
             if (GearBackDue(now)) due.Add("gear back");
 
+            if (ShopFeedDue(now)) due.Add("shop feed");
+
+            if (ShopShareDue(now)) due.Add("shop share");
+
+            if (BarsClearDue(h, now)) due.Add("clear bars");
+
+            if (S.GlobalBoss && globalBossUp)
+            {
+                if (ExpLastCall(now))
+                {
+                    if (now >= expClaimAgain && ExpClaimDue(now, h)) due.Add("2x exp");
+
+                    if (!Program.Whale && S.Operations && Can(Tab.Operations) && ByNumber(Tab.Operations, nextOps, now)) due.Add("operations");
+                }
+                if (now >= nextGlobalBoss) due.Add("global boss");
+
+                if (rerolls && S.KeepAlive && due.Count == 0 && now >= keepAliveHold && Rejoiner.KeepAliveDue(now, GameInput)) due.Add("stay in the game");
+
+                if (!globalBossWaits || due.Count > 0) return due;
+            }
+            bool bossKeeps = S.GlobalBoss && globalBossUp;
+
             if (S.Events && !string.IsNullOrEmpty(badgeSig) && (badgeSig != eventsSig || now >= nextEvents)) due.Add("events");
-            if (tutorialAction != null && (tutorialAction != "fight" || (h.Stamina > 0 && Can(Tab.Fight)))) due.Add("tutorial");
+            if (tutorialAction != null && (tutorialAction != "fight" || (h.Stamina > 0 && !bossKeeps && Can(Tab.Fight)))) due.Add("tutorial");
+
+            if (S.GlobalBoss && now >= nextGlobalBoss) due.Add("global boss");
 
             if (S.Operations && Can(Tab.Operations) && ByNumber(Tab.Operations, nextOps, now)) due.Add("operations");
 
             bool bare = crewUnequipped;
-            if (S.Takedown && !bare && Can(Tab.Family) && (now >= nextTakedown || (takedownWants > 0 && h.Stamina >= 0
+
+            if (GlobalBossHoldsExp(now)) { if (ExpPending(now)) ExpSay("gb", "2X EXP: waits for the Global Boss"); }
+            else
+            {
+                expSaid.Remove("gb");
+                if (now >= expClaimAgain && ExpClaimDue(now, h)) due.Add("2x exp");
+            }
+            bool expHolds = ExpHoldsHealth(now);
+            if (expHolds) ExpSay("hold", ExpRunning(now) ? "2X EXP: running - player fights and the Takedown wait while a boss is left"
+                                                         : "2X EXP: saving health for it - player fights and the Takedown wait" + ExpWhen(now));
+            else expSaid.Remove("hold");
+            if (S.Takedown && !Lowering && !bare && !expHolds && !bossKeeps && Can(Tab.Family) && (now >= nextTakedown || (takedownWants > 0 && h.Stamina >= 0
                 && h.Stamina - Kept(h.StaminaMax) >= Math.Min(5, takedownWants)))) due.Add("takedown");
 
-            if (S.GiveStamina && now >= nextGive && WhyNotGive(h) == null && Can(Tab.Family) && !BossDamageHold()) due.Add("give stamina");
+            if (S.GiveStamina && !bossKeeps && now >= nextGive && WhyNotGive(h) == null && Can(Tab.Family) && !BossDamageHold()) due.Add("give stamina");
             NoteGiveWhy(h);
-            if (S.Bosses && !bare && now >= nextBosses && Can(Tab.Bosses)) due.Add("bosses");
+
+            bool bossHealthLow = h.Health >= 0 && h.HealthMax > 0 && !h.HealthAtLeast(LowHealthPct);
+
+            if (S.Bosses && !bare && !bossKeeps && !bossHealthLow && !(!ExpRunning(now) && ExpOpsUnread(now)) && now >= nextBosses && Can(Tab.Bosses)) due.Add("bosses");
             if (S.Playtime && now >= nextPlaytime && Can(Tab.Safehouse)) due.Add("playtime rewards");
             if (S.Contracts && Can(Tab.Contracts) && ByNumber(Tab.Contracts, nextContracts, now)) due.Add("contracts");
             if (S.Briefcases && now >= nextBriefcases) due.Add("briefcases");
-            if (S.GlobalBoss && now >= nextGlobalBoss) due.Add("global boss");
+            if (S.CrackSafe && now >= nextSafe) due.Add("crack the safe");
+            if (S.Tournament && now >= nextTourney) due.Add("tournament");
+
+            if (KnocksOn && S.TrickOrTreat && now >= nextKnock && Can(Tab.Territory)) due.Add("trick or treat");
 
             double spend = Spendable(h);
             if (S.Properties && now >= nextProperties && (propLotsOpen != 0 || propReplace || propRecheck) && Can(Tab.Properties)
@@ -878,53 +1571,71 @@ namespace IdleMafiaBot
             if (S.SafehouseUpgrade && (now >= nextUpgrade || (upgradeNeedsLevel > 0 && h.Level >= upgradeNeedsLevel)) && Can(Tab.Safehouse)
                 && (upgradePrice < 0 || (upgradePrice > 0 && spend >= 0 && spend >= upgradePrice + PropertyKeep()))) due.Add("safehouse upgrade");
 
-            if ((ShopOn() && now >= nextShop && Can(Tab.Shop)) || (S.Crates && now >= nextCrates && Can(Tab.Inventory) && !CratesHeld(now))
-                || (S.EquipBest && now >= nextEquip)) due.Add("gear");
-            if (now >= nextSafehouse && Can(Tab.Safehouse)) due.Add("read safehouse");
+            if (!Lowering && ((ShopOn() && now >= nextShop && Can(Tab.Shop)) || (S.Crates && now >= nextCrates && Can(Tab.Inventory) && !CratesHeld(now))
+                || (S.EquipBest && now >= nextEquip))) due.Add("gear");
+            if (!Program.Whale && now >= nextSafehouse && Can(Tab.Safehouse)) due.Add("read safehouse");
+
+            if (AnimalsDue(now)) due.Add("animals");
+
+            if (FortifyDue(h, now)) due.Add("fortify");
+
+            if (VaultDue(now)) due.Add("vault");
             if (S.GameStats && now >= nextGameStats) due.Add("game stats");
-            if (S.SpendPoints && h.SkillPoints >= game.PointsCost && now >= nextPoints) due.Add("skill points");
-            if (S.Jobs && NeedLearn() && Can(Tab.Jobs)) due.Add("learn jobs");
+            if (S.SpendPoints && h.SkillPoints >= game.PointsCost && now >= nextPoints && pointsStopped != PointsStopKey()) due.Add("skill points");
+
+            if (S.Jobs && NeedLearn() && EnergyForAJob(h) && Can(Tab.Jobs)) due.Add("learn jobs");
 
             bool startDue = S.StartHeists && now >= nextHeistStart;
             bool startSaved = startDue && heistEnergy > 0 && h.Energy >= heistEnergy;
-            if (S.Heists && ((now >= nextHeists || startSaved) && (h.Energy >= helpEnergy || startDue)) && Can(Tab.Heists) && !(S.HeistsFamilyOnly && family.NotInFamily)) due.Add("heists");
+            if (S.Heists && ((now >= nextHeists || startSaved) && (h.Energy >= helpEnergy || startDue)) && Can(Tab.Heists) && !(S.HeistsFamilyOnly && family.NotInFamily && !OnlyHelpOn)) due.Add("heists");
 
             if (S.Jobs && S.JobMode == JobMode.OneJob) NoteOneJob(h); else oneJobSaid = null;
             if (S.Jobs && now >= nextJobs && JobReady(h) && Can(Tab.Jobs) && !HeistEnergyHeld(h)) due.Add("jobs");
 
             if (crewQuiet && (S.CrewFill || S.CrewReroll || S.TrainCrew)) { crewQuiet = false; nextCrew = now; }
-            if (Can(Tab.Crew) && (now >= nextCrew || (BuySlots && crewSlotPrice > 0 && spend >= crewSlotPrice + PropertyKeep() && now >= nextCrewSlot))) due.Add("crew");
 
-            if (S.Fights && !bare && now >= nextFights && FightsMayUse(h) && Can(Tab.Fight)) due.Add("fights");
+            if (!Program.Whale && !Lowering && Can(Tab.Crew) && (S.CrewFill || S.CrewReroll || S.TrainCrew) && (now >= nextCrew || (BuySlots && crewSlotPrice > 0 && spend >= crewSlotPrice + SlotKeep() && now >= nextCrewSlot))) due.Add("crew");
+
+            if (S.Fights && !bare && !expHolds && !bossKeeps && now >= nextFights && (FightsMayUse(h) || FightItemsReady(now)) && Can(Tab.Fight)) due.Add("fights");
+
+            if (Lowering && !(S.RespectCycle && S.Fights) && now >= respectWait) due.Add("respect back");
             if (S.FamilyWatch && now >= nextFamily && Can(Tab.Family)) due.Add("family");
 
             if (Settings.MarketRelistShown && (S.MarketRelist || S.MarketPending.Length > 0) && now >= nextMarket && Can(Tab.BlackMarket)) due.Add("relist");
 
             bool bankTime = S.BankAt > 0 && !cashOut ? h.Cash >= S.BankAt && now - lastBank >= TimeSpan.FromSeconds(30) : now >= nextBank || (due.Count > 0 && now >= lastBank.AddMinutes(1));
-            if (S.Bank && bankTime && Can(Tab.Bank) && !AutoRollHoldsBank()) due.Add("bank");
+            if (S.Bank && bankTime && Can(Tab.Bank) && (!AutoRollHoldsBank() || rollStop)) due.Add("bank");
 
             bool lucky = RerollsLead();
-            if (rerolls && (due.Count == 0 || lucky) && S.CrewReroll && now >= nextReroll && RerollCashOk(h, now) && Can(Tab.Crew))
+            if (rerolls && (due.Count == 0 || lucky) && S.CrewReroll && !RollUnwanted && now >= nextReroll && RerollCashOk(h, now) && Can(Tab.Crew))
             {
-                due.Insert(lucky ? due.TakeWhile(t => t == "gear back" || t == "events" || t == "tutorial").Count() : due.Count, "rerolls");
+                due.Insert(lucky ? due.TakeWhile(t => t == RollStopTask || t == "gear back" || t == "events" || t == "tutorial").Count() : due.Count, "rerolls");
                 if (lucky && rerollsYield)
                     foreach (var t in new[] { "gear", "bank" })
                         if (due.Remove(t)) due.Insert(due.IndexOf("rerolls"), t);
             }
 
-            else if (rerolls && autoRun != null && autoRun.Running && S.CrewReroll && now >= nextReroll && Can(Tab.Crew)) due.Add("rerolls");
+            else if (!Lowering && rerolls && autoRun != null && autoRun.Running && !RollUnwanted && now >= nextReroll && Can(Tab.Crew)) due.Add("rerolls");
 
             if (rerolls && S.KeepAlive && due.Count == 0 && now >= keepAliveHold && Rejoiner.KeepAliveDue(now, GameInput)) due.Add("stay in the game");
+            if (Program.Whale) WhaleWaits(due);
+            HoldChores(due, now);
             FullBarsFirst(due, h);
 
-            if (cashOut && S.Bank && Can(Tab.Bank) && !AutoRollHoldsBank())
+            if (cashOut && S.Bank && Can(Tab.Bank) && (!AutoRollHoldsBank() || rollStop))
             {
                 due.Remove("bank");
-                int at = due.TakeWhile(t => t == "gear back").Count();
+                int at = due.TakeWhile(t => t == RollStopTask || t == "gear back").Count();
                 if (BankFee() != 0) at = Math.Max(at, Math.Max(due.LastIndexOf("properties"), due.LastIndexOf("safehouse upgrade")) + 1);
                 due.Insert(at, "bank");
             }
             return due;
+        }
+
+        static void WhaleWaits(List<string> due)
+        {
+            if (!due.Contains("fights") && !due.Contains("global boss")) return;
+            foreach (var t in new[] { "jobs", "learn jobs", "operations", "contracts", "playtime rewards", "tournament", "gear" }) due.Remove(t);
         }
 
         sealed class MenuNumber
@@ -1005,11 +1716,17 @@ namespace IdleMafiaBot
             {
                 case "give stamina": return "Stamina gifts";
                 case "gear back": return "Putting the crew's gear back";
+                case "bot check": return "The game's bot check";
                 case "gear": return "Shop, gear and crates";
+                case "shop feed": return "Shop feed";
+                case "shop share": return "Shop feed sharing";
                 case "read safehouse": return "Reading the Safehouse";
                 case "learn jobs": return "Reading the job list";
                 case "stay in the game": return "Staying in the game";
                 case "relist": return "Black Market relisting";
+                case "fortify": return "Fortifying a district";
+                case "vault": return "Donating to the family vault";
+                case "clear bars": return "Reading the bars";
                 default: return char.ToUpperInvariant(task[0]) + task.Substring(1);
             }
         }
@@ -1041,7 +1758,7 @@ namespace IdleMafiaBot
             string line = StuckLine(task, s);
             Log(line);
             ShowStuck();
-            Discord.Problem("stuck " + task, "⚠️ " + ProblemReport.NoUser(line), "The bot keeps trying. The pictures are in its problems folder.", Shot, false, 180);
+            Discord.Problem("stuck " + task, "⚠️ " + ProblemReport.NoUser(line), "It keeps trying.", Shot, false, 180);
         }
 
         void TaskWorked(string task)
@@ -1056,7 +1773,7 @@ namespace IdleMafiaBot
 
         static string StuckLine(string task, Streak s)
         {
-            return TaskTitle(task) + ": stuck since " + s.Since.ToLocalTime().ToString("HH:mm") + " - " + s.Why + (s.Fails > 1 ? " (" + s.Fails + " tries)" : "");
+            return TaskTitle(task) + " stuck since " + s.Since.ToLocalTime().ToString("HH:mm") + " - " + s.Why + (s.Fails > 1 ? " (" + s.Fails + " tries)" : "");
         }
 
         void ShowStuck()
@@ -1068,8 +1785,12 @@ namespace IdleMafiaBot
         {
             taskNow = task;
             failedNow = neutralNow = false;
+
+            bool spends = task == "fights" || task == "takedown" || task == "tutorial";
+            if (spends) HealthSpent();
+            var started = DateTime.UtcNow;
             try { RunTaskWatched(task, h); if (!failedNow && !neutralNow) TaskWorked(task); }
-            finally { taskNow = null; if (failedNow) StreakCheck(task); }
+            finally { taskNow = null; NoteTaskTime(task, started); if (failedNow) StreakCheck(task); if (spends) HealthSpent(); }
         }
 
         void RunTaskWatched(string task, Header h)
@@ -1097,11 +1818,12 @@ namespace IdleMafiaBot
             {
 
                 redone.Remove(task);
-                Later(task, 15);
                 var memory = MemoryShort(e) ? MemoryCause(e) ?? e : null;
+
+                Later(task, memory != null ? 2 : 15);
                 if (firstSeen.Add("task error " + task + " " + e.Message))
                 {
-                    if (memory != null) Log(TaskTitle(task) + ": the PC ran out of memory (" + memory.GetType().Name + ": " + memory.Message + ") - it waits 15 minutes");
+                    if (memory != null) Log(TaskTitle(task) + ": the PC ran out of memory (" + memory.GetType().Name + ": " + memory.Message + ") - it waits 2 minutes");
                     else Log(TaskTitle(task) + ": an error (" + e.GetType().Name + ": " + e.Message + ") - it waits 15 minutes, the rest go on");
                     LogDetails(e.ToString());
                     if (memory == null) SnapshotOnce("error in " + task);
@@ -1118,8 +1840,8 @@ namespace IdleMafiaBot
             }
         }
 
-        static readonly HashSet<string> SpendsEnergy = new HashSet<string> { "jobs", "heists", "tutorial", "skill points", "learn jobs" };
-        static readonly HashSet<string> SpendsStamina = new HashSet<string> { "bosses", "fights", "takedown", "give stamina", "tutorial", "skill points" };
+        static readonly HashSet<string> SpendsEnergy = new HashSet<string> { "jobs", "heists", "tutorial", "skill points", "learn jobs", "animals", "fortify" };
+        static readonly HashSet<string> SpendsStamina = new HashSet<string> { "bosses", "fights", "takedown", "give stamina", "tutorial", "skill points", "global boss" };
 
         void Later(string task, int minutes)
         {
@@ -1131,12 +1853,16 @@ namespace IdleMafiaBot
                 case "playtime rewards": nextPlaytime = when; break;
                 case "contracts": nextContracts = when; break;
                 case "briefcases": nextBriefcases = when; break;
+                case "crack the safe": nextSafe = when; break;
+                case "tournament": nextTourney = when; break;
                 case "global boss": nextGlobalBoss = when; break;
+                case "trick or treat": nextKnock = when; break;
                 case "events": nextEvents = when; eventsSig = badgeSig; break;
                 case "properties": nextProperties = when; break;
                 case "safehouse upgrade": nextUpgrade = when; break;
                 case "crew": nextCrew = nextCrewSlot = when; break;
                 case "rerolls": nextReroll = when; break;
+                case RollStopTask: rollStopNext = when; break;
                 case "gear back": gearBackHold = when; break;
                 case "gear": nextShop = nextCrates = nextEquip = when; break;
                 case "read safehouse": nextSafehouse = when; break;
@@ -1151,6 +1877,9 @@ namespace IdleMafiaBot
                 case "give stamina": nextGive = when; break;
                 case "family": nextFamily = when; break;
                 case "relist": nextMarket = when; break;
+                case "animals": nextAnimals = when; break;
+                case "fortify": nextFortify = when; break;
+                case "vault": nextVault = when; break;
                 case "stay in the game": keepAliveHold = when; break;
                 case "tutorial": nextTutorialLook = when; tutorialAction = null; break;
             }
@@ -1170,12 +1899,16 @@ namespace IdleMafiaBot
                 case "playtime rewards": nextPlaytime = now; break;
                 case "contracts": nextContracts = now; break;
                 case "briefcases": nextBriefcases = now; break;
+                case "crack the safe": nextSafe = now; break;
+                case "tournament": nextTourney = now; break;
                 case "global boss": nextGlobalBoss = now; break;
+                case "trick or treat": nextKnock = now; break;
                 case "events": nextEvents = now; break;
                 case "properties": nextProperties = now; break;
                 case "safehouse upgrade": nextUpgrade = now; break;
                 case "crew": nextCrew = now; break;
                 case "rerolls": nextReroll = now; break;
+                case RollStopTask: rollStopNext = now; break;
                 case "gear": nextCrates = nextEquip = now; break;
                 case "read safehouse": nextSafehouse = now; break;
                 case "game stats": nextGameStats = now; break;
@@ -1189,6 +1922,9 @@ namespace IdleMafiaBot
                 case "give stamina": nextGive = now; break;
                 case "family": nextFamily = now; break;
                 case "relist": nextMarket = now; break;
+                case "animals": nextAnimals = now; break;
+                case "fortify": nextFortify = now; break;
+                case "vault": nextVault = now; break;
             }
         }
 
@@ -1198,16 +1934,27 @@ namespace IdleMafiaBot
             {
                 case "operations": DoOperations(); break;
                 case "bosses": DoBosses(); break;
+                case "2x exp":
+
+                    if (ClaimHeldExp(S.Bosses && Can(Tab.Bosses) ? Tab.Bosses : Tab.Safehouse, "the bosses")) bossesNow = true;
+                    else { Neutral(); expClaimAgain = DateTime.UtcNow.AddMinutes(5); }
+                    break;
                 case "playtime rewards":
                 {
-                    int got = game.ClaimPlaytimeRewards();
+                    bool keepRefill = RefillHeld(DateTime.UtcNow);
+                    int got = game.ClaimPlaytimeRewards(false, false, !keepRefill);
                     Count.Rewards += Report(got, "Claimed {0} playtime reward(s)");
+                    if (game.PlaytimeRefillHeld)
+                        SayOnce("refill kept " + DateTime.UtcNow.ToString("yyyyMMdd"), "Playtime rewards: the Stamina Refill one is ready and kept - claimed in the 2X EXP's boss run once its stamina runs out");
                     if (got > 0) playtimeClaimed = DateTime.UtcNow;
-                    if (game.PlaytimeExpHeld && !expHeld) Log("Playtime rewards: the 2X EXP one is kept for the next finished operations, then the bosses right after");
+                    if (game.PlaytimeExpHeld && !expHeld && !Program.Whale) Log("Playtime rewards: the 2X EXP one is ready and kept - claimed with health almost full, for the finished operations and the bosses");
                     expHeld = game.PlaytimeExpHeld;
+                    NoteExpCard(DateTime.UtcNow);
 
                     int wait = game.PlaytimeNextSeconds;
                     nextPlaytime = DateTime.UtcNow.AddSeconds(got > 0 || wait == 0 ? 600 : wait > 0 ? Math.Min(wait + 20, 3 * 3600) : wait == -2 ? 3 * 3600 : 1200);
+
+                    if (game.PlaytimeRefillHeld && nextPlaytime > DateTime.UtcNow.AddMinutes(30)) nextPlaytime = DateTime.UtcNow.AddMinutes(30);
                     break;
                 }
                 case "contracts":
@@ -1221,12 +1968,17 @@ namespace IdleMafiaBot
                 }
                 case "events": DoEvents(); break;
                 case "briefcases": DoBriefcases(); break;
+                case "crack the safe": DoCrackSafe(); break;
+                case "tournament": DoTournament(); break;
                 case "global boss": DoGlobalBoss(); break;
+                case "trick or treat": DoKnocks(); break;
                 case "tutorial": DoTutorial(); break;
                 case "properties": DoProperties(); break;
                 case "safehouse upgrade": DoSafehouseUpgrade(); break;
                 case "crew": DoCrew(); break;
+                case "bot check": DoBotCheck(); break;
                 case "rerolls": DoRerolls(false); break;
+                case RollStopTask: DoRollStop(); break;
                 case "gear back":
                 {
 
@@ -1240,14 +1992,26 @@ namespace IdleMafiaBot
                     break;
                 }
                 case "gear": DoGear(); break;
+                case "shop feed": ShopFeed(); break;
+                case "shop share": ShopShareTask(); break;
+                case "clear bars": ClearBars(); break;
                 case "read safehouse": ReadSafehouse(); break;
+                case "animals": DoAnimals(h); break;
+                case "fortify": DoFortify(h); break;
+                case "vault": DoVault(); break;
                 case "game stats": DoGameStats(); break;
                 case "skill points":
                 {
 
-                    int ups = game.SpendPoints(S.PointsStat, h.SkillPoints);
+                    int ups = game.SpendPoints(S.PointsStat, h.SkillPoints, S.PointsStop(S.PointsStat));
                     int stat = game.SpentOn >= 0 ? game.SpentOn : S.PointsStat;
                     Report(ups, "Skill points: " + Game.StatNames[stat] + " +{0}");
+
+                    if (game.PointsAtStop)
+                    {
+                        pointsStopped = PointsStopKey();
+                        Log("Skill points: " + Game.StatNames[stat] + " is at your stop of " + S.PointsStop(stat) + " - the points stay saved until you change it");
+                    }
                     if (ups > 0 && stat == 5) PropertiesLevelUp();
 
                     if (ups == 0 && game.SavingFor != null && pointsSaid != Game.StatNames[stat] + game.PointsCost)
@@ -1262,9 +2026,15 @@ namespace IdleMafiaBot
                 case "heists": DoHeists(); break;
                 case "jobs": DoJobs(); break;
                 case "fights": DoFights(); break;
+                case "respect back": RespectBack("the respect cycle was switched off"); break;
                 case "bank":
 
-                    if (BankJustRan(DateTime.UtcNow)) { Neutral(); break; }
+                    if (BankJustRan(DateTime.UtcNow))
+                    {
+                        if (nextBank < lastBank.AddSeconds(15)) nextBank = lastBank.AddSeconds(15);
+                        Neutral();
+                        break;
+                    }
                     DoBank();
                     break;
                 case "stay in the game": game.KeepAlive(); break;
@@ -1304,8 +2074,23 @@ namespace IdleMafiaBot
             {
                 if (go > 0) { shop = game.OpenMyShop(); if (shop == null) break; }
                 shop = game.MyShopToEnd(shop);
-                MarketListing last;
-                using (var f = game.Capture()) last = game.ReadMyShop(f, Game.Prices.Last).Rows.LastOrDefault();
+                MarketListing last = null;
+
+                for (int look = 0; look < 3; look++)
+                {
+                    if (look > 0) game.Wait(1000);
+                    using (var f = game.Capture())
+                    {
+                        last = game.ReadMyShop(f, Game.Prices.Last).Rows.LastOrDefault();
+
+                        if (last != null && last.Animal)
+                        {
+                            SayOnce("market animal", "Black Market: " + last.Name + " is an animal - the bot leaves it in your shop as it is and relists the others");
+                            last = game.ReadMyShop(f, Game.Prices.All).Rows.LastOrDefault(r => !r.Animal);
+                        }
+                    }
+                    if (last == null || (last.Price > 0 && last.Left > 0 && last.Name.Length >= 3)) break;
+                }
                 if (last == null) break;
                 if (!last.ForSale)
                 {
@@ -1343,6 +2128,12 @@ namespace IdleMafiaBot
                 string why = game.ListItem(last.Name, last.Left, last.Price, out listed);
                 if (why == Game.NotSeenAfterPut && WaitForCheck(last.Name, listed, last.Price)) why = null;
                 else if (why == Game.NotSeenAfterPut) { CheckNotDone(last.Name); break; }
+                if (why == Game.ShopClosedWhy)
+                {
+                    SayOnce("market shop closed", "Black Market: " + why + " - " + last.Name + " waits in your inventory until then, looked at again every 3 hours");
+                    nextMarket = DateTime.UtcNow.AddHours(3);
+                    break;
+                }
                 if (why != null)
                 {
 
@@ -1367,6 +2158,9 @@ namespace IdleMafiaBot
             if (done.Count > 0) Log("Black Market: relisted " + string.Join(", ", done) + " - back on top");
         }
 
+        string pendingMissed;
+        string pendingFewer;
+
         bool PendingBackUp()
         {
             if (S.MarketPending.Length == 0) return true;
@@ -1383,16 +2177,17 @@ namespace IdleMafiaBot
             var shop = game.OpenMyShop();
             if (shop == null) { nextMarket = DateTime.UtcNow.AddMinutes(2); return false; }
             var end = game.MyShopToEnd(shop);
-            if (shop.Rows.Concat(end.Rows).Any(r => Game.SameItem(r.Name, name) && r.Left == qty))
-            {
-                Log("Black Market: " + name + " is up in your shop already");
-                S.MarketPending = "";
-                SaveSettings();
-                checkUndoneAt = DateTime.MinValue;
-                return true;
-            }
+            var rows = shop.Rows.Concat(end.Rows).ToList();
+            var up = rows.FirstOrDefault(r => Game.HoldsPending(r, name, qty));
+            if (up != null) { PendingUp(name, up); return true; }
 
-            if (DateTime.UtcNow - checkUndoneAt < TimeSpan.FromHours(3))
+            if (!marketAsked && (S.BotCheckFor ?? "").StartsWith("market", StringComparison.Ordinal))
+            {
+                SayOnce("market waits for check " + S.BotCheckFor, "Black Market: " + name + " waits in your inventory until you've done the game's bot check - " + DoItHow);
+                nextMarket = DateTime.UtcNow.AddMinutes(MarketRetryMinutes);
+                return false;
+            }
+            if (!marketAsked && DateTime.UtcNow - checkUndoneAt < TimeSpan.FromHours(3))
             {
                 SayOnce("market check wait " + checkUndoneAt.Ticks, "Black Market: " + name + " isn't up yet - the bot puts it up again 3 hours after the bot check, and looks every 30 minutes meanwhile");
                 nextMarket = DateTime.UtcNow.AddMinutes(MarketRetryMinutes);
@@ -1400,16 +2195,53 @@ namespace IdleMafiaBot
             }
             checkUndoneAt = DateTime.MinValue;
             int listed;
-            string why = game.ListItem(name, qty, price, out listed);
+
+            bool fewerOk = pendingFewer == S.MarketPending;
+            string why = game.ListItem(name, qty, price, out listed, fewerOk);
             if (why == Game.NotSeenAfterPut && WaitForCheck(name, listed, price)) why = null;
             else if (why == Game.NotSeenAfterPut) { CheckNotDone(name); return false; }
             if (why == null)
             {
-                Log("Black Market: put " + name + " back up (" + listed + " at " + price + " each)");
+                Log("Black Market: put " + name + " back up (" + listed + (listed < qty ? " of " + qty : "") + " at " + price + " each)");
                 S.MarketPending = "";
+                pendingMissed = pendingFewer = null;
                 SaveSettings();
                 return true;
             }
+
+            var shown = rows.FirstOrDefault(r => Game.SameItem(r.Name, name) && r.Left > 0);
+            if (shown != null && (why == Game.NotTradable || Game.IsFewerBack(why) || Game.IsSlotsFull(why))
+                && (game.LastSellCount <= 0 || Game.FewerThanTaken(game.LastSellCount, qty)))
+            {
+                PendingUp(name, shown);
+                return true;
+            }
+
+            if (Game.IsFewerBack(why))
+            {
+                pendingFewer = S.MarketPending;
+                Log("Black Market: " + name + " waits (" + why + ") - looking again in " + MarketRetryMinutes + " minutes, no collection deposit meanwhile");
+                game.NoteFailure("Black Market: " + name + " didn't go back up");
+                nextMarket = DateTime.UtcNow.AddMinutes(MarketRetryMinutes);
+                return false;
+            }
+            pendingFewer = null;
+            if (why == Game.ShopClosedWhy)
+            {
+                SayOnce("market shop closed", "Black Market: " + why + " - " + name + " waits in your inventory until then, looked at again every 3 hours");
+                nextMarket = DateTime.UtcNow.AddHours(3);
+                return false;
+            }
+
+            if (why == Game.NotTradable && pendingMissed != S.MarketPending)
+            {
+                pendingMissed = S.MarketPending;
+                Log("Black Market: " + name + " wasn't found among your tradable items - looking again in " + MarketRetryMinutes + " minutes, no collection deposit meanwhile");
+                game.NoteFailure("Black Market: " + name + " didn't go back up");
+                nextMarket = DateTime.UtcNow.AddMinutes(MarketRetryMinutes);
+                return false;
+            }
+            pendingMissed = null;
             if (why == Game.NotTradable)
             {
                 Log("Black Market: " + name + " isn't among your tradable items any more - nothing to put back up");
@@ -1424,23 +2256,46 @@ namespace IdleMafiaBot
             return false;
         }
 
+        void PendingUp(string name, MarketListing row)
+        {
+            Log("Black Market: " + name + " is up in your shop already" + (row.Total > 0 && row.Left < row.Total ? " (" + row.Left + " of " + row.Total + " left)" : ""));
+            S.MarketPending = "";
+            pendingMissed = pendingFewer = null;
+            checkUndoneAt = DateTime.MinValue;
+            SaveSettings();
+        }
+
         void MarketPing(string name, string why)
         {
-            Discord.Problem("market relist", "⚠️ Black Market: " + name + " didn't go back up",
-                "(" + why + ")\nIf the game shows a bot check, do it yourself in the game. The item is in your inventory; the bot tries again in "
-                + MarketRetryMinutes + " minutes.", Shot, false, 30, mention: true);
+            Discord.Problem("market relist", "⚠️ " + name + " didn't go back up", "Tries again in " + MarketRetryMinutes + " minutes.", Shot, false, 30, mention: true);
         }
 
         const int CheckWaitMinutes = 2;
 
-        DateTime checkUndoneAt = DateTime.MinValue;
+#if ANDROID
+        const string CheckWhere = "in the game";
+#elif LINUX && !MAC
+
+        const string CheckWhere = "on the Live page with the mouse on (http://127.0.0.1:8090/?control), or from your phone with the phone remote's Control the game (afkmacro.com/phone)";
+#else
+        const string CheckWhere = "in the game, or from your phone with the phone remote's Control the game (afkmacro.com/phone)";
+#endif
+
+        DateTime checkUndoneAt
+        {
+            get
+            {
+                DateTime at;
+                return DateTime.TryParse(S.MarketCheckUndone, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out at) ? at : DateTime.MinValue;
+            }
+            set { S.MarketCheckUndone = value == DateTime.MinValue ? "" : value.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture); }
+        }
 
         bool WaitForCheck(string name, int qty, int price)
         {
-            Log("Black Market: " + name + " didn't show in your shop after PUT IN YOUR SHOP - if the game asks a bot check, do it in the game: the bot leaves the game alone up to " + CheckWaitMinutes + " minutes for it");
-            Discord.Problem("market check", "⚠️ Black Market: the game may want a bot check",
-                "The bot put " + name + " up, but it didn't show in your shop. If the game asks a bot check, do it yourself in the game: the bot waits "
-                + CheckWaitMinutes + " minutes without touching the game, then relists the rest. Not done by then: it plays on and puts the item up again in 3 hours.", Shot, false, 30, mention: true);
+            if (marketAsked) return false;
+            Log("Black Market: " + name + " didn't show in your shop after PUT IN YOUR SHOP - if the game asks a bot check, do it " + CheckWhere + ": the bot leaves the game alone up to " + CheckWaitMinutes + " minutes for it");
+            Discord.Problem("market check", "⚠️ Bot check", "Do it in the game within " + CheckWaitMinutes + " minutes.", Shot, false, 30, mention: true);
             var until = DateTime.UtcNow.AddMinutes(CheckWaitMinutes);
             while (!stop && DateTime.UtcNow < until)
             {
@@ -1454,10 +2309,14 @@ namespace IdleMafiaBot
 
         void CheckNotDone(string name)
         {
+            if (marketAsked) return;
             Log("Black Market: " + name + " still isn't up after " + CheckWaitMinutes + " minutes - it's in your inventory; the bot plays on, looks every 30 minutes whether it's up and puts it up again in 3 hours, no collection deposit meanwhile");
             game.NoteFailure("Black Market: " + name + " didn't go back up");
             checkUndoneAt = DateTime.UtcNow;
+            SaveSettings();
             nextMarket = DateTime.UtcNow.AddMinutes(MarketRetryMinutes);
+
+            if (game.BotCheckUp()) CheckClosed("market|" + name, "listing " + name + " on the Black Market");
         }
 
         const int MarketRetryMinutes = 30;
@@ -1476,6 +2335,13 @@ namespace IdleMafiaBot
             return Catalog.Count == 0;
         }
 
+        bool EnergyForAJob(Header h)
+        {
+            if (h == null || h.Energy < 0) return true;
+            int cheapest = Catalog.Where(j => j.Cost > 0 && (level <= 0 || j.TierLevel <= level)).Select(j => j.Cost).DefaultIfEmpty(0).Min();
+            return cheapest <= 0 || h.Energy >= cheapest;
+        }
+
         bool JobsReadRecently()
         {
             DateTime at;
@@ -1491,7 +2357,21 @@ namespace IdleMafiaBot
             Log("Reading every job and its mastery (takes a moment)...");
             int before = Catalog.Count;
             var fold = FoldCities();
-            int seen = game.LearnJobs(Catalog, level, true, fold);
+
+            var kept = Catalog.Select(j => j.Copy()).ToList();
+            string otherBefore = OtherOnTop();
+            int seen = otherBefore != null ? 0 : game.LearnJobs(Catalog, level, true, fold, S.LastPrestige);
+            string other = otherBefore ?? OtherOnTop();
+            if (other != null)
+            {
+                Catalog = kept;
+                CatalogView = Catalog.Select(j => j.Copy()).ToList();
+                var cc = CatalogChanged;
+                if (cc != null) cc();
+                nextLearn = DateTime.UtcNow.AddMinutes(10);
+                Log("Jobs: the job read was left out - the game showed " + other + " (another Roblox window in front?); read again in 10 minutes");
+                return;
+            }
             GameData.Renumber(Catalog);
             SaveCatalog();
             if (FoldCities().Any(c => !fold.Contains(c))) foldDue = true;
@@ -1500,6 +2380,17 @@ namespace IdleMafiaBot
             if (seen > 0) { S.JobsReadAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture); catalogBuiltIn = false; }
             Log(string.Format("Read {0} jobs ({1} new).", seen, Catalog.Count - before));
             ReportTarget();
+        }
+
+        string OtherOnTop()
+        {
+            Header h;
+            using (var f = game.Capture()) h = game.ReadHeader(f);
+            if (h == null) return null;
+            if (S.Account.Length > 0 && !string.IsNullOrEmpty(h.Name) && Accounts.Plausible(h.Name))
+                lock (accountLock) if (IsOther(Accounts.Known(dir, h.Name.Trim()), Whose())) return "\"" + h.Name.Trim() + "\"";
+            if (h.Level > 0 && level > 0 && Math.Abs(h.Level - level) > 5) return "level " + h.Level + " (this account is " + level + ")";
+            return null;
         }
 
         void SaveCatalog()
@@ -1529,7 +2420,7 @@ namespace IdleMafiaBot
             int lv = JobLevel(h);
             int maxE = h != null && h.EnergyMax > 0 ? h.EnergyMax : int.MaxValue;
 
-            var open = catalog.Where(j => j.TierLevel <= lv && j.Cost > 0 && j.Cost <= maxE && !j.Gone && !JobAside(j)).ToList();
+            var open = catalog.Where(j => GameData.JobOpen(j, lv, S.LastPrestige) && j.Cost > 0 && j.Cost <= maxE && !JobAside(j)).ToList();
             if (S.JobMode == JobMode.Mastery)
             {
                 var next = open.OrderBy(j => j.Order).FirstOrDefault(j => j.MasteryRank < MasteryGold);
@@ -1557,30 +2448,80 @@ namespace IdleMafiaBot
 
         public string OneJobWhy(Header h, List<JobInfo> catalog, out JobInfo job)
         {
-            return OneJobWhy(S.OneJob, catalog, JobLevel(h), h != null && h.EnergyMax > 0 ? h.EnergyMax : 0, out job);
+            return OneJobWhy(S.OneJob, catalog, JobLevel(h), h != null && h.EnergyMax > 0 ? h.EnergyMax : 0, out job, S.LastPrestige);
         }
 
         int levelBelow = int.MaxValue;
         DateTime levelBelowUntil;
 
-        int JobLevel(Header h)
+        int jumpLevel = -1, statsLevel = -1;
+        DateTime jumpSince, statsAt;
+
+        bool TakeLevel(int read)
         {
-            if (level > 0) return level;
-            if (h != null && h.Level > 0) return h.Level;
-            return levelBelow < int.MaxValue && DateTime.UtcNow < levelBelowUntil ? Math.Max(1, levelBelow - 1) : int.MaxValue;
+
+            if (level <= 0 || Math.Abs(read - level) <= 5) { jumpLevel = -1; return true; }
+
+            if (StatsCard.SevensForOnes(level, read))
+            {
+                oneSame = read == oneRead ? oneSame + 1 : 1;
+                oneRead = read;
+                if (oneSame >= 2) { oneRead = jumpLevel = -1; Log("Level " + read + " again - " + level + " was the badge's 1 read as a 7"); return true; }
+            }
+            var now = DateTime.UtcNow;
+
+            if (read == refutedLevel && now - refutedAt < TimeSpan.FromHours(6)) return false;
+
+            bool going = jumpLevel > 0 && read >= jumpLevel - 1 && read <= jumpLevel + 15;
+            if (!going)
+            {
+                jumpSince = now;
+                Log("The top bar reads level " + read + ", the bot had " + level + " - a change that big is checked on the game's STATS first");
+                if (S.GameStats) nextGameStats = now;
+            }
+            jumpLevel = lastJump = read;
+            if (statsLevel > 0 && statsAt >= jumpSince)
+            {
+                if (Math.Abs(statsLevel - read) <= 5) return true;
+                if (Math.Abs(statsLevel - level) <= 5) { refutedLevel = read; refutedAt = now; }
+                return false;
+            }
+            return now - jumpSince >= TimeSpan.FromMinutes(30);
         }
 
-        internal static string OneJobWhy(string name, List<JobInfo> catalog, int level, int energyMax, out JobInfo job)
+        int oneRead = -1, oneSame;
+        int lastJump = -1;
+        int refutedLevel = -1;
+        DateTime refutedAt;
+
+        int JobLevel(Header h)
+        {
+            int lv = level > 0 ? level : h != null && h.Level > 0 ? h.Level : int.MaxValue;
+
+            return levelBelow < int.MaxValue && DateTime.UtcNow < levelBelowUntil ? Math.Min(lv, Math.Max(1, levelBelow - 1)) : lv;
+        }
+
+        internal static string OneJobWhy(string name, List<JobInfo> catalog, int level, int energyMax, out JobInfo job, int prestige = 0)
         {
             job = null;
             name = (name ?? "").Trim();
             if (name.Length == 0) return OneJobNone;
-            job = catalog.FirstOrDefault(j => j.Name == name) ?? catalog.FirstOrDefault(j => string.Equals(j.Name, name, StringComparison.OrdinalIgnoreCase));
+
+            job = catalog.FirstOrDefault(j => j.Name == name) ?? catalog.FirstOrDefault(j => string.Equals(j.Name, name, StringComparison.OrdinalIgnoreCase))
+                ?? catalog.FirstOrDefault(j => GameData.NameNear(name, j));
             if (job == null || job.Cost <= 0) return "isn't in the job list";
-            if (job.Gone) return "wasn't in the game's job list";
+            if (job.Prestige > Math.Max(0, prestige)) return "needs prestige " + job.Prestige;
             if (job.TierLevel > Math.Max(1, level)) return "opens at level " + job.TierLevel;
-            if (energyMax > 0 && job.Cost > energyMax) return "needs " + job.Cost + " energy and your bar holds " + energyMax;
+
+            if (energyMax > 0 && job.Cost > energyMax && CostRead(job)) return "needs " + job.Cost + " energy and your bar holds " + energyMax;
             return null;
+        }
+
+        internal static bool CostRead(JobInfo j) { return j.CostSeen; }
+
+        internal static int CostNow(JobInfo j, Header h)
+        {
+            return !CostRead(j) && h != null && h.EnergyMax > 0 && j.Cost > h.EnergyMax ? h.EnergyMax : j.Cost;
         }
 
         public const string OneJobNone = "no job picked";
@@ -1635,10 +2576,11 @@ namespace IdleMafiaBot
         bool JobReady(Header h)
         {
             var job = PickJob(h);
-            if (job == null || h.Energy < job.Cost) return false;
+            if (job == null || h.Energy < CostNow(job, h)) return false;
 
             if (h.EnergyMax <= 0) return true;
             if (h.Energy >= h.EnergyMax - 2 * job.Cost) return true;
+            if (ExpRunning(DateTime.UtcNow)) return true;
             return h.XpNext > 0 && h.Xp >= 0 && job.Xp > 0 && (long)(h.Energy / job.Cost) * job.Xp >= h.XpNext - h.Xp;
         }
 
@@ -1656,7 +2598,7 @@ namespace IdleMafiaBot
             var job = PickJob(last);
             if (job == null) { Neutral(); return; }
 
-            if (last != null && last.Energy >= 0 && last.Energy < job.Cost) { Neutral(); return; }
+            if (last != null && last.Energy >= 0 && last.Energy < CostNow(job, last)) { Neutral(); return; }
             if (MasteryDone(job) && firstSeen.Add("mastery done " + job.Name))
                 Log("Jobs: every job open has Gold mastery - doing the best XP job, \"" + job.Name + "\", until a new one opens");
             if (!game.OpenTab(Tab.Jobs)) { nextJobs = DateTime.UtcNow.AddMinutes(2); return; }
@@ -1671,10 +2613,24 @@ namespace IdleMafiaBot
             {
 
                 int ci = GameData.CityIndex(job.City);
-                if (ci >= 0 && game.ExpandCity(ci)) card = game.FindJob(job, Catalog);
+                bool heading = ci >= 0 && game.ExpandCity(ci);
+                if (heading) card = game.FindJob(job, Catalog);
+
+                if (card == null && heading && game.JobsSeen.Count > 0 && !game.JobCitiesSeen.Contains(ci) && game.FlipCity(ci)) card = game.FindJob(job, Catalog);
+                if (card == null && ci >= 0 && !heading) Log("Jobs: " + job.City + "'s heading didn't read in the job list");
             }
             if (card == null)
             {
+
+                var now = ReadBarsSettled(2000, x => x.Energy >= 0);
+                if (now.Energy >= 0 && now.Energy < CostNow(job, now))
+                {
+                    if (last != null) last.Energy = now.Energy;
+                    Log("Jobs: the energy is " + now.Energy + " now, under the " + job.Cost + " \"" + job.Name + "\" takes - the jobs wait for it");
+                    nextJobs = DateTime.UtcNow.AddMinutes(2);
+                    Neutral();
+                    return;
+                }
 
                 var saw = game.JobsSeen.Take(12).ToList();
                 Log("Couldn't find \"" + job.Name + "\" in the job list - trying again in 5 minutes"
@@ -1692,6 +2648,14 @@ namespace IdleMafiaBot
 
                 if (S.JobMode != JobMode.OneJob) Log(string.Format("\"{0}\" opens at level {1} - picking another job", job.Name, opensAt));
                 job.TierLevel = opensAt;
+
+                int by = JobLevel(last);
+                if (opensAt <= by && (opensAt < levelBelow || DateTime.UtcNow >= levelBelowUntil))
+                {
+                    levelBelow = opensAt; levelBelowUntil = DateTime.UtcNow.AddHours(1);
+                    Log("Jobs: the bot went by level " + (by == int.MaxValue ? "none" : by.ToString()) + " (the top bar read "
+                        + (last != null && last.Level > 0 ? last.Level.ToString() : "no level") + ") - only jobs below level " + opensAt + " for an hour");
+                }
                 SaveCatalog();
                 ReportTarget();
                 nextJobs = DateTime.UtcNow;
@@ -1713,10 +2677,24 @@ namespace IdleMafiaBot
                         return;
                     }
                 }
+
+                int shown, by = JobLevel(last);
+                if (lm.Success && int.TryParse(Parse.Digits(lm.Groups[1].Value), out shown) && shown > 1 && shown <= by && GameData.InCityLevels(job.City, shown)
+                    && (shown < levelBelow || DateTime.UtcNow >= levelBelowUntil))
+                {
+                    levelBelow = shown; levelBelowUntil = DateTime.UtcNow.AddHours(1);
+                    Log("Jobs: \"" + job.Name + "\" shows LEVEL " + shown + " though the bot went by level " + (by == int.MaxValue ? "none" : by.ToString())
+                        + " (the top bar read " + (last != null && last.Level > 0 ? last.Level.ToString() : "no level") + ") - only jobs below level " + shown + " for an hour");
+                    ReportTarget();
+                    nextJobs = DateTime.UtcNow;
+                    return;
+                }
                 nextJobs = DateTime.UtcNow.AddMinutes(5);
                 JobMissed(job, "shows \"" + (card.ButtonText ?? "").Trim() + "\" where DO JOB should be");
                 return;
             }
+
+            if (card.Cost > 0) { job.Cost = card.Cost; job.CostSeen = true; }
             int energy = last != null ? last.Energy : job.Cost;
             int times = Math.Max(1, Math.Min(30, energy / Math.Max(1, job.Cost)));
             if (S.JobMode == JobMode.Mastery && job.MasteryRank >= 0 && job.MasteryRank < MasteryGold && job.MasteryCur >= 0)
@@ -1782,12 +2760,31 @@ namespace IdleMafiaBot
             DismissFailedHeist();
             if (S.StartHeists && DateTime.UtcNow >= nextHeistStart) StartHeist();
             if (!helpsDue) { nextHeists = helpsAt; return; }
-            bool lookedAgain = false;
+            bool lookedAgain = false, reopened = false, closedOver = false;
             int energyLeft = int.MaxValue, favorsLeft = int.MaxValue;
+            int rolled = 0;
+            List<HeistRow> lastBoard = null;
+            hostsSeen.Clear();
+            hostUnread = false;
             for (int i = 0; i < 30; i++)
             {
 
                 var h = ReadBarsSettled(5000, x => x.Energy >= 0);
+
+                if (h.Energy < 0 && energyLeft == int.MaxValue && game.ProfileShowing() && game.CloseProfile())
+                    h = ReadBarsSettled(3000, x => x.Energy >= 0);
+
+                if (h.Energy < 0 && energyLeft == int.MaxValue)
+                {
+                    OcrLine x = null;
+                    using (var f = game.Capture()) if (game.ReadHeistOffers(f, out x) == null) x = null;
+                    if (x != null)
+                    {
+                        game.CloseHeistOffers(x);
+                        game.Wait(600);
+                        h = ReadBarsSettled(3000, b => b.Energy >= 0);
+                    }
+                }
                 if (h.Energy < 0)
                 {
 
@@ -1798,7 +2795,26 @@ namespace IdleMafiaBot
                 int favors;
                 List<HeistRow> rows;
                 using (var f = game.Capture()) { favors = game.ReadFavors(f); rows = game.ReadHeists(f); }
-                if (favors < 0) using (var f = game.Capture()) favors = game.ReadFavors(f);
+
+                for (int look = 0; look < 6 && favors < 0; look++)
+                {
+                    if (look > 0) game.Wait(800);
+                    using (var f = game.Capture()) { favors = game.ReadFavors(f); rows = game.ReadHeists(f); }
+                }
+
+                if (favors < 0)
+                {
+                    bool loading = false;
+                    for (int look = 0; look < 15 && favors < 0; look++)
+                    {
+                        using (var f = game.Capture())
+                        {
+                            if (!(loading = game.FavorsLoading(f))) { if (look > 0) { favors = game.ReadFavors(f); rows = game.ReadHeists(f); } break; }
+                        }
+                        game.Wait(1000);
+                    }
+                    if (loading) { Log("The Heists page is still loading - looking again in 3 minutes"); return; }
+                }
 
                 if (favors > 0 && favorsLeft == int.MaxValue)
                 {
@@ -1821,9 +2837,36 @@ namespace IdleMafiaBot
                 else if (h.EnergyMax > 0) helpEnergy = Math.Max(helpEnergy, (int)Math.Ceiling(h.EnergyMax / 20.0));
                 if (Math.Min(h.Energy, energyLeft) < helpEnergy) return;
                 if (favors >= 0) { favors = Math.Min(favors, favorsLeft); Info("favors", favors.ToString()); }
-                if (favors == 0) { Log("No heist favors left - checking again in an hour"); nextHeists = DateTime.UtcNow.AddHours(1); return; }
+                if (favors == 0)
+                {
+
+                    var midnight = DateTime.UtcNow.Date.AddDays(1).AddMinutes(1);
+                    nextHeists = DateTime.UtcNow.AddHours(1) < midnight ? DateTime.UtcNow.AddHours(1) : midnight;
+                    Log("No heist favors left - checking again in " + (midnight < DateTime.UtcNow.AddHours(1) ? (int)Math.Ceiling((midnight - DateTime.UtcNow).TotalMinutes) + " minutes, after the reset" : "an hour"));
+                    return;
+                }
                 if (favors < 0)
                 {
+
+                    Tab? on;
+                    using (var f = game.Capture()) on = game.SelectedTab(f);
+                    if (on != null && on != Tab.Heists && !reopened)
+                    {
+                        reopened = true;
+                        Log("Heists: the " + View.TabLabels[on.Value] + " page was showing, not HEISTS - opening it again");
+                        if (!game.OpenTab(Tab.Heists)) return;
+                        game.HeistsTop();
+                        i--;
+                        continue;
+                    }
+
+                    if (!closedOver)
+                    {
+                        closedOver = true;
+                        bool shut = game.CloseTerritoryToasts();
+                        using (var f = game.Capture()) shut |= game.ClosePlayersOnline(f);
+                        if (shut) { game.Wait(600); game.ForgetView(); i--; continue; }
+                    }
 
                     Log("Couldn't read how many favors are left - not helping this time");
                     game.NoteFailure("the favors left didn't read");
@@ -1833,8 +2876,22 @@ namespace IdleMafiaBot
                 }
 
                 double perEnergy = JobXpPerEnergy();
-                var best = rows.Where(r => r.CanHelp && S.WouldHelp(r.YourFamily, r.XpPerHelp, perEnergy * HelpCost(r)))
+
+                bool listed = OnlyHelpOn;
+                var best = rows.Where(r => r.CanHelp && (listed ? OnlyHelp(S.OnlyHelp, r.Host) != null : S.WouldHelp(r.YourFamily, r.XpPerHelp, perEnergy * HelpCost(r))))
                                .OrderByDescending(r => r.YourFamily).ThenByDescending(r => r.XpPerHelp).FirstOrDefault();
+                if (listed) foreach (var r in rows) if (r.Host.Length > 0) hostsSeen.Add(r.Host); else hostUnread = true;
+
+                if (best == null && listed && rolled < OnlyHelpRolls && rows.Count >= 3 && !SameBoard(rows, lastBoard))
+                {
+                    rolled++;
+                    lastBoard = rows;
+                    game.HeistsDown();
+                    game.Wait(600);
+                    i--;
+                    continue;
+                }
+                if (best == null && listed) SayNoListedHeist();
                 if (best == null)
                 {
 
@@ -1843,6 +2900,8 @@ namespace IdleMafiaBot
                     lookedAgain = true;
                     game.Wait(1500);
                     game.HeistsTop();
+                    rolled = 0;
+                    lastBoard = null;
                     continue;
                 }
                 lookedAgain = false;
@@ -1863,9 +2922,41 @@ namespace IdleMafiaBot
                 favorsLeft = favors - 1;
                 Count.Helps++;
                 Log(string.Format("Helped \"{0}\" ({1}){2}", best.Name, best.XpPerHelp >= 0 ? "+" + best.XpPerHelp + " XP" : "XP not read",
-                    best.YourFamily ? " - a heist of your family" : ""));
+                    best.YourFamily ? " - a heist of your family" : "") + (listed ? " - " + best.Host + "'s, on your Only help list" : ""));
                 nextHeists = DateTime.UtcNow.AddSeconds(30);
             }
+        }
+
+        const int OnlyHelpRolls = 6;
+        readonly HashSet<string> hostsSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool hostUnread;
+
+        bool OnlyHelpOn { get { return !Program.Whale && NeverAttackEntries(S.OnlyHelp).Count > 0; } }
+
+        internal static string OnlyHelp(string list, string host)
+        {
+            int badge;
+            string name = Parse.Key(Game.SplitPrestige(host ?? "", out badge));
+            if (name.Length == 0) return null;
+            foreach (var e in NeverAttackEntries(list))
+            {
+                string k = Parse.Key(e);
+                if (k.Length > 0 && (name == k || (k.Length >= 6 && View.Distance(name, k) <= 1))) return e;
+            }
+            return null;
+        }
+
+        static bool SameBoard(List<HeistRow> a, List<HeistRow> b)
+        {
+            return b != null && a.Count == b.Count && a.Zip(b, (x, y) => x.Host == y.Host && x.Name == y.Name && Math.Abs(x.Top - y.Top) < 8).All(z => z);
+        }
+
+        void SayNoListedHeist()
+        {
+            string seen = string.Join(", ", hostsSeen.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+            SayOnce("only help " + seen, "Heists: no heist of a player on your Only help list to help on the board"
+                    + (seen.Length > 0 ? " (hosts seen: " + seen + ")" : " (no host name read)"));
+            if (hostUnread || hostsSeen.Count == 0) SnapshotOnce("heist board host unread");
         }
 
         DateTime nextHeistStart;
@@ -1881,6 +2972,7 @@ namespace IdleMafiaBot
         internal static bool HeistsUsedUp(string toast)
         {
 
+            toast = toast == null ? null : toast.Replace("alreadv", "already").Replace("todav", "today");
             return toast != null && (Parse.Has(toast, "ALREADY STARTED") || Parse.Has(toast, "ALREADY ATTEMPTED")) && Parse.Has(toast, "HEISTS TODAY");
         }
 
@@ -1915,7 +3007,11 @@ namespace IdleMafiaBot
 
         bool HeistEnergyHeld(Header h)
         {
-            return S.Heists && S.StartHeists && heistEnergy > 0 && h.Energy >= 0 && h.Energy < heistEnergy && (h.EnergyMax <= 0 || heistEnergy <= h.EnergyMax);
+            if (!(S.Heists && S.StartHeists && heistEnergy > 0 && h.Energy >= 0 && (h.EnergyMax <= 0 || heistEnergy <= h.EnergyMax))) return false;
+            if (h.Energy < heistEnergy) return true;
+
+            var wait = nextHeistStart - DateTime.UtcNow;
+            return wait > TimeSpan.Zero && wait <= TimeSpan.FromMinutes(2);
         }
 
         void CollectHeistTake()
@@ -1940,6 +3036,7 @@ namespace IdleMafiaBot
                 return;
             }
             Log("Heists: collected the take" + (heist.Length > 0 ? " of " + heist : "") + (haul.Length > 0 ? " (" + haul + ")" : ""));
+            Count.HeistsPaid++;
             SnapshotOnce("heist take collected");
         }
 
@@ -1955,9 +3052,10 @@ namespace IdleMafiaBot
             game.PressHeistDismiss(button);
             OcrLine still = null;
             string h2, how2;
-            for (int look = 0; look < 3 && (look == 0 || still != null); look++)
+
+            for (int look = 0; look < 6 && (look == 0 || still != null); look++)
             {
-                if (look > 0) game.Wait(1000);
+                if (look > 0) game.Wait(look < 3 ? 1000 : 2000);
                 using (var f = game.Capture()) still = game.HeistFailedDismiss(f, out h2, out how2);
             }
             if (still != null)
@@ -1969,6 +3067,13 @@ namespace IdleMafiaBot
             }
             bool free;
             using (var f = game.Capture()) free = game.NoActiveHeist(f) != null;
+
+            if (!free)
+            {
+                if (!game.CloseTerritoryToasts()) game.Wait(1500);
+                using (var f = game.Capture()) free = game.NoActiveHeist(f) != null;
+            }
+            Count.HeistsFailed++;
             Log("Heists: dismissed " + (heist.Length > 0 ? heist : "your heist") + (how.Length > 0 ? " (" + how + ", the stake lost)" : "") + (free ? "" : " - the page doesn't say NO ACTIVE HEIST yet"));
             SnapshotOnce(free ? "heist failed dismissed" : "heist failed dismissed page unread");
         }
@@ -1986,6 +3091,12 @@ namespace IdleMafiaBot
             if (k.Contains("SUCCESS") || k.Contains("COMPIETE") || k.Contains("PAYOUT") || k.Contains("WON")) return "won";
             if (k.Contains("ENDSIN") || k.Contains("HEIPS")) return "running";
             return "other";
+        }
+
+        internal static bool HeistStartedLate(bool windowOpen, bool noActiveHeist, string own, string toast)
+        {
+            if (toast != null && Parse.Has(toast, "ON THE BOARD")) return true;
+            return !windowOpen && !noActiveHeist && OwnHeistKind(own) == "running";
         }
 
         void StartHeist()
@@ -2008,7 +3119,25 @@ namespace IdleMafiaBot
                 using (var f = game.Capture()) { button = game.NoActiveHeist(f); own = game.OwnHeistWords(f); }
             }
 
+            if (button == null)
+            {
+                bool shut;
+                using (var f = game.Capture()) shut = game.CloseRulingFamily(f);
+                if (shut) { game.Wait(600); game.ForgetView(); using (var f = game.Capture()) { button = game.NoActiveHeist(f); own = game.OwnHeistWords(f); } }
+            }
+
             if (HeistsUsedUpSaid(own)) return;
+
+            string ended = button == null ? OwnHeistKind(own) : null;
+            for (int look = 0; look < 3 && (ended == "collect" || ended == "dismiss" || ended == "won" || ended == "failed"); look++)
+            {
+                game.Wait(1000);
+                CollectHeistTake();
+                DismissFailedHeist();
+                using (var f = game.Capture()) { button = game.NoActiveHeist(f); own = game.OwnHeistWords(f); }
+                if (HeistsUsedUpSaid(own)) return;
+                ended = button == null ? OwnHeistKind(own) : null;
+            }
             if (button == null)
             {
 
@@ -2041,16 +3170,39 @@ namespace IdleMafiaBot
             List<HeistOffer> offers = null;
             OcrLine close = null;
             HeistOffer pick = null;
-            for (int look = 0; look < 6 && pick == null; look++)
+
+            int openLooks = 0;
+            bool topped = false, pressedAgain = false, pickedLocked = false;
+            for (int look = 0; look < 7 && pick == null; look++)
             {
-                if (look > 0) { game.ScrollPage(0.55, -2); game.Wait(500); }
-                using (var f = game.Capture()) offers = game.ReadHeistOffers(f, out close);
-                if (offers == null) { game.Wait(700); continue; }
+
+                if (openLooks > 0 && !topped) { topped = true; game.ScrollPage(0.55, 10); game.Wait(500); }
+                else if (openLooks > 0) { game.ScrollPage(0.55, -2); game.Wait(500); }
+                OcrLine stillThere = null;
+                using (var f = game.Capture())
+                {
+                    offers = game.ReadHeistOffers(f, out close);
+                    if (offers == null && look >= 1 && !pressedAgain) stillThere = game.NoActiveHeist(f);
+                }
+                if (offers == null)
+                {
+                    if (stillThere != null) { pressedAgain = true; game.PressStartAHeist(stillThere); }
+                    else game.Wait(700);
+                    continue;
+                }
+                openLooks++;
 
                 pick = offers.FirstOrDefault(o => Game.SameHeist(o.Name, S.StartHeist) && (o.Start != null || o.Short));
 
+                if (offers.Any(o => Game.SameHeist(o.Name, S.StartHeist) && o.Start == null && !o.Short)) pickedLocked = true;
                 if (pick == null && offers.Any(o => Game.SameHeist(o.Name, S.StartHeist) && o.Start == null && !o.Short))
                     pick = offers.Where(o => o.Start != null || o.Short).OrderByDescending(o => o.Level).FirstOrDefault();
+
+                if (pick == null && pickedLocked && offers.Any(o => o.Start == null && !o.Short))
+                {
+                    int lowestLocked = offers.Where(o => o.Start == null && !o.Short).Min(o => o.Level > 0 ? o.Level : int.MaxValue);
+                    pick = offers.Where(o => (o.Start != null || o.Short) && (o.Level <= 0 || o.Level < lowestLocked)).OrderByDescending(o => o.Level).FirstOrDefault();
+                }
             }
             if (offers == null)
             {
@@ -2071,7 +3223,7 @@ namespace IdleMafiaBot
             if (pick == null)
             {
                 SayOnce("heist pick " + S.StartHeist, "Heists: \"" + S.StartHeist + "\" wasn't found in the START A HEIST window - no heist started (looking again in an hour)");
-                SnapshotOnce("heist pick not found");
+                game.Snapshot("heist pick not found", 60);
                 game.CloseHeistOffers(close);
                 nextHeistStart = DateTime.UtcNow.AddMinutes(60);
                 return;
@@ -2081,6 +3233,7 @@ namespace IdleMafiaBot
             {
 
                 SayOnce("heist energy unread " + pick.Name, "Heists: couldn't read " + pick.Name + "'s energy in the START A HEIST window - not started (again in 10 minutes)");
+                game.Snapshot("heist energy unread", 60);
                 game.CloseHeistOffers(close);
                 return;
             }
@@ -2150,9 +3303,41 @@ namespace IdleMafiaBot
                 game.Wait(1500);
                 List<HeistOffer> still;
                 using (var f = game.Capture()) still = game.ReadHeistOffers(f, out close);
+
+                string toast = still != null ? game.ReadToast(500, t => Parse.Has(t, "HEIST")) : null;
+                for (int look = 0; look < 3 && still != null && !HeistsUsedUp(toast); look++)
+                {
+                    game.Wait(1500);
+                    using (var f = game.Capture()) still = game.ReadHeistOffers(f, out close);
+                }
                 OcrLine none;
                 using (var f = game.Capture()) none = game.NoActiveHeist(f);
-                if (still == null && none == null)
+
+                if (!(still == null && none == null) && toast == null) toast = game.ReadToast(1000, t => Parse.Has(t, "HEIST"));
+                bool onBoard = toast != null && Parse.Has(toast, "ON THE BOARD");
+                if (onBoard && still != null) game.CloseHeistOffers(close);
+                bool started = (still == null && none == null) || onBoard;
+                if (!started)
+                {
+
+                    if (toast == null) toast = game.ReadToast(1000, t => Parse.Has(t, "HEIST"));
+                    for (int look = 0; look < 4 && !started && !HeistsUsedUp(toast); look++)
+                    {
+                        game.Wait(1500);
+                        using (var f = game.Capture())
+                        {
+                            OcrLine c2;
+                            var win = game.ReadHeistOffers(f, out c2);
+                            still = win;
+                            if (win != null) close = c2;
+                            string t2 = game.ToastIn(f);
+                            if (t2 != null && Parse.Has(t2, "HEIST")) toast = t2;
+                            started = HeistStartedLate(win != null, win == null ? game.NoActiveHeist(f) != null : true, win == null ? game.OwnHeistWords(f) : "", toast);
+                        }
+                    }
+                    if (started && still != null) game.CloseHeistOffers(close);
+                }
+                if (started)
                 {
                     heistEnergy = 0;
                     S.HeistsToday = HeistDay() + "|" + (HeistsToday() + 1);
@@ -2167,7 +3352,7 @@ namespace IdleMafiaBot
                 }
 
                 heistEnergy = 0;
-                string toast = game.ReadToast(1000, t => Parse.Has(t, "HEIST"));
+                if (toast == null) toast = game.ReadToast(1000, t => Parse.Has(t, "HEIST"));
                 if (HeistsUsedUp(toast))
                 {
 
@@ -2198,7 +3383,7 @@ namespace IdleMafiaBot
             int maxE = h != null && h.EnergyMax > 0 ? h.EnergyMax : int.MaxValue;
             double best = 0;
             foreach (var j in catalog)
-                if (j.TierLevel <= lv && j.Cost > 0 && j.Cost <= maxE && j.Xp > 0) best = Math.Max(best, j.XpPerEnergy);
+                if (GameData.JobOpen(j, lv, S.LastPrestige) && j.Cost > 0 && j.Cost <= maxE && j.Xp > 0) best = Math.Max(best, j.XpPerEnergy);
             return best;
         }
 
@@ -2220,12 +3405,17 @@ namespace IdleMafiaBot
             if (game.ProfileShowing() && !game.CloseProfile()) { Log("Fights: a player's profile is open and didn't close - fights wait 5 minutes"); nextFights = DateTime.UtcNow.AddMinutes(5); return 0; }
             int fought = 0, staminaLeft = -1;
             bool missed = false;
+            bool eventClosed = false;
             bool rolledUp = false;
             bool refreshed = false;
             int moved = 0;
             int calledOff = 0;
             bool respectSaid = false;
             int scoutsPaid = 0;
+            bool barAgain = false;
+
+            int overTries = 0;
+            bool lostLast = false;
 
             for (int i = 0; i < max; i++)
             {
@@ -2233,21 +3423,26 @@ namespace IdleMafiaBot
                 var h = ReadBarsSettled(i == 0 ? 6000 : 5000);
                 List<FightRow> rows;
                 bool hospital = false, war;
-                using (var f = game.Capture()) { rows = game.ReadFightRows(f, out war); if (i == 0) hospital = game.Hospitalized(f); }
-                if (hospital) { Hospital(); return fought; }
+
+                using (var f = game.Capture()) { rows = game.ReadFightRows(f, out war); if (i == 0 || lostLast) hospital = game.Hospitalized(f) && !h.HealthAtLeast(50); }
+                lostLast = false;
+
+                if (rows.Count == 0 && fought > 0) { game.Wait(400); using (var f = game.Capture()) rows = game.ReadFightRows(f, out war); }
+                int rowsAt = Environment.TickCount;
+                if (hospital && !HealWithItem()) { Hospital(h, fought > 0); return fought; }
+
+                if (S.RespectCycle && i % 3 == 0 && RespectTurn())
+                {
+                    if (!game.OpenTab(Tab.Fight)) { nextFights = DateTime.UtcNow.AddMinutes(2); return fought; }
+                    continue;
+                }
+                bool scout = S.ScoutFights && !Lowering;
                 if (BankAtMidFights(h))
                 {
-                    Log("Fights: the cash on hand is " + M(h.Cash) + ", over the " + M(S.BankAt) + " to bank at - banking between attacks");
+                    Log("Fights: the cash on hand is " + M(h.Cash) + (S.BankAt > 0 ? ", over the " + M(S.BankAt) + " to bank at" : "") + " - banking between attacks");
                     DoBank();
                     if (!game.OpenTab(Tab.Fight)) { Log("Fights: the fight list didn't come back after the bank - fights wait 5 minutes"); nextFights = DateTime.UtcNow.AddMinutes(5); return fought; }
                     continue;
-                }
-
-                if (LowForFights(h))
-                {
-                    Log("Fights: health is " + h.Health + "/" + h.HealthMax + " - player fights wait until it comes back");
-                    nextFights = DateTime.UtcNow.AddMinutes(5);
-                    return fought;
                 }
 
                 if (rows.Count == 0 && game.ProfileShowing())
@@ -2275,28 +3470,88 @@ namespace IdleMafiaBot
                     Log("Fights: the stamina bar didn't read and Roblox's own title bar is over the top bar - the bot clears it first");
                     if (FixRobloxBarNow()) continue;
                 }
+
+                if (h.Stamina < 0 && overTries < 2 && game.CloseTerritoryToasts())
+                {
+                    overTries++;
+                    game.ForgetView();
+                    continue;
+                }
+
+                if (h.Stamina < 0 && overTries < 2 && game.ProfileShowing())
+                {
+                    overTries++;
+                    if (!game.CloseProfile()) game.Snapshot("fight profile not closed", 60);
+                    game.ForgetView();
+                    continue;
+                }
+
+                if (h.Stamina < 0 && !barAgain)
+                {
+                    barAgain = true;
+                    bool shut;
+                    using (var f = game.Capture()) shut = game.CloseRulingFamily(f);
+
+                    game.Wait(shut ? 600 : 2500);
+                    game.ForgetView();
+                    var again = ReadBarsSettled(8000);
+                    if (again.Stamina >= 0) { Log("Fights: the stamina bar read on a second look" + (shut ? " (the ruling family's window closed)" : "") + ": " + again.Stamina + " / " + again.StaminaMax); h = again; }
+                }
                 if (h.Stamina < 0) { Log("Couldn't read stamina (" + game.BarLook(1) + ") - no attacks this round"); game.Snapshot("stamina unreadable at fights", 60); game.NoteFailure("the stamina bar didn't read"); break; }
                 if (reserve == AboveKept) reserve = Kept(h.StaminaMax);
                 else if (reserve < 0) reserve = Math.Max(0, h.Stamina - Kept(h.StaminaMax));
-                if (h.Stamina <= reserve) break;
+                if (h.Stamina <= reserve)
+                {
+
+                    if (S.FightItems && UseConsumable(true, "the fights") && game.OpenTab(Tab.Fight)) { staminaLeft = -1; continue; }
+                    break;
+                }
                 int spare = h.Stamina - reserve;
 
-                if (S.ScoutFights && (ownAttack < 0 || DateTime.UtcNow - ownPowerAt > TimeSpan.FromMinutes(30)))
+                if (i == 0 && rehit != null)
+                {
+                    var p = rehit; rehit = null;
+                    if (DateTime.UtcNow < p.Until && S.WhaleHunt && S.WhaleHitsNow > 1 && max > 1)
+                    {
+                        fought += HitAgain(p.Target, p.Took, reserve, ref staminaLeft, p.Hit);
+                        staminaLeft = -1;
+                        continue;
+                    }
+                }
+
+                if (scout && (ownAttack < 0 || DateTime.UtcNow - ownPowerAt > TimeSpan.FromMinutes(30)))
                 {
                     var own = game.ReadOwnProfile();
-                    if (own == null || game.ProfileShowing())
+                    bool showing = game.ProfileShowing();
+
+                    if (own == null && !showing && S.LastAttackPower > 0 && S.LastDefensePower > 0)
+                    {
+                        SayOnce("own profile", "Fights: your profile's numbers didn't read - using the Safehouse's attack " + S.LastAttackPower + " and defense " + S.LastDefensePower);
+                        ownAttack = S.LastAttackPower; ownDefense = S.LastDefensePower; ownPowerAt = DateTime.UtcNow;
+                    }
+                    else if (own == null || showing)
                     {
                         SayOnce("own profile", "Fights: couldn't read your own attack and defense (your profile) - fights wait 5 minutes (\"Scout players first\" is on)");
                         nextFights = DateTime.UtcNow.AddMinutes(5);
                         return fought;
                     }
-                    ownAttack = own.Attack; ownDefense = own.Defense; ownPowerAt = DateTime.UtcNow;
+                    else
+                    {
+                        ownAttack = own.Attack; ownDefense = own.Defense; ownPowerAt = DateTime.UtcNow;
+
+                        if (PowerLow(ownAttack, S.LastAttackPower) || PowerLow(ownDefense, S.LastDefensePower))
+                        {
+                            SayOnce("own profile low", "Fights: your profile read attack " + ownAttack + ", defense " + ownDefense + " - far under the Safehouse's, using its attack " + S.LastAttackPower + " and defense " + S.LastDefensePower);
+                            if (PowerLow(ownAttack, S.LastAttackPower)) ownAttack = S.LastAttackPower;
+                            if (PowerLow(ownDefense, S.LastDefensePower)) ownDefense = S.LastDefensePower;
+                        }
+                    }
                 }
                 var now = DateTime.UtcNow;
                 var ready = rows.Where(r => r.Ready && r.StaminaCost <= spare && !(fightSkip.ContainsKey(FightKey(r)) && fightSkip[FightKey(r)] > now)
-                                            && !(S.ScoutFights && BadOdds(ScoutedNow(r))) && !LeftAlone(r, now)).ToList();
+                                            && !Spared(r) && !(scout && BadOdds(ScoutedNow(r))) && (Lowering || Wanted(r) != null || !LeftAlone(r, now))).ToList();
 
-                var notHit = ready.Where(r => r.War || !HitOnList(r)).ToList();
+                var notHit = ready.Where(r => (r.War && !Program.Whale) || !HitOnList(r)).ToList();
                 if (notHit.Count == 0 && rows.Count > 0 && !refreshed && !(war && S.WarTargetsOnly))
                 {
                     refreshed = true;
@@ -2309,10 +3564,10 @@ namespace IdleMafiaBot
                 if (ready.Count == 0)
                 {
 
-                    if (fought == 0 && S.ScoutFights && rows.Any(r => r.Ready) && rows.Where(r => r.Ready).All(r => BadOdds(ScoutedNow(r))))
+                    if (fought == 0 && scout && rows.Any(r => r.Ready) && rows.Where(r => r.Ready).All(r => BadOdds(ScoutedNow(r))))
                     {
                         nextFights = now.AddMinutes(15);
-                        SayOnce("all below the odds", "Fights: every player on the list is below the " + S.FightWinChance + "% you attack at (scouted) - looking again in 15 minutes");
+                        SayOnce("all below the odds", "Fights: every player on the list is too strong for \"" + Settings.WinChanceName(S.FightWinChance) + "\" (scouted) - looking again in 15 minutes");
                         break;
                     }
 
@@ -2328,7 +3583,7 @@ namespace IdleMafiaBot
                 var cheap = ready.Where(r => r.StaminaCost == 1).ToList();
                 if (cheap.Count > 0) ready = cheap;
 
-                if (S.ScoutFights && scoutsPaid >= 3)
+                if (scout && scoutsPaid >= 3)
                 {
                     var known = ready.Where(r => ScoutedNow(r) != null).ToList();
                     if (known.Count == 0)
@@ -2340,15 +3595,21 @@ namespace IdleMafiaBot
                     ready = known;
                 }
 
-                var target = ready.OrderByDescending(r => BigPayer(r, now)).ThenByDescending(r => ExpectedRespect(r, now))
-                                  .ThenBy(r => S.ScoutFights && ScoutedNow(r) != null ? 0 : 1).ThenBy(r => r.Level < 0 ? 999 : r.Level).First();
-                if (BigPayer(target, now) > 0) Log("Fights: " + target.Name + " paid " + M(BigPayer(target, now)) + " in the last day (" + memory.Record(target.Name) + ") - attacked first");
+                FightRow target;
+                if (Program.Whale)
+                    target = Lowering ? TopDown(ready, true).First() : ready.OrderByDescending(r => BigPayer(r, now)).ThenBy(r => r.Index).First();
+                else
+                    target = ready.OrderBy(r => Wanted(r) != null ? 0 : 1).ThenByDescending(r => BigPayer(r, now)).ThenByDescending(r => ExpectedRespect(r, now))
+                                  .ThenBy(r => scout && ScoutedNow(r) != null ? 0 : 1).ThenBy(r => r.Level < 0 ? 999 : r.Level).First();
+                if (Program.Whale) { if (!Lowering && BigPayer(target, now) > 0) Log("Fights: " + target.Name + " paid " + M(BigPayer(target, now)) + " in the last day (" + memory.Record(target.Name) + ") - attacked first"); }
+                else if (Wanted(target) != null) Log("Fights: " + target.Name + (target.Family.Length > 0 ? " (" + target.Family + ")" : "") + " is on your attack-first list (\"" + Wanted(target) + "\") - attacked first");
+                else if (BigPayer(target, now) > 0) Log("Fights: " + target.Name + " paid " + M(BigPayer(target, now)) + " in the last day (" + memory.Record(target.Name) + ") - attacked first");
                 else if (!respectSaid && ExpectedRespect(target, now) > 0)
                 {
                     respectSaid = true;
                     Log(string.Format(CultureInfo.InvariantCulture, "Fights: {0} is the best respect bet right now (+{1:0.0} expected)", target.Name, ExpectedRespect(target, now)));
                 }
-                if (S.ScoutFights && ScoutedNow(target) == null)
+                if (scout && ScoutedNow(target) == null)
                 {
 
                     bool may = spare >= target.StaminaCost + 1, paid;
@@ -2373,11 +3634,11 @@ namespace IdleMafiaBot
                     var s = scouted[FightKey(target)] = new Scouted { Attack = p.Attack, Defense = p.Defense, At = DateTime.UtcNow };
                     Log(string.Format(CultureInfo.InvariantCulture, "Fights: scouted a {0}player{1} - attack {2:N0}, defense {3:N0} (yours {4:N0} attack, {5:N0} defense): {6}% to win, {7}",
                                       target.Level > 0 ? "level " + target.Level + " " : "", paid ? "" : " (scouted before)", s.Attack, s.Defense, ownAttack, ownDefense,
-                                      WinChance(ownAttack, s.Defense), BadOdds(s) ? "left alone, you asked for " + S.FightWinChance + "%" : "attacking"));
+                                      WinChance(ownAttack, s.Defense), BadOdds(s) ? "left alone, you asked for \"" + Settings.WinChanceName(S.FightWinChance) + "\"" : "attacking"));
                     continue;
                 }
 
-                if (!game.Attack(target))
+                if (!game.Attack(target, Environment.TickCount - rowsAt < 1000))
                 {
                     if (++moved >= 3)
                     {
@@ -2395,9 +3656,34 @@ namespace IdleMafiaBot
                 string result = game.FinishFight(15000);
                 if (result == null)
                 {
-                    bool inHospital;
-                    using (var f = game.Capture()) inHospital = game.Hospitalized(f);
-                    if (inHospital) { Hospital(); return fought; }
+                    bool inHospital, banner;
+                    using (var f = game.Capture()) { banner = game.Hospitalized(f); inHospital = Game.TopRightYouHospitalized(f); }
+
+                    if (!inHospital) inHospital = Game.YouHospitalized(game.LastFightRefusal) || Game.YouHospitalized(game.LastFightToast);
+                    if (!inHospital && game.AfterAttack != null)
+                        using (var after = new Frame((System.Drawing.Bitmap)game.AfterAttack.Clone())) inHospital = Game.TopRightYouHospitalized(after);
+
+                    if (!inHospital && banner && !h.HealthAtLeast(50)) inHospital = true;
+                    else if (!inHospital && banner) game.Snapshot("hospital banner at good health", 60, failure: false);
+                    if (inHospital)
+                    {
+                        if (HealWithItem() && game.OpenTab(Tab.Fight)) continue;
+                        Hospital(h, fought > 0);
+                        return fought;
+                    }
+
+                    if (!eventClosed)
+                    {
+                        bool closed;
+                        using (var f = game.Capture()) closed = game.CloseEventPopup(f);
+                        if (closed)
+                        {
+                            eventClosed = true;
+                            game.ForgetAfterAttack();
+                            if (!game.OpenTab(Tab.Fight)) return fought;
+                            continue;
+                        }
+                    }
 
                     string why = game.LastFightRefusal;
 
@@ -2412,6 +3698,15 @@ namespace IdleMafiaBot
                     }
 
                     if (Game.DailyLimit(why)) { DailyLimit(target); continue; }
+
+                    int needs = Game.StaminaNeeded(why);
+                    if (needs >= 0)
+                    {
+                        fightSkip[FightKey(target)] = DateTime.UtcNow.AddMinutes(10);
+                        Log("Fights: the game says " + (target.Name.Length > 0 ? target.Name : "a level " + target.Level + " player") + " takes "
+                            + (needs > 0 ? needs.ToString() : "more") + " stamina (" + Math.Max(0, h.Stamina) + " left) - another one");
+                        continue;
+                    }
 
                     int shield = Game.ShieldSeconds(why);
                     if (shield >= 0)
@@ -2461,6 +3756,7 @@ namespace IdleMafiaBot
                     nextFights = DateTime.UtcNow.AddMinutes(5);
                     return fought;
                 }
+                game.ForgetAfterAttack();
                 fought++;
                 missed = false;
                 calledOff = 0;
@@ -2469,18 +3765,31 @@ namespace IdleMafiaBot
                 staminaLeft = h.Stamina - target.StaminaCost;
                 Count.Fights++;
                 if (result.StartsWith("VICTORY")) Count.Wins++;
-                else if (result.StartsWith("DEFEAT")) Count.Losses++;
+                else if (result.StartsWith("DEFEAT")) { Count.Losses++; lostLast = true; }
                 if (target.War) Log(string.Format("Fight vs war target {0}: {1}", target.Name.Length > 0 ? target.Name : "#" + (target.Index + 1), result));
                 else Log(string.Format("Fight vs level {0} player: {1}", target.Level, result));
 
                 bool won = result.StartsWith("VICTORY");
                 double took = won && target.Name.Length > 0 && (S.WhaleHunt || S.RememberPlayers) ? WinTook(h.Cash) : -1;
-                Remember(target, won, result, took);
-                SayOnce("respect " + DateTime.UtcNow.ToString("yyyyMMddHH"), "Fights: " + memory.RespectSummary(DateTime.UtcNow));
+                if (Lowering) Won(target, result, took); else Remember(target, won, result, took);
+                BigWinPing(target.Name, took);
+
+                if (Lowering && won && !(S.WhaleHunt && took >= S.WhaleCash)) fightSkip[FightKey(target)] = DateTime.UtcNow.AddHours(6);
+
+                string summary = memory.RespectSummary(DateTime.UtcNow);
+                if (!summary.StartsWith("no ")) SayOnce("respect " + DateTime.UtcNow.ToString("yyyyMMddHH"), "Fights: " + summary);
 
                 if (S.WhaleHunt && S.WhaleHitsNow > 1 && won && target.Name.Length > 0 && max > 1 && took >= S.WhaleCash) fought += HitAgain(target, took, reserve, ref staminaLeft);
             }
             return fought;
+        }
+
+        void BigWinPing(string name, double took)
+        {
+
+            if (!Program.Whale && !S.WhaleHunt) return;
+            if (took < 0 || took < S.WhaleCash || string.IsNullOrEmpty(name)) return;
+            Discord.Post(Ping.BigWin, "💰 Big win", name + " paid " + M(took), Shot, Discord.Gold);
         }
 
         double WinTook(double cashBefore)
@@ -2492,51 +3801,85 @@ namespace IdleMafiaBot
             return cashBefore >= 0 && after.Cash >= 0 ? Math.Max(0, after.Cash - cashBefore) : -1;
         }
 
-        int HitAgain(FightRow target, double took, int reserve, ref int staminaLeft)
+        int HitAgain(FightRow target, double took, int reserve, ref int staminaLeft, int from = 0)
         {
             string name = target.Name;
             int hits = S.WhaleHitsNow;
-            Log("Fights: the win on " + name + " took " + M(took) + " - banking it and hitting again (up to " + hits + " hits, while each takes " + M(S.WhaleCash) + " or more)");
+            if (from > 0) Log("Fights: back to " + name + " after you used " + Device + " - hit " + from + " of " + hits + " next");
+            else Log("Fights: the win on " + name + " took " + M(took) + (S.Bank ? " - banking it and hitting again (up to " : " - hitting again (up to ") + hits + " hits, while each takes " + M(S.WhaleCash) + " or more)");
             int more = 0;
-            for (int hit = 2; hit <= hits; hit++)
+            bool cutOff = false;
+            try
             {
+            for (int hit = from > 0 ? from : 2; hit <= hits; hit++)
+            {
+                rehit = new Rehit { Target = target, Took = took, Hit = hit, Until = DateTime.UtcNow.AddMinutes(10) };
+                game.CloseAttackHistory();
                 if (S.Bank && Can(Tab.Bank)) DoBank();
                 if (!game.OpenTab(Tab.Fight)) return more;
                 Game.AttackEntry e = null;
 
                 game.AttackHistoryToTop();
-                int end = Environment.TickCount + 60000, missing = Environment.TickCount + 10000;
+                int end = Environment.TickCount + 60000, missing = Environment.TickCount + 25000, listFrom = Environment.TickCount + 15000;
                 List<Game.AttackEntry> read = null;
+                FightRow onList = null;
+                int reopened = 0;
                 while (true)
                 {
-                    using (var f = game.Capture()) read = game.ReadAttackHistory(f);
+                    Tab? page;
+                    using (var f = game.Capture())
+                    {
+                        page = game.SelectedTab(f);
+                        read = page == null || page == Tab.Fight ? game.ReadAttackHistory(f) : new List<Game.AttackEntry>();
+
+                        if (page == Tab.Fight && Environment.TickCount - listFrom >= 0 && !read.Any(x => Game.SamePlayer(x.Name, name)))
+                            onList = game.ReadFightRows(f).FirstOrDefault(r => r.Ready && r.Name.Length > 0 && Game.SamePlayer(r.Name, name));
+                    }
+                    if (onList != null) break;
+
+                    if (page != null && page != Tab.Fight)
+                    {
+                        if (game.Win.UserInputSinceBot()) throw new UserBusyException();
+                        if (reopened < 2)
+                        {
+                            reopened++;
+                            Log("Fights: the Fight page wasn't open any more while waiting for " + name + "'s entry - opened again");
+                            if (!game.OpenTab(Tab.Fight)) return more;
+                            game.AttackHistoryToTop();
+                            missing = Environment.TickCount + 25000;
+                            end = Math.Max(end, Environment.TickCount + 40000);
+                            continue;
+                        }
+                    }
                     e = read.FirstOrDefault(x => Game.SamePlayer(x.Name, name));
 
                     if (e == null && read.Count > 0 && Game.CloseName(read[0].Name, name)) e = read[0];
                     if ((e != null && (e.Again != null || e.Limit)) || end - Environment.TickCount <= 0) break;
                     if (e == null && missing - Environment.TickCount <= 0) break;
-                    if (e == null) game.AttackHistoryToTop();
+                    if (e == null) { game.HistoryCovered = read.Count == 0; game.AttackHistoryToTop(); }
                     game.Wait(2000);
                 }
 
                 if (e != null && e.Limit && e.Again == null) { DailyLimit(target); break; }
-                if (e == null)
+                if (e == null && onList != null) SayOnce("rehit from list", "Fights: " + name + "'s entry didn't show in the attack history - hit again from the fight list");
+                else if (e == null)
                 {
 
                     Log("Fights: " + name + " isn't in the attack history (" + (read == null || read.Count == 0 ? "no entry of yours read" : "read: " + string.Join(", ", read.Select(x => "'" + x.Name + "'"))) + ") - on with the list");
                     game.Snapshot("attack history entry not found", 60);
                     break;
                 }
-                if (e.Again == null) { Log("Fights: no ATTACK AGAIN for " + name + " within a minute - on with the list"); break; }
+                if (e != null && e.Again == null) { Log("Fights: no ATTACK AGAIN for " + name + " within a minute - on with the list"); break; }
                 var h = ReadBarsSettled(5000);
                 if (h.Stamina < 0 || h.Stamina - reserve < target.StaminaCost) break;
-                game.AttackAgain(e);
+                if (e != null) game.AttackAgain(e);
+                else if (!game.Attack(onList)) { Log("Fights: " + name + "'s ATTACK on the fight list moved - on with the list"); break; }
                 string result = game.FinishFight(15000);
                 if (result == null)
                 {
                     bool inHospital;
-                    using (var f = game.Capture()) inHospital = game.Hospitalized(f);
-                    if (inHospital) { Hospital(); break; }
+                    using (var f = game.Capture()) inHospital = game.Hospitalized(f) && !h.HealthAtLeast(50);
+                    if (inHospital) { Hospital(h, true); break; }
                     if (Game.DailyLimit(game.LastFightRefusal)) { DailyLimit(target); break; }
                     Log("Fights: hitting " + name + " again didn't start" + (game.FightCalledOff ? " (the game closed the fight window without a fight)" : "")
                         + (game.LastFightRefusal != null ? " (the game said: " + game.LastFightRefusal + ")" : "") + " - on with the list");
@@ -2549,15 +3892,23 @@ namespace IdleMafiaBot
                 if (result.StartsWith("VICTORY")) Count.Wins++;
                 else if (result.StartsWith("DEFEAT")) Count.Losses++;
                 double got = result.StartsWith("VICTORY") ? WinTook(h.Cash) : -1;
-                Remember(target, result.StartsWith("VICTORY"), result, got);
+                if (Lowering) Won(target, result, got); else Remember(target, result.StartsWith("VICTORY"), result, got);
                 Log(string.Format("Fight vs {0} again (hit {1} of {2}): {3}{4}", name, hit, hits, result, got >= 0 ? " - took " + M(got) : ""));
+                BigWinPing(name, got);
                 if (got < S.WhaleCash) break;
             }
+            }
+            catch (UserBusyException) { cutOff = true; throw; }
+            finally { if (!cutOff) rehit = null; }
 
+            game.CloseAttackHistory();
             if (S.Bank && Can(Tab.Bank)) DoBank();
             game.OpenTab(Tab.Fight);
             return more;
         }
+
+        sealed class Rehit { public FightRow Target; public double Took; public int Hit; public DateTime Until; }
+        Rehit rehit;
 
         FightMemory memory;
 
@@ -2575,7 +3926,7 @@ namespace IdleMafiaBot
             if (result.StartsWith("VICTORY"))
             {
                 if (took < 0) took = game.LastFightCash >= 0 ? game.LastFightCash : game.LastFightPending ? -1 : Game.LastMoney(result);
-                if (took > 0) Count.FightCash += took;
+                if (took > 0) { Count.FightCash += took; NoteDayBest(r.Name, took); }
             }
         }
 
@@ -2642,6 +3993,60 @@ namespace IdleMafiaBot
             return true;
         }
 
+        string Wanted(FightRow r) { return Program.Whale ? null : AttackFirst(S.AttackFirst, r); }
+
+        internal static string AttackFirst(string list, FightRow r)
+        {
+            string e = NeverAttack(list, r);
+            return string.IsNullOrEmpty(e) ? null : e;
+        }
+
+        bool Spared(FightRow r)
+        {
+            string e = NeverAttack(S.NeverAttack, r);
+            if (e == null) return false;
+            SayOnce("never attack " + FightKey(r), "Fights: " + (r.Name.Length > 0 ? r.Name : "a player whose name didn't read") + (r.Family.Length > 0 ? " (" + r.Family + ")" : "")
+                    + " left alone - " + (r.Name.Length > 0 ? "\"" + e + "\" is on your never-attack list" : "your never-attack list can't be checked without the name"));
+            return true;
+        }
+
+        internal static string NeverAttack(string list, FightRow r)
+        {
+            var entries = NeverAttackEntries(list);
+            if (entries.Count == 0) return null;
+            int badge;
+            string name = Parse.Key(Game.SplitPrestige(r.Name, out badge)), fam = Parse.Key(r.Family);
+            foreach (var e in entries)
+            {
+                string k = Parse.Key(e);
+                if (k.Length == 0) continue;
+                if (name.Length > 0 && (name == k || (k.Length >= 6 && View.Distance(name, k) <= 1))) return e;
+                if (fam.Length > 0 && FamilyHolds(fam, k)) return e;
+            }
+            if (name.Length > 0) return null;
+
+            if (fam.Length > 0 && entries.All(e => !RobloxNameLike(e))) return null;
+            return "";
+        }
+
+        static bool FamilyHolds(string fam, string k)
+        {
+            if (fam == k || (k.Length >= 4 && fam.Contains(k))) return true;
+            if (k.Length >= 6)
+                for (int i = 0; i + k.Length - 1 <= fam.Length; i++)
+                    for (int n = k.Length - 1; n <= k.Length + 1 && i + n <= fam.Length; n++)
+                        if (View.Distance(fam.Substring(i, n), k) <= 1) return true;
+            return false;
+        }
+
+        static bool RobloxNameLike(string e) { return Regex.IsMatch((e ?? "").Trim(), @"^[A-Za-z0-9_]{3,20}$"); }
+
+        internal static List<string> NeverAttackEntries(string list)
+        {
+            return (list ?? "").Split(new[] { ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim())
+                               .Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
         bool atWar;
 
         void SayWar(bool war, int rows)
@@ -2661,6 +4066,12 @@ namespace IdleMafiaBot
 
         bool HitOnList(FightRow r) { return HitBefore(hitOnList, r); }
 
+        internal static IEnumerable<FightRow> TopDown(IEnumerable<FightRow> rows, bool lowering)
+        {
+            if (!lowering) return rows.OrderBy(r => r.Index);
+            return rows.OrderBy(r => r.NoFamily ? 1 : 0).ThenBy(r => r.Level < 0 ? 1 : 0).ThenByDescending(r => r.Level).ThenBy(r => r.Index);
+        }
+
         internal static bool HitBefore(ICollection<string> hit, FightRow r)
         {
             string k = FightKey(r);
@@ -2675,14 +4086,26 @@ namespace IdleMafiaBot
             pressed = false;
             if (DateTime.UtcNow < refreshBrokenUntil) return false;
             var was = new HashSet<string>(before.Where(r => r.Name.Length > 0).Select(FightKey));
+            if (Program.Whale) was.UnionWith(hitOnList);
 
             var since = DateTime.UtcNow - lastRefreshPress;
             if (since < TimeSpan.FromSeconds(10.5)) game.Wait((int)(TimeSpan.FromSeconds(10.5) - since).TotalMilliseconds + 1);
+
+            if (game.ProfileShowing() && !game.CloseProfile()) game.Snapshot("fight profile not closed", 60);
+
+            game.CloseFightResult();
             if (!game.RefreshFightList())
             {
+
+                if (game.BotCheckUp())
+                {
+                    SayOnce("fight bot check", "Fights: the game's BOT CHECK lies over the list - do it " + CheckWhere + ", the bot never answers it");
+                    NoNewList();
+                    return false;
+                }
                 SayOnce("refresh not found", "Fights: couldn't find the list's round arrow (refresh) - the same players are attacked again for now");
                 game.Snapshot("fight refresh not found", 60, failure: false);
-                refreshBrokenUntil = DateTime.UtcNow.AddMinutes(2);
+                NoNewList();
                 return false;
             }
             pressed = true;
@@ -2696,19 +4119,28 @@ namespace IdleMafiaBot
                 int fresh = rows.Count(r => r.Name.Length > 0 && !HitBefore(was, r));
                 if (fresh > 0)
                 {
-                    hitOnList.Clear();
+
+                    if (!Program.Whale || hitOnList.Count >= 64) hitOnList.Clear();
                     Log("Fights: everyone on the list had a hit - pressed refresh, " + fresh + " new players");
                     SnapshotOnce("fight list refreshed");
                     return true;
                 }
                 int ms = Environment.TickCount - start;
-                if (ms >= 8000 || (!loading && ms >= 3000)) break;
+
+                if (ms >= 30000 || (!loading && ms >= 3000)) break;
                 game.Wait(600);
             }
             SayOnce("refresh changed nothing", "Fights: refresh brought no new players - the same ones are attacked again for now");
-            game.Snapshot("fight refresh changed nothing", 60, failure: false);
-            refreshBrokenUntil = DateTime.UtcNow.AddMinutes(2);
+
+            SnapshotOnce("fight refresh changed nothing");
+            NoNewList();
             return false;
+        }
+
+        void NoNewList()
+        {
+            if (Program.Whale) hitOnList.Clear();
+            else refreshBrokenUntil = DateTime.UtcNow.AddMinutes(2);
         }
 
         sealed class Scouted { public int Attack, Defense; public DateTime At; }
@@ -2724,7 +4156,7 @@ namespace IdleMafiaBot
 
         bool BadOdds(Scouted s)
         {
-            return s != null && ownAttack > 0 && WinChance(ownAttack, s.Defense) < S.FightWinChance;
+            return s != null && ownAttack > 0 && WinChance(ownAttack, s.Defense) < Settings.WinChanceStep(S.FightWinChance);
         }
 
         internal const double FightRoll = 0.20;
@@ -2740,25 +4172,26 @@ namespace IdleMafiaBot
             return (int)Math.Round(100 * Math.Max(0, Math.Min(1, wins / (x2 - x1))));
         }
 
-        bool LowForFights(Header h)
-        {
-            return S.FightLowHealth > 0 && h.Health >= 0 && h.HealthMax > 0 && h.Health * 100 < S.FightLowHealth * h.HealthMax;
-        }
-
         public bool CollectFights;
 
-        static string FightKey(FightRow r) { return r.Name.Length > 0 ? Parse.Key(r.Name) : "#" + r.Index + " L" + r.Level; }
+        static string FightKey(FightRow r) { return r.Name.Length > 0 ? Parse.Key(Game.PlayerName(r.Name)) : "#" + r.Index + " L" + r.Level; }
 
-        void Hospital()
+        void Hospital(Header h = null, bool afterFights = false)
         {
 
-            if (DateTime.UtcNow - hospitalSaid > TimeSpan.FromMinutes(30)) Log("You're in the hospital - player fights wait until your health is back");
+            string health = h != null && h.Health >= 0 && h.HealthMax > 0 ? " (health " + h.Health + "/" + h.HealthMax + ")" : "";
+            if (afterFights || DateTime.UtcNow - hospitalSaid > TimeSpan.FromMinutes(30))
+                Log("You're in the hospital" + health + " - player fights wait until your health is back, a look every 2 minutes");
             hospitalSaid = DateTime.UtcNow;
-            nextFights = DateTime.UtcNow.AddMinutes(15);
+
+            nextFights = DateTime.UtcNow.AddMinutes(2);
         }
 
         DateTime hospitalSaid = DateTime.MinValue;
         string pointsSaid;
+        string pointsStopped;
+
+        string PointsStopKey() { return S.Account + "|" + S.PointsStat + "|" + S.PointsStop(S.PointsStat); }
 
         bool feeSaid;
         int bankUnconfirmed;
@@ -2783,10 +4216,14 @@ namespace IdleMafiaBot
 
         bool cashOut;
 
-        bool WithdrawFor(double need, bool bigBuy) { return WithdrawUpTo(need, bigBuy, need); }
+        bool WithdrawFor(double need, bool bigBuy) { double floor; return WithdrawKeeping(need, bigBuy, need, 0, out floor); }
 
-        bool WithdrawUpTo(double need, bool bigBuy, double upTo)
+        bool WithdrawUpTo(double need, bool bigBuy, double upTo) { double floor; return WithdrawKeeping(need, bigBuy, upTo, 0, out floor); }
+
+        bool WithdrawKeeping(double need, bool bigBuy, double upTo, double keep, out double floor)
         {
+            floor = Math.Max(0, keep);
+            outOnHand = outRead = -1;
             if (!CanWithdraw() || need <= 0) return false;
             if (!bigBuy && BankFee() != 0) return false;
             double cash = CashNow();
@@ -2794,11 +4231,12 @@ namespace IdleMafiaBot
 
             double banked;
             using (var f = game.Capture()) banked = game.ReadHeader(f).Banked;
-            if (banked < 0 || cash + banked < need) return false;
+            long amount;
+            bool all;
+            double after;
+            if (!WithdrawPlan(need, upTo, cash, banked, keep, out amount, out all, out after)) return false;
             nextBank = DateTime.UtcNow;
 
-            long amount = AmountToWithdraw(Math.Max(need, upTo), cash, banked);
-            if (amount <= 0 && upTo > need) amount = AmountToWithdraw(need, cash, banked);
             if (amount > 0)
             {
                 string why;
@@ -2809,6 +4247,9 @@ namespace IdleMafiaBot
                     Log("Bank: took " + M(amount) + " out for a purchase with the typed amount (" + typed + ")");
                     SnapshotOnce("bank withdraw amount");
                     cashOut = true;
+                    floor = after;
+                    outOnHand = cash + amount;
+                    outRead = cash;
                     return true;
                 }
                 if (typed != null)
@@ -2825,6 +4266,7 @@ namespace IdleMafiaBot
                 }
                 return false;
             }
+            if (!all) return false;
             string msg = game.WithdrawAll();
             if (msg == null) return false;
             if (msg == Game.BankUnchanged)
@@ -2837,7 +4279,56 @@ namespace IdleMafiaBot
             Log("Bank: took the cash out for a purchase (" + msg.Trim() + ")");
             SnapshotOnce("bank withdraw");
             cashOut = true;
+            floor = after;
+            outOnHand = outRead = cash + banked;
             return true;
+        }
+
+        internal static bool WithdrawPlan(double need, double upTo, double cash, double banked, double keep, out long amount, out bool all, out double floor)
+        {
+            amount = 0;
+            all = false;
+            floor = Math.Max(0, keep);
+            if (need <= 0 || cash < 0 || cash >= need) return false;
+            double target = WithdrawTarget(need, upTo, cash, banked, keep);
+            if (target <= 0) return false;
+            amount = AmountToWithdraw(target, cash, banked);
+            if (amount <= 0 && upTo > need) amount = AmountToWithdraw(need, cash, banked);
+            if (amount > 0)
+            {
+                floor = KeepOnHand(keep, banked - amount);
+
+                if (floor > 0 && FreeCash(cash, banked, keep) < need * 1.01) { amount = 0; floor = Math.Max(0, keep); return false; }
+                return true;
+            }
+            amount = 0;
+
+            if (cash + banked < (need + Math.Max(0, keep)) * 1.005) return false;
+            all = true;
+            return true;
+        }
+
+        internal static double KeepOnHand(double keep, double banked) { return Math.Max(0, keep - Math.Max(0, banked)); }
+
+        internal static double FreeCash(double cash, double banked, double keep) { return cash < 0 ? -1 : cash + Math.Max(0, banked) - Math.Max(0, keep); }
+
+        internal static double WithdrawTarget(double need, double upTo, double cash, double banked, double keep)
+        {
+            if (need <= 0 || cash < 0 || banked < 0) return 0;
+            double free = FreeCash(cash, banked, keep);
+            if (free < need) return 0;
+            return Math.Min(Math.Max(need, upTo), free);
+        }
+
+        double KeepFloor(double keep, bool anyFee) { double floor = KeepFloorRead(keep, anyFee); return floor < 0 ? keep : floor; }
+
+        double KeepFloorRead(double keep, bool anyFee)
+        {
+            if (keep <= 0) return 0;
+            if (!CanWithdraw() || (!anyFee && BankFee() != 0)) return keep;
+            double banked;
+            using (var f = game.Capture()) banked = game.ReadHeader(f).Banked;
+            return banked < 0 ? -1 : KeepOnHand(keep, banked);
         }
 
         internal static long AmountToWithdraw(double target, double cash, double banked)
@@ -2851,10 +4342,28 @@ namespace IdleMafiaBot
             return (long)x;
         }
 
-        void DepositBack()
+        void DepositBack(double spent = -1)
         {
+            double onHand = outOnHand, read = outRead;
+            outOnHand = outRead = -1;
             if (BankFee() != 0) { nextBank = DateTime.UtcNow; return; }
+            var bankedAt = lastBank;
             DoBank();
+
+            double back = game.DepositCashBefore, gone = lastBank != bankedAt ? OnHandGone(onHand, read, spent, back) : 0;
+            if (gone > 0)
+                Log("Bank: " + M(gone) + " of the cash taken out is gone - " + M(back) + " went back in, " + M(onHand - spent) + " was left after the purchase (an attack while it was on hand?)");
+        }
+
+        double outOnHand = -1, outRead = -1;
+
+        internal static double OnHandGone(double onHand, double read, double spent, double back)
+        {
+            if (onHand <= 0 || spent < 0 || back < 0) return 0;
+            double expect = onHand - spent;
+            if (expect <= 0) return 0;
+            double gone = expect - back;
+            return gone > Math.Max(expect * 0.01, (Math.Max(0, read) + back) * 0.01) ? gone : 0;
         }
 
         static bool BigBuy(string task) { return task == "properties" || task == "safehouse upgrade"; }
@@ -2873,7 +4382,9 @@ namespace IdleMafiaBot
 
         bool BankAtMidFights(Header h)
         {
-            return S.Bank && S.BankAt > 0 && h.Cash >= S.BankAt && Can(Tab.Bank) && !AutoRollHoldsBank() && DateTime.UtcNow - lastBank >= TimeSpan.FromSeconds(30);
+            if (!S.Bank || h.Cash <= 0 || !Can(Tab.Bank) || AutoRollHoldsBank()) return false;
+            var since = DateTime.UtcNow - lastBank;
+            return S.BankAt > 0 ? h.Cash >= S.BankAt && since >= TimeSpan.FromSeconds(30) : since >= TimeSpan.FromMinutes(BankMinutes);
         }
 
         internal bool BankJustRan(DateTime now) { return !cashOut && now - lastBank < TimeSpan.FromSeconds(15); }
@@ -2924,7 +4435,7 @@ namespace IdleMafiaBot
 
             if (NothingToDeposit(msg)) { Log("Bank: nothing to deposit"); return; }
             Count.Deposits++;
-            bool toast = !msg.StartsWith("the notification didn't show");
+            bool toast = !msg.StartsWith("the notification didn't show") && !msg.StartsWith(Game.ByCard);
             string line = toast ? TidyDeposit(msg) : "deposited (" + msg + ")";
 
             if (toast && !line.StartsWith("deposited $") && game.DepositCashBefore > 0) line += " - about " + M(game.DepositCashBefore) + " (the cash on hand before it)";
@@ -2979,24 +4490,36 @@ namespace IdleMafiaBot
         DateTime accountFirstVote;
         readonly object accountLock = new object();
 
+        readonly HashSet<string> badgeReads = new HashSet<string>();
+
         bool NoteAccount(string name)
         {
             if (!Accounts.Plausible(name)) return false;
-            name = name.Trim();
+            string raw = name.Trim();
+            name = Accounts.Known(dir, raw);
             lock (accountLock)
             {
                 string whose = Whose();
+
+                if (badgeReads.Contains(name + "|" + whose)) return false;
                 if (!IsOther(name, whose))
                 {
                     accountSeen = null; accountVotes = 0;
                     if (S.Account.Length == 0) Adopt(name);
+
+                    if (S.Account.Length > 0 && Accounts.ZeroSpelling(S.Account, raw) && !Directory.Exists(Accounts.Folder(dir, raw)))
+                    {
+                        zeroVotes = zeroSeen == raw ? zeroVotes + 1 : 1;
+                        zeroSeen = raw;
+                        if (zeroVotes >= 3) { zeroSeen = null; zeroVotes = 0; RenameAccount(raw, true); }
+                    }
                     return false;
                 }
 
                 var now = DateTime.UtcNow;
                 bool known = Directory.Exists(Accounts.Folder(dir, name));
 
-                bool strict = !known || Accounts.Same(name, whose);
+                bool strict = !known || Accounts.Same(name, whose) || Accounts.Slip(name, whose);
                 bool same = accountSeen != null && (strict ? name == accountSeen : Accounts.Same(name, accountSeen));
                 if (!same) { accountSeen = name; accountVotes = 1; accountFirstVote = now; return true; }
                 accountVotes++;
@@ -3005,12 +4528,30 @@ namespace IdleMafiaBot
                 if (strict)
                 {
 
-                    string again = (NameAgain ?? ReadNameAgain)();
-                    if (Accounts.Tidy(again) != name)
+                    string again = Accounts.Known(dir, (NameAgain ?? ReadNameAgain)());
+                    if (!Accounts.Alike(again, name))
                     {
-                        SayOnce("account again " + name + "|" + again, "Account: the top bar read \"" + name + "\" for a minute, but once more at another zoom \""
-                                + (again ?? "nothing") + "\" - not taken as another account");
-                        return true;
+
+                        if (Accounts.Plausible(again) && !IsOther(Accounts.Known(dir, again), whose) && whose.Length >= 3
+                            && name.StartsWith(whose, StringComparison.OrdinalIgnoreCase) && name.Length - whose.Length <= 3)
+                        {
+                            badgeReads.Add(name + "|" + whose);
+                            Log("Account: the top bar reads \"" + name + "\", but alone \"" + again + "\" - the same account, its prestige badge read onto the name");
+                            return false;
+                        }
+
+                        if (Accounts.Plausible(again) && Accounts.Same(again, name))
+                        {
+                            name = again;
+                            if (!IsOther(name, whose)) return false;
+                            known = Directory.Exists(Accounts.Folder(dir, name));
+                        }
+                        else
+                        {
+                            SayOnce("account again " + name + "|" + again, "Account: the top bar read \"" + name + "\" for a minute, but once more at another zoom \""
+                                    + (again ?? "nothing") + "\" - not taken as another account");
+                            return true;
+                        }
                     }
                 }
                 if (S.Account.Length == 0) S.Account = whose;
@@ -3024,7 +4565,7 @@ namespace IdleMafiaBot
         bool OtherAccount(string name)
         {
             if (!Accounts.Plausible(name)) return false;
-            lock (accountLock) return IsOther(name.Trim(), Whose());
+            lock (accountLock) return IsOther(Accounts.Known(dir, name.Trim()), Whose());
         }
 
         string Whose()
@@ -3035,6 +4576,8 @@ namespace IdleMafiaBot
 
         bool IsOther(string name, string whose)
         {
+
+            if (whose.Length > 0 && Accounts.Alike(name, whose)) return false;
             bool own = whose.Length > 0 && !string.Equals(Profile.Key(name), Profile.Key(whose), StringComparison.OrdinalIgnoreCase)
                        && Directory.Exists(Accounts.Folder(dir, name));
             return whose.Length > 0 && (own || !Accounts.Same(name, whose));
@@ -3062,6 +4605,7 @@ namespace IdleMafiaBot
                 if (o.Unreadable != null) S.Unreadable = o.Unreadable;
                 level = S.LastLevel;
                 crewUnequipped = S.CrewGearOff;
+                ownOpenBefore = S.CrewOpenBefore;
             }
             if (catalogBuiltIn && File.Exists(jobs))
             {
@@ -3087,7 +4631,8 @@ namespace IdleMafiaBot
             {
                 Directory.CreateDirectory(Accounts.Folder(dir, S.Account));
                 S.Save(Accounts.Ini(dir, S.Account), true);
-                S.Save(Path.Combine(dir, "IdleMafiaBot.ini"));
+                SavedOwn();
+                if (lead == null) S.Save(Path.Combine(dir, "IdleMafiaBot.ini"));
                 GameData.SaveCatalog(Accounts.Jobs(dir, S.Account), Catalog);
                 GameData.SaveCatalog(catalogFile, Catalog);
             }
@@ -3101,7 +4646,8 @@ namespace IdleMafiaBot
             SaveAccount();
             string ini = Accounts.Ini(dir, name), jobs = Accounts.Jobs(dir, name);
             bool known = File.Exists(ini);
-            var theirs = known ? Settings.Load(ini) : new Settings();
+
+            var theirs = known ? Settings.Load(ini) : Accounts.NewFrom(S);
             S.TakeAccountFields(theirs);
             if (theirs.Unreadable != null)
             {
@@ -3118,14 +4664,17 @@ namespace IdleMafiaBot
             ResetAccountState(before);
             SaveAccount();
             Log(known ? "Account: " + name + " is playing now. Its own settings and job list are back (" + before + "'s are kept)."
-                      : "Account: " + name + " is new here. It gets a new player's settings and the game's job list; " + before + "'s are kept for when it's back.");
+                      : "Account: " + name + " is new here: it starts with " + before + "'s settings and the game's job list.");
             var cc = CatalogChanged;
             if (cc != null) cc();
             var h = AccountChanged;
             if (h != null) h(name);
         }
 
-        void RenameAccount(string name)
+        string zeroSeen;
+        int zeroVotes;
+
+        void RenameAccount(string name, bool zeros = false)
         {
             string before = S.Account, from = Accounts.Folder(dir, before), to = Accounts.Folder(dir, name);
             try { if (Directory.Exists(from) && !Directory.Exists(to)) Directory.Move(from, to); }
@@ -3133,7 +4682,8 @@ namespace IdleMafiaBot
             S.Account = name;
             memory = new FightMemory(MemoryFile(S.Account));
             SaveAccount();
-            Log("Account: " + name + " - the same account as \"" + before + "\" (a part of its name was read before). Its settings and job list go on under the whole name (accounts\\" + Profile.Key(name) + ").");
+            Log("Account: " + name + " - the same account as \"" + before + "\" (" + (zeros ? "its small o was read as a 0 before" : "a part of its name was read before")
+                + "). Its settings and job list go on under the " + (zeros ? "right" : "whole") + " name (accounts\\" + Profile.Key(name) + ").");
             var h = AccountChanged;
             if (h != null) h(name);
         }
@@ -3143,22 +4693,28 @@ namespace IdleMafiaBot
             DateTime now = DateTime.UtcNow;
             nextOps = nextBosses = nextPlaytime = nextContracts = nextCrates = nextHeists = nextFights = nextBank = nextPoints = nextJobs = nextLearn = nextGameStats = now;
             nextBosses = BossesDoneUntil(now);
+            ResetExpState();
             ResetMenuNumbers();
             nextEquip = nextShop = nextSafehouse = nextProperties = nextTutorialLook = nextMarket = now;
-            nextBriefcases = nextEvents = nextGlobalBoss = now; globalBossSaid = null; badgeSig = eventsSig = null; eventsOn.Clear(); briefcasesSaid = null; briefcasesStopped = false;
+            refusedAttack = refusedDefense = -1;
+            nextBriefcases = nextEvents = nextGlobalBoss = nextKnock = now; ResetGlobalBoss(); badgeSig = eventsSig = null; eventsOn.Clear(); briefcasesSaid = null; briefcasesStopped = false; ResetSafe();
             nextHeistStart = now; heistEnergy = 0;
             ResetFamily(now);
+            LoadDefence();
             lastBank = DateTime.MinValue;
             learnedThisRun = false; foldDue = true;
             last = null;
-            propPrice = 0; propLotsOpen = -1; propReplace = false; replaceSaid = null;
+            propPrice = 0; propLotsOpen = -1; propReplace = false; replaceSaid = null; propWontBuild.Clear();
             upgradePrice = -1; nextUpgrade = now; upgradeSaid = ""; upgradeNeedsLevel = -1;
             levelBelow = int.MaxValue;
             nextCrew = nextCrewSlot = now; crewSlotPrice = -1; crewSaid = ""; bankFee = -1; feeLookedUp = null; crewInfo = null;
             nextReroll = now; rerollCrew = null; rerollEmpty = false; emptiedRarity = -1; emptiedByStats = false; rerollCash = -1; rerollSaid = null; rerollShort = false;
             listShortFails = 0; hiredRead = -1; rerollSkip.Clear(); sortStuck.Clear(); sortStuckRounds = 0;
+
+            autoRun = null; autoRollOff = false; autoRollGrey = 0; autoRollNext = autoRollRest = rollStopNext = DateTime.MinValue; rollStopTries = 0;
+            if (Running && !CheckOrScan) RestoreRun();
             lock (jobAside) jobAside.Clear(); jobMisses.Clear();
-            ownStats.Clear(); ownReadAt = DateTime.MinValue; crewUnequipped = S.CrewGearOff; gearBackFails = 0; gearBackHold = DateTime.MinValue; ownUnknownLeft = -1; ownJustRead = false;
+            ownStats.Clear(); ownReadAt = ownConfirmAt = DateTime.MinValue; crewUnequipped = S.CrewGearOff; ownOpenBefore = S.CrewOpenBefore; gearBackFails = 0; gearBackHold = DateTime.MinValue; ownUnknownLeft = -1; ownJustRead = false;
             energyRegen.Forget(); staminaRegen.Forget();
 
             ownAttack = ownDefense = -1; ownPowerAt = DateTime.MinValue; scouted.Clear(); fightSkip.Clear(); hitOnList.Clear(); refreshBrokenUntil = DateTime.MinValue;
@@ -3242,6 +4798,13 @@ namespace IdleMafiaBot
         double propPrice;
         int propLotsOpen = -1;
 
+        readonly Dictionary<string, DateTime> propWontBuild = new Dictionary<string, DateTime>();
+        bool WontBuild(Game.PropertyCard c)
+        {
+            DateTime until;
+            return c != null && propWontBuild.TryGetValue(Parse.Key(c.Name), out until) && DateTime.UtcNow < until;
+        }
+
         void DoProperties()
         {
             nextProperties = DateTime.UtcNow.AddMinutes(2);
@@ -3266,6 +4829,13 @@ namespace IdleMafiaBot
                 var lots = game.ReadBlock(cards.Where(c => c.Gold > 0).ToList(), out open);
                 if (lots == null || open < 0)
                 {
+
+                    bool shut;
+                    using (var f = game.Capture()) shut = game.CloseRulingFamily(f);
+                    if (shut) { game.Wait(600); game.ForgetView(); lots = game.ReadBlock(cards.Where(c => c.Gold > 0).ToList(), out open); }
+                }
+                if (lots == null || open < 0)
+                {
                     SayReplace("YOUR BLOCK didn't read. The bot looks again in 30 minutes.");
                     game.Snapshot("property lots not read", 60);
                     propPrice = 0; propRecheck = true;
@@ -3274,7 +4844,8 @@ namespace IdleMafiaBot
                 }
                 propLotsOpen = open;
                 double spend = SpendNow();
-                var plan = PlanProperty(cards, lots, open, S.GoldLots, () => game.GoldLotsOwned(lots), spend, S.PropertyOnly);
+                var planCards = cards.Where(c => !WontBuild(c)).ToList();
+                var plan = PlanProperty(planCards, lots, open, S.GoldLots, () => game.GoldLotsOwned(lots), spend, S.PropertyOnly);
                 if (plan.Target == null)
                 {
 
@@ -3301,8 +4872,22 @@ namespace IdleMafiaBot
                 if (cash < 0 || cash < need) { SayReplace("saving up for " + what); return; }
                 if (worst != null && !Replace(worst, plan.Target, ref took)) return;
                 string why;
-                if (!game.BuildCard(plan.Target, out why))
+                bool grey;
+                bool built = game.BuildCard(plan.Target, out why, out grey);
+
+                if (!built && !grey && (why ?? "").EndsWith("isn't showing gold") && WithdrawFor(need, true)) { took = true; built = game.BuildCard(plan.Target, out why, out grey); }
+                if (!built)
                 {
+
+                    if (grey && plan.Target.Name.Trim().Length > 0)
+                    {
+                        propWontBuild[Parse.Key(plan.Target.Name)] = DateTime.UtcNow.AddHours(12);
+                        Log("Properties: " + plan.Target.Name + " won't build (" + why + ") - left out for 12 hours, the next best goes on the lot");
+                        propRecheck = true;
+                        if (plan.Replace != null) propLotsOpen = Math.Max(1, propLotsOpen);
+                        nextProperties = DateTime.UtcNow;
+                        return;
+                    }
                     if (plan.Replace != null) { Log("Properties: the lot is free but nothing was built yet (" + why + ") - the next look builds on it"); propLotsOpen = Math.Max(1, propLotsOpen); }
                     else Log("Properties: didn't build " + plan.Target + " - " + why);
                     nextProperties = DateTime.UtcNow.AddMinutes(plan.Replace != null ? 1 : 10);
@@ -3340,6 +4925,14 @@ namespace IdleMafiaBot
 
         internal static PropertyPlan PlanProperty(List<Game.PropertyCard> cards, List<Game.BlockLot> lots, int lotsOpen, int goldLots, Func<int> goldOwned, double spend, string only = "")
         {
+
+            foreach (var c in cards.Where(c => c.Income > 0 && c.Gold <= 0))
+            {
+                var same = lots.Where(l => l.Gold <= 0 && l.Income > 0 && SameProperty(l.Name, c.Name)).Select(l => l.Income).OrderBy(x => x).ToList();
+                if (same.Count == 0) continue;
+                double mid = same[same.Count / 2];
+                if (Math.Abs(c.Income - mid) > mid * 0.1) c.Income = mid;
+            }
             var cash = cards.Where(c => c.Income > 0 && c.Gold <= 0 && c.Price > 0).ToList();
 
             if (!string.IsNullOrEmpty(only) && only.Trim().Length > 0)
@@ -3364,19 +4957,14 @@ namespace IdleMafiaBot
             Func<List<Game.PropertyCard>, Func<Game.PropertyCard, double>, Game.PropertyCard> pick = (from, worth) =>
                 from.Where(covered).OrderByDescending(worth).ThenBy(c => c.Price).FirstOrDefault() ?? from.OrderBy(c => c.Price).FirstOrDefault();
             var worstCash = Game.WorstLot(lots);
-            var better = worstCash == null ? new List<Game.PropertyCard>() : cash.Where(c => c.Income > worstCash.Income).ToList();
 
-            double rate = lots.Where(l => l.Gold <= 0 && l.Income > 0).Sum(l => l.Income);
-            Func<Game.PropertyCard, double> wait = c => covered(c) ? 0 : spend < 0 || rate <= 0 ? double.MaxValue : (c.Price * 1.01 - spend) / rate;
-            Func<List<Game.PropertyCard>, double, Game.PropertyCard> pickCash = (from, floor) =>
+            var better = worstCash == null ? new List<Game.PropertyCard>() : cash.Where(c => c.Income > worstCash.Income && !SameProperty(c.Name, worstCash.Name)).ToList();
+
+            Func<List<Game.PropertyCard>, Game.PropertyCard> pickCash = from =>
             {
                 var fair = from.Where(c => !from.Any(d => d.Price <= c.Price && d.Income >= c.Income && (d.Price < c.Price || d.Income > c.Income)))
                                .OrderBy(c => c.Price).ThenByDescending(c => c.Income).ToList();
-                if (fair.Count == 0) return null;
-                var first = fair[0];
-                if (wait(first) == double.MaxValue) return first;
-                double by = wait(first) + first.Price / Math.Max(1, first.Income - floor);
-                return fair.Where(c => c == first || wait(c) <= by).OrderByDescending(c => c.Income).First();
+                return fair.Where(covered).OrderByDescending(c => c.Income).FirstOrDefault() ?? fair.FirstOrDefault();
             };
 
             bool cashDone = cash.Count == 0 || (worstCash != null && better.Count == 0);
@@ -3392,9 +4980,9 @@ namespace IdleMafiaBot
                     if (n < goldLots) return new PropertyPlan { Target = pick(gold, c => c.Gold) };
                 }
                 if (cash.Count == 0) return new PropertyPlan { Why = "a lot is free, but no property to build on it read. The bot looks again in 30 minutes (didn't read)." };
-                return new PropertyPlan { Target = pickCash(cash, 0) };
+                return new PropertyPlan { Target = pickCash(cash) };
             }
-            if (better.Count > 0) return new PropertyPlan { Target = pickCash(better, worstCash.Income), Replace = worstCash };
+            if (better.Count > 0) return new PropertyPlan { Target = pickCash(better), Replace = worstCash };
             if (worstCash == null && !lots.Any(l => l.Gold > 0))
                 return new PropertyPlan { Why = "every lot is built on, and YOUR BLOCK's lots didn't read. The bot looks again in 30 minutes." };
             if (goldLots > 0 && gold.Count > 0)
@@ -3504,6 +5092,13 @@ namespace IdleMafiaBot
 
         double PropertyKeep() { return S.Properties && propLotsOpen > 0 && propPrice > 0 && !TutorialOn ? propPrice : 0; }
 
+        double SlotKeep()
+        {
+            double keep = S.Properties && propPrice > 0 && !TutorialOn ? propPrice : 0;
+            if (S.SafehouseUpgrade && upgradePrice > 0) keep += upgradePrice;
+            return keep;
+        }
+
         DateTime nextUpgrade;
         double upgradePrice = -1;
         int upgradeNeedsLevel = -1;
@@ -3512,21 +5107,23 @@ namespace IdleMafiaBot
         void DoSafehouseUpgrade()
         {
 
-            bool took = upgradePrice > 0 && BankFee() == 0 && WithdrawFor(upgradePrice + PropertyKeep(), true);
-            string why = DoSafehouseUpgradeHere(!took);
+            double keep = PropertyKeep(), floor = keep;
+            bool took = upgradePrice > 0 && BankFee() == 0 && WithdrawKeeping(upgradePrice, true, upgradePrice, keep, out floor);
+            if (!took) floor = KeepFloor(keep, true);
+            string why = DoSafehouseUpgradeHere(!took, floor);
 
-            if (!took && why == "saving up" && upgradePrice > 0 && WithdrawFor(upgradePrice + PropertyKeep(), true))
+            if (!took && why == "saving up" && upgradePrice > 0 && WithdrawKeeping(upgradePrice, true, upgradePrice, keep, out floor))
             {
                 took = true;
-                DoSafehouseUpgradeHere(true);
+                DoSafehouseUpgradeHere(true, floor);
             }
             if (took) DepositBack();
         }
 
-        string DoSafehouseUpgradeHere(bool sayWaiting)
+        string DoSafehouseUpgradeHere(bool sayWaiting, double keep)
         {
             nextUpgrade = DateTime.UtcNow.AddMinutes(10);
-            var r = game.UpgradeSafehouse(PropertyKeep());
+            var r = game.UpgradeSafehouse(keep);
             if (r.Upgraded)
             {
                 var a = r.After;
@@ -3642,7 +5239,7 @@ namespace IdleMafiaBot
             nextCrewSlot = DateTime.UtcNow.AddMinutes(5);
             Game.CrewPage page;
             var rows = ReadWholeCrewClosing(out page);
-            if (page == null || !page.Page) { Log("Crew: couldn't read the crew page"); game.Snapshot("crew not read", 60); return; }
+            if (page == null || !page.Page) { CrewNotRead(); return; }
             crew = rows.Where(r => !r.Empty && !r.Locked && r.Rarity >= 0).ToList();
             bool rolling = game.CrewRollsSeen;
             info.Henchmen = page.Henchmen; info.Slots = page.Slots; info.Empty = rows.Count(r => r.Empty);
@@ -3653,16 +5250,22 @@ namespace IdleMafiaBot
 
             if (BuySlots)
             {
-                double price = -1, cash = CashNow();
-                double paid = cash >= 0 ? game.UnlockCrewSlot(cash, keep, out price) : -1;
+
+                double price = -1, cash = CashNow(), slotKeep = SlotKeep(), floor = KeepFloor(slotKeep, true);
+                double paid = cash >= 0 ? game.UnlockCrewSlot(cash, floor, out price) : -1;
                 if (price > 0) crewSlotPrice = info.SlotPrice = price;
 
-                if (paid == 0 && price > 0 && DateTime.UtcNow >= slotWithdrawAfter && WithdrawFor(price + keep, true))
+                if (paid == 0 && price > 0 && DateTime.UtcNow >= slotWithdrawAfter && WithdrawKeeping(price, true, price, slotKeep, out floor))
                 {
-                    if (game.OpenTab(Tab.Crew)) { cash = CashNow(); paid = cash >= 0 ? game.UnlockCrewSlot(cash, keep, out price) : -1; }
+                    if (game.OpenTab(Tab.Crew)) { cash = CashNow(); paid = cash >= 0 ? game.UnlockCrewSlot(cash, floor, out price) : -1; }
 
-                    if (paid == 0) { slotWithdrawAfter = DateTime.UtcNow.AddHours(6); Log("Crew: the cash taken out still didn't buy the slot - the bank isn't used for it again for 6 hours"); }
-                    DepositBack();
+                    if (paid <= 0)
+                    {
+                        slotWithdrawAfter = DateTime.UtcNow.AddHours(6);
+                        game.Snapshot("crew slot not bought", 360);
+                        Log("Crew: the cash taken out still didn't buy the slot" + (paid < 0 ? " (UNLOCK SLOT not found, or the press didn't take)" : "") + " - the bank isn't used for it again for 6 hours");
+                    }
+                    DepositBack(paid >= 0 ? paid : -1);
                     if (!game.OpenTab(Tab.Crew)) return;
                 }
                 if (paid > 0)
@@ -3690,7 +5293,9 @@ namespace IdleMafiaBot
                     double paid;
 
                     var hire = RollNow();
-                    var got = game.HireInto(empty, hire, true, CashFor(empty.HirePrice[(int)hire] > 0 ? empty.HirePrice[(int)hire] : 0), 0, out used, out paid);
+                    double hireCash = CashFor(empty.HirePrice[(int)hire] > 0 ? empty.HirePrice[(int)hire] : 0);
+                    hire = EmptySlotHire(hire, S.CrewRollType, empty.HirePrice[(int)hire], hireCash);
+                    var got = game.HireInto(empty, hire, true, hireCash, 0, out used, out paid);
                     if (got == null && game.HiredUnseen != null)
                     {
 
@@ -3723,7 +5328,11 @@ namespace IdleMafiaBot
             bool sorted = true;
             if (!S.CrewFill && !S.CrewReroll && !S.TrainCrew) { }
             else if (rolling) SayOnce("crew sort auto roll " + DateTime.UtcNow.ToString("yyyyMMddHH"), "Crew: the order waits while a slot is auto-rolling in the game");
-            else SortCrew(40, out sorted);
+
+            else if (crew.Any(r => r.Training)) SayOnce("crew sort training " + DateTime.UtcNow.ToString("yyyyMMddHH"), "Crew: the order waits while a henchman trains");
+
+            else if (!changed && page.Henchmen > 0 && crew.Count == page.Henchmen && Game.InOrder(crew, null, SortSkipped)) { }
+            else SortCrew(changed, out sorted);
             if (!sorted) more = true;
             if (more) nextCrew = DateTime.UtcNow.AddMinutes(1);
 
@@ -3742,7 +5351,16 @@ namespace IdleMafiaBot
             int busy = crew.Count(r => r.Training && r.TrainSecondsLeft > 0);
             int soonest = crew.Where(r => r.Training && r.TrainSecondsLeft > 0).Select(r => r.TrainSecondsLeft).DefaultIfEmpty(-1).Min();
             int best = Game.BestRoll(RollNow());
-            var picks = TrainFirst(crew.Where(r => !(r.Training && r.TrainSecondsLeft > 0) && !r.Stationed && !r.Recovering && r.Rarity >= (int)Rarity.Epic && r.TrainLevel < 10 && (r.Train == null || r.TrainGold) && !RerollWouldReplace(r, best)),
+
+            LoadTrained();
+            foreach (var r in crew.Where(r => !r.Empty && !r.Locked && !string.IsNullOrEmpty(r.Name)))
+            {
+                int lv = Math.Max(r.TrainLevel, r.TrainingTo);
+                foreach (var k in trainedTo) if (Game.NamedLike(r, k.Key)) lv = Math.Max(lv, k.Value);
+                if (lv > r.TrainLevel) r.TrainLevel = lv;
+                if (lv > 0) NoteTrained(r, lv);
+            }
+            var picks = TrainFirst(crew.Where(r => !(r.Training && r.TrainSecondsLeft > 0) && !r.Stationed && !r.Recovering && r.Rarity >= (int)Rarity.Epic && r.TrainLevel < S.TrainCap && (r.Train == null || r.TrainGold) && !RerollWouldReplace(r, best)),
                                    S.TrainOrder, r => { var o = Game.OwnOf(r, ownStats); return o != null ? o.Sum : r.Power; });
             var noTimer = crew.Where(r => r.Training && r.TrainSecondsLeft <= 0).Select(r => r.Name).ToList();
             string nt = noTimer.Count > 0 ? string.Join(", ", noTimer) : null;
@@ -3753,7 +5371,7 @@ namespace IdleMafiaBot
             if (picks.Count == 0 && busy < Math.Min(S.TrainAtOnce, Settings.MaxTraining))
             {
                 int epic = crew.Count(r => r.Rarity >= (int)Rarity.Epic);
-                why = "nobody to train (" + epic + " Epic or better: " + crew.Count(r => r.Rarity >= (int)Rarity.Epic && r.TrainLevel >= 10) + " at +10, "
+                why = "nobody to train (" + epic + " Epic or better: " + crew.Count(r => r.Rarity >= (int)Rarity.Epic && r.TrainLevel >= S.TrainCap) + " at +" + S.TrainCap + (S.TrainCap < 10 ? " (Train up to)" : "") + ", "
                       + crew.Count(r => r.Rarity >= (int)Rarity.Epic && r.Rarity < best && S.CrewReroll) + " the rerolls would replace, "
                       + crew.Count(r => r.Rarity >= (int)Rarity.Epic && r.Train != null && !r.TrainGold) + " with a TRAIN that isn't gold, "
                       + crew.Count(r => r.Rarity >= (int)Rarity.Epic && r.Train == null && !r.Training) + " with no TRAIN read)";
@@ -3783,27 +5401,37 @@ namespace IdleMafiaBot
                     if (cash < 0) { why = "the cash on hand didn't read"; break; }
                     Game.TrainWindow offer;
                     opened++;
-                    int got = game.TrainHenchman(row, pick, cash, keep, out offer);
-                    if (got == 0 && offer != null && offer.Price > 0 && offer.Names(pick.Name) && WithdrawFor(offer.Price + keep, false))
+
+                    double floor = KeepFloor(keep, false);
+                    int got = game.TrainHenchman(row, pick, cash, floor, S.TrainCap, out offer);
+                    if (got == 0 && offer != null && offer.Price > 0 && offer.Names(pick.Name) && WithdrawKeeping(offer.Price, false, offer.Price, keep, out floor))
                     {
 
                         if (game.OpenTab(Tab.Crew))
                         {
                             row = game.FindCrewRow(r => Game.NamedLike(r, pick), out p, true);
-                            if (row != null && !(row.Training && row.TrainSecondsLeft > 0)) got = game.TrainHenchman(row, pick, CashNow(), keep, out offer);
+                            if (row != null && !(row.Training && row.TrainSecondsLeft > 0)) got = game.TrainHenchman(row, pick, CashNow(), floor, S.TrainCap, out offer);
                         }
-                        DepositBack();
+                        DepositBack(got == 1 && offer != null ? offer.Price : got == 0 ? 0 : -1);
                         game.OpenTab(Tab.Crew);
                     }
                     if (offer != null && offer.Price > 0 && offer.ToLevel > 0 && offer.Names(pick.Name)) trainPrice[offer.ToLevel] = offer.Price;
                     if (got == 1)
                     {
+                        if (offer.ToLevel > 0) NoteTrained(pick, offer.ToLevel);
                         busy++; started++;
                         Count.CrewCash += offer.Price;
                         string mins = offer.Minutes > 0 ? ", off duty for " + Parse.Short(offer.Minutes * 60) : "";
                         Log("Crew: training " + row.Name + " (" + row.RarityName + ") to " + (offer.ToLevel > 0 ? "+" + offer.ToLevel : "the next level (none read)") + " for " + M(offer.Price) + mins);
                         info.Status = "Training " + row.Name + (offer.ToLevel > 0 ? " to +" + offer.ToLevel : "") + ".";
                         if (offer.Minutes > 0 && (soonest < 0 || offer.Minutes * 60 < soonest)) soonest = offer.Minutes * 60;
+                        continue;
+                    }
+                    if (got == -2)
+                    {
+
+                        if (offer != null && offer.ToLevel > S.TrainCap) NoteTrained(pick, offer.ToLevel - 1);
+                        why = game.TrainWhy;
                         continue;
                     }
                     string who = pick.Name + " (" + pick.RarityName + (pick.TrainLevel > 0 ? ", +" + pick.TrainLevel : "") + ")";
@@ -3864,6 +5492,31 @@ namespace IdleMafiaBot
         string trainSaid;
         string trainSkipSaid;
         readonly Dictionary<int, double> trainPrice = new Dictionary<int, double>();
+
+        readonly Dictionary<Game.CrewRow, int> trainedTo = new Dictionary<Game.CrewRow, int>();
+        string trainedFor;
+
+        void LoadTrained()
+        {
+            if (trainedFor == S.Account) return;
+            trainedFor = S.Account;
+            trainedTo.Clear();
+            foreach (var part in (S.TrainedLevels ?? "").Split(';'))
+            {
+                var m = Regex.Match(part, @"^(\d)\|(.+)=(\d{1,2})$");
+                if (m.Success) trainedTo[new Game.CrewRow { Rarity = int.Parse(m.Groups[1].Value), Name = m.Groups[2].Value }] = int.Parse(m.Groups[3].Value);
+            }
+        }
+
+        void NoteTrained(Game.CrewRow r, int level)
+        {
+            LoadTrained();
+            var had = trainedTo.Keys.FirstOrDefault(k => Game.NamedLike(r, k));
+            if (had != null) { if (trainedTo[had] >= level) return; trainedTo.Remove(had); }
+            trainedTo[new Game.CrewRow { Rarity = r.Rarity, Name = r.Name.Replace(";", "").Replace("=", "").Replace("|", "") }] = level;
+            S.TrainedLevels = string.Join(";", trainedTo.Select(k => k.Key.Rarity + "|" + k.Key.Name + "=" + k.Value));
+            SaveSettings();
+        }
         string trainNoTimerSaid;
 
         bool RerollWouldReplace(Game.CrewRow r, int best)
@@ -3892,6 +5545,7 @@ namespace IdleMafiaBot
 
         readonly List<Game.OwnStats> ownStats = new List<Game.OwnStats>();
         DateTime ownReadAt = DateTime.MinValue, gearBackHold = DateTime.MinValue;
+        DateTime ownConfirmAt = DateTime.MinValue;
         bool crewUnequipped;
         int gearBackFails;
         int ownUnknownLeft = -1;
@@ -3924,40 +5578,54 @@ namespace IdleMafiaBot
             lock (totalsLock)
             {
                 var t = Counters.Parse(S.Totals);
+                var before = t.Copy();
                 t.Add(Count, totalsFolded);
                 S.Totals = t.Text();
                 totalsFolded = Count.Copy();
                 totalsFoldedAt = DateTime.UtcNow;
+                FoldTimes(before);
             }
             if (save) SaveSettings();
         }
 
-        void SaveSettings()
+        internal void SaveSettings()
         {
             try
             {
-                S.Save(Path.Combine(dir, "IdleMafiaBot.ini"));
-                if (S.Account.Length > 0) { Directory.CreateDirectory(Accounts.Folder(dir, S.Account)); S.Save(Accounts.Ini(dir, S.Account), true); }
+                if (lead == null) S.Save(Path.Combine(dir, "IdleMafiaBot.ini"));
+                if (S.Account.Length > 0) { Directory.CreateDirectory(Accounts.Folder(dir, S.Account)); S.Save(Accounts.Ini(dir, S.Account), true); SavedOwn(); }
             }
             catch (Exception e) { if (firstSeen.Add("settings not saved")) Log("Couldn't save the settings: " + e.Message); }
         }
 
         int ReadOwnStats()
         {
+
+            var readBefore = ownReadAt;
+            bool through = false;
             ownReadAt = DateTime.UtcNow;
-            bool pressed;
-            string why;
+            bool pressed = false;
+            string why = null;
             int read = 0;
-            CrewUnequipped = true;
-            bool off = game.UnequipAll(out pressed, out why);
-            if (!pressed) CrewUnequipped = false;
-            if (off)
+            try
             {
-                Game.CrewPage page;
-                foreach (var r in game.ReadWholeCrew(out page))
-                    if (!r.Empty && !r.Locked && r.Attack >= 0 && r.Defense >= 0) { Game.NoteOwn(ownStats, r); read++; }
+                CrewUnequipped = true;
+                bool off = game.UnequipAll(out pressed, out why);
+                if (!pressed) CrewUnequipped = false;
+                if (off)
+                {
+                    Game.CrewPage page;
+                    foreach (var r in game.ReadWholeCrew(out page))
+                        if (!r.Empty && !r.Locked && r.Attack >= 0 && r.Defense >= 0) { Game.NoteOwn(ownStats, r); read++; }
+
+                    if (read > 0)
+                        foreach (var r in game.ReadWholeCrew(out page, 3))
+                            if (!r.Empty && !r.Locked && r.Attack >= 0 && r.Defense >= 0) Game.NoteOwn(ownStats, r);
+                }
+                if (pressed) { game.ScrollPage(0.62, 40); DoEquip(); }
+                through = true;
             }
-            if (pressed) { game.ScrollPage(0.62, 40); DoEquip(); }
+            finally { if (!through) ownReadAt = readBefore; }
             if (read > 0) Log("Crew: read " + read + " henchmen's own stats with their gear off, then the best gear on again");
             else
             {
@@ -3979,6 +5647,7 @@ namespace IdleMafiaBot
         List<Game.CrewRow> rerollCrew;
         DateTime rerollCrewAt;
         bool rerollEmpty;
+
         DateTime emptyFootSaidAt;
         int emptiedRarity = -1;
         bool emptiedByStats;
@@ -3988,6 +5657,57 @@ namespace IdleMafiaBot
         bool rerollShort;
         DateTime rerollShortAt;
         string rerollSaid;
+
+        int ownOpenBefore = -1;
+
+        int OwnOpenBefore
+        {
+            get { return ownOpenBefore; }
+            set { ownOpenBefore = value; }
+        }
+
+        void KeepOwnOpenBefore()
+        {
+            int keep = S.CrewFill ? -1 : ownOpenBefore;
+            if (S.CrewOpenBefore == keep) return;
+            S.CrewOpenBefore = keep;
+            SaveSettings();
+        }
+
+        internal static int OpenSlots(Game.CrewPage p)
+        {
+            return p != null && p.Page && p.Henchmen >= 0 && p.Slots > 0 && !p.AutoRolls ? Math.Max(0, p.Slots - p.Henchmen) : -1;
+        }
+
+        internal static bool RerollFills(bool emptyRow, bool crewFill, int open, int openBefore)
+        {
+            if (!emptyRow) return false;
+            if (crewFill) return true;
+            if (openBefore == -1) return false;
+            return open < 0 || openBefore < 0 || open > openBefore;
+        }
+
+        internal static bool OwnSlotFilled(int open, int openBefore)
+        {
+            if (openBefore == -1 || open < 0) return false;
+            return openBefore >= 0 ? open <= openBefore : open == 0;
+        }
+
+        int OpenBeforeDismiss()
+        {
+            int open = OpenSlots(game.CrewPageSeen);
+            return open == 0 ? 0 : OpenSlots(game.LookAtCrew());
+        }
+
+        bool OpenedSince(int before, out string count)
+        {
+            count = null;
+            if (before < 0) return false;
+            var now = game.LookAtCrew();
+            if (OpenSlots(now) != before + 1) return false;
+            count = now.Henchmen + " of " + now.Slots;
+            return true;
+        }
 
         bool RerollCashOk(Header h, DateTime now)
         {
@@ -4003,7 +5723,19 @@ namespace IdleMafiaBot
 
         public volatile bool RerollOnly;
 
-        public void StartRerollOnly() { FightOnly = false; onlyFails = 0; onlyProgressAt = DateTime.UtcNow; nextReroll = DateTime.UtcNow; RerollOnly = true; if (!Running) Begin(false); }
+        public void StartRerollOnly()
+        {
+            if (Program.Reroller) { S.RerollerOnly(); rerollerBase = Count.CrewCash; }
+            StartRerollOnlyGo();
+        }
+
+        double rerollerBase;
+
+        volatile string rerollerBreak;
+
+        public double RerollerSpent { get { return Count.CrewCash - rerollerBase; } }
+
+        void StartRerollOnlyGo() { FightOnly = false; onlyFails = 0; onlyProgressAt = DateTime.UtcNow; nextReroll = DateTime.UtcNow; RerollOnly = true; if (!Running) Begin(false); }
 
         public void StopRerollOnly() { if (!RerollOnly) return; RerollOnly = false; stop = true; }
 
@@ -4046,7 +5778,6 @@ namespace IdleMafiaBot
             if (fought > 0) { onlyFightFails = 0; onlyFightProgressAt = now; return; }
 
             var h = ReadBarsSettled(2000);
-            if (LowForFights(h)) { if (nextFights < now.AddMinutes(1)) nextFights = now.AddMinutes(1); return; }
             int kept = S.OnlyFightsSpendAll ? 0 : Kept(h.StaminaMax);
             bool noStamina = h.Stamina >= 0 && (S.OnlyFightsSpendAll ? h.Stamina <= 0 : h.Stamina - kept < FightSpare(h.StaminaMax, kept));
             if (noStamina)
@@ -4071,28 +5802,49 @@ namespace IdleMafiaBot
             var info = new CrewInfo { At = DateTime.Now, SlotPrice = crewSlotPrice };
             List<Game.CrewRow> crew = null;
             try { RerollsHere(info, only, out crew); }
-            finally { ShowCrewInfo(info, crew); }
+            finally { KeepOwnOpenBefore(); ShowCrewInfo(info, crew); }
         }
 
         List<Game.CrewRow> ReadCrewForRerolls(CrewInfo info, int step = 4)
         {
             Game.CrewPage page;
             var rows = ReadWholeCrewClosing(out page, step);
-            if (page == null || !page.Page) { Log("Crew: couldn't read the crew page"); game.Snapshot("crew not read", 60); return null; }
+            if (page == null || !page.Page) { CrewNotRead(); return null; }
 
             info.Henchmen = page.Henchmen >= 0 ? page.Henchmen : game.CrewCountSeen;
             if (info.Henchmen < 0 && hiredRead >= 0 && hiredReadAt > slotBoughtAt) info.Henchmen = hiredRead;
             info.Slots = page.Slots; info.Empty = rows.Count(r => r.Empty);
             if (game.CrewTotalsSeen != null && game.CrewTotalsSeen.Read) { info.Attack = game.CrewTotalsSeen.Attack; info.Defense = game.CrewTotalsSeen.Defense; }
             foreach (var e in rows.Where(r => r.Empty)) for (int t = 0; t < 3; t++) if (e.HirePrice[t] > 0) crewHirePrice[t] = e.HirePrice[t];
-            rerollEmpty = rows.Any(r => r.Empty);
+
+            int open = OpenSlots(page);
+            if (OwnSlotFilled(open, OwnOpenBefore)) OwnOpenBefore = -1;
+            rerollEmpty = RerollFills(rows.Any(r => r.Empty), S.CrewFill, open, OwnOpenBefore);
             return rows.Where(r => !r.Empty && !r.Locked && r.Rarity >= 0).ToList();
+        }
+
+        void CrewNotRead()
+        {
+            int at = game.CrewFailPage;
+            Log("Crew: couldn't read the crew page" + (at > 0 ? " (look " + (at + 1) + " down the list)" : at == 0 ? " (at the list's top)" : ""));
+            game.Snapshot("crew not read", 60, false, true, game.CrewFailPicture);
         }
 
         List<Game.CrewRow> ReadWholeCrewClosing(out Game.CrewPage page, int step = 4)
         {
             var rows = game.ReadWholeCrew(out page, step);
             if (page != null && page.AutoRollWindow && game.CloseStrayAutoRoll()) rows = game.ReadWholeCrew(out page, step);
+
+            if ((page == null || !page.Page) && game.CloseRulingOverPage()) rows = game.ReadWholeCrew(out page, step);
+
+            if (page == null || !page.Page)
+            {
+                bool hid;
+                using (var f = game.Capture()) hid = game.HideChat(f);
+                if (hid) { game.ForgetView(); rows = game.ReadWholeCrew(out page, step); }
+            }
+
+            if (page == null || !page.Page) { game.Wait(3000); game.CloseRulingOverPage(); game.ForgetView(); rows = game.ReadWholeCrew(out page, step); }
             return rows;
         }
 
@@ -4191,18 +5943,28 @@ namespace IdleMafiaBot
             rerollCrew = null;
             if (crew == null) { if (only) OnlyGo(false, "couldn't read the crew page", 0, keep); return; }
 
+            if (rerollEmpty && !S.CrewFill && OwnOpenBefore == -1) rerollEmpty = false;
+
             string rollWait;
-            if (AutoRollHere(info, keep, fromCache, ref crew, out rollWait))
+            bool rollEnds = AutoRollHere(info, keep, fromCache, ref crew, out rollWait);
+            NoteRun();
+            if (rollEnds)
             {
                 info.Status = rollWait + ".";
                 if (only) OnlyGo(false, rollWait, 0, keep);
                 return;
             }
 
+            double keepAll = keep;
             if (AutoRollMay(false, -1, best) && crew.Any(r => r.Rarity >= 0 && r.Rarity < best && Dismissable(r)))
-                RollCash(roll, keep, autoRun != null ? autoRun.SpentBefore + Math.Max(0, autoRun.Spent) : 0);
+            {
+                double rollFloor;
+                RollCash(roll, keep, autoRun != null ? autoRun.SpentBefore + Math.Max(0, autoRun.Spent) : 0, out rollFloor);
+                keep = rollFloor;
+            }
             int rolls = 0, fails = 0, readAt = Environment.TickCount - 60000, badgesAt = Environment.TickCount;
             int emptyHolds = 0;
+            double cashEst = -1;
             double spent = 0;
             Game.CrewRow lastHired = null;
             var better = new List<string>();
@@ -4211,11 +5973,14 @@ namespace IdleMafiaBot
             bool done = false, readAgain = false, reread = false, statsWait = false, statsSoon = false, listShort = false, skipWait = false, awayWait = false;
             bool counted = false;
             bool finished = false;
+
+            bool doneAlready = !rerollEmpty && S.CrewRerollStats <= 0 && crew.Count > 0 && crew.All(r => r.Rarity >= best);
             var clock = start;
             rerollsYield = false;
+            if (doneAlready) { stop = "everyone is " + Game.RarityTitle(best) + ", the best " + roll + " hires can roll"; done = finished = true; }
             try
             {
-                while (true)
+                while (!doneAlready)
                 {
 
                     if (!only && S.Events && EventOn(GameEvent.RecruitLuck) && Environment.TickCount - badgesAt > 30000)
@@ -4250,6 +6015,15 @@ namespace IdleMafiaBot
                         if (timed == "") clock = now;
                         else if (timed != null) { rerollsYield = true; pausedFor = timed + (timed == "shop" ? " (its new stock)" : " (every " + BreakMinutes + " minutes)"); break; }
                     }
+
+                    if (only && Program.Reroller && (S.RerollerJobs || S.RerollerGifts) && DateTime.UtcNow - fullBreakAt > TimeSpan.FromMinutes(3))
+                    {
+                        OtherTaskDue(ref readAt, true);
+                        string full = last == null ? null : FullBarBreak(WhatIsDue(last, false), last);
+                        if (full != null) { fullBreakAt = DateTime.UtcNow; rerollerBreak = full; pausedFor = full + " (a full bar)"; break; }
+                    }
+
+                    if (TurnUp("rerolls") && turns.Wanted(this)) { pausedFor = "the next account's turn"; break; }
                     if (rolls >= 500) break;
                     if (fails >= 3) break;
 
@@ -4273,14 +6047,33 @@ namespace IdleMafiaBot
                     double hold = rerollEmpty ? 0 : keep;
                     double cash = CashFor(crewHirePrice[(int)roll] + hold);
 
+                    if (cash < 0 && Program.Reroller && cashEst >= 2 * crewHirePrice[(int)roll] + hold && crewHirePrice[(int)roll] > 0) { SnapshotOnce("reroller cash unread"); cash = cashEst; }
+                    else if (cash >= 0) cashEst = cash;
                     if (cash < 0) { stop = "couldn't read the cash on hand"; fails++; game.Wait(1000); continue; }
 
-                    if (crewHirePrice[(int)roll] > cash - hold && roll != S.CrewRollType
-                        && WithdrawUpTo(crewHirePrice[(int)roll] + hold, true, 2 * crewHirePrice[(int)roll] + hold))
+                    if (!only && crewHirePrice[(int)roll] > cash - hold && roll != S.CrewRollType)
                     {
-                        if (!game.OpenTab(Tab.Crew)) { stop = "the Crew page didn't open after the bank"; fails = 3; break; }
-                        cash = CashFor(crewHirePrice[(int)roll] + hold);
-                        if (cash < 0) { stop = "couldn't read the cash on hand"; fails++; game.Wait(1000); continue; }
+
+                        double whole = rerollEmpty ? 0 : keepAll, floor;
+                        hold = KeepFloor(whole, true);
+                        if (crewHirePrice[(int)roll] > cash - hold && WithdrawKeeping(crewHirePrice[(int)roll], true, 2 * crewHirePrice[(int)roll], whole, out floor))
+                        {
+                            hold = floor;
+                            if (!game.OpenTab(Tab.Crew)) { stop = "the Crew page didn't open after the bank"; fails = 3; break; }
+                            cash = CashFor(crewHirePrice[(int)roll] + hold);
+                            if (cash < 0) { stop = "couldn't read the cash on hand"; fails++; game.Wait(1000); continue; }
+                        }
+                    }
+
+                    if (only && Program.Reroller && crewHirePrice[(int)roll] > cash - hold)
+                    {
+                        double floor;
+                        if (WithdrawKeeping(crewHirePrice[(int)roll], true, Math.Max(0, cash) + S.RerollerLimit, 0, out floor))
+                        {
+                            if (!game.OpenTab(Tab.Crew)) { stop = "the Crew page didn't open after the bank"; fails = 3; break; }
+                            cash = CashFor(crewHirePrice[(int)roll] + hold);
+                            if (cash < 0) { stop = "couldn't read the cash on hand"; fails++; game.Wait(1000); continue; }
+                        }
                     }
                     rerollCash = cash;
                     if (crewHirePrice[(int)roll] > cash - hold)
@@ -4308,12 +6101,14 @@ namespace IdleMafiaBot
                         {
                             game.Wait(900);
                             empty = game.FindCrewRow(r => r.Empty, out p, true);
+
+                            if (empty == null) { game.Wait(2000); game.ForgetView(); empty = game.FindCrewRow(r => r.Empty, out p, true); }
                         }
                         if (empty == null)
                         {
 
                             var seen = game.CrewPageSeen;
-                            if (seen != null && seen.Henchmen >= 0 && seen.Slots > 0 && seen.Henchmen >= seen.Slots) { rerollEmpty = false; continue; }
+                            if (seen != null && seen.Henchmen >= 0 && seen.Slots > 0 && seen.Henchmen >= seen.Slots) { rerollEmpty = false; OwnOpenBefore = -1; continue; }
                             stop = "a slot stands empty" + (seen != null && seen.Henchmen >= 0 && seen.Slots > 0 ? " (" + seen.Henchmen + " of " + seen.Slots + ")" : "")
                                  + " but it wasn't found to hire into - nobody is dismissed until it's filled";
 
@@ -4332,7 +6127,7 @@ namespace IdleMafiaBot
                         {
 
                             var seen = game.HiredUnseen;
-                            rerollEmpty = false; fails = 0; rerollHireFails = 0; readAgain = true; counted = false;
+                            rerollEmpty = false; OwnOpenBefore = -1; fails = 0; rerollHireFails = 0; readAgain = true; counted = false;
                             Count.Hired++; Count.CrewCash += paid; spent += paid;
                             PingHenchman(seen, emptiedRarity >= 0 ? emptiedRarity : crew.Count > 0 ? crew.Min(r => r.Rarity) : -1, false, crew);
                             emptiedRarity = -1; emptiedByStats = false;
@@ -4346,7 +6141,7 @@ namespace IdleMafiaBot
                             if (!only) break;
                             continue;
                         }
-                        rerollEmpty = false; fails = 0; rerollHireFails = 0;
+                        rerollEmpty = false; OwnOpenBefore = -1; fails = 0; rerollHireFails = 0;
                         Count.Hired++; Count.CrewCash += paid; spent += paid;
                         counted = false;
 
@@ -4362,7 +6157,8 @@ namespace IdleMafiaBot
 
                     var order = crew.Where(Dismissable).OrderBy(r => r.Rarity).ThenBy(r => r.Power).ToList();
                     var worst = order.FirstOrDefault();
-                    if (worst == null) { stop = "no henchmen to reroll"; break; }
+
+                    if (worst == null) { stop = "no henchmen to reroll"; awayWait = true; readAgain = true; break; }
                     if (Skipped(worst))
                     {
                         var next = order.FirstOrDefault(r => r.Rarity == worst.Rarity && !Skipped(r));
@@ -4392,11 +6188,11 @@ namespace IdleMafiaBot
                         if (min <= 0) { stop = everyone; done = finished = true; break; }
 
                         if (!S.EquipBest) { stop = everyone + " (rerolls by their own stats need \"Equip the best gear\" on)"; done = true; break; }
-                        int unknown;
-                        var weak = Game.WeakestOwn(crew.Where(r => Dismissable(r) && !Skipped(r)).ToList(), ownStats, best, min, out unknown);
+                        int unknown, unconfirmed;
+                        var weak = Game.WeakestOwn(crew, ownStats, best, min, out unknown, out unconfirmed, r => Dismissable(r) && !Skipped(r));
                         if (ownJustRead) { ownUnknownLeft = unknown; ownJustRead = false; }
 
-                        if (unknown > 0 && OwnReadDue(unknown))
+                        if (unknown > 0 && (OwnReadDue(unknown) || (weak == null && DateTime.UtcNow - ownReadAt > TimeSpan.FromHours(1))))
                         {
                             ReadOwnStats();
                             ownJustRead = true;
@@ -4405,28 +6201,42 @@ namespace IdleMafiaBot
                             if (crewUnequipped) { stop = "the crew's gear isn't back on yet - that goes first"; break; }
                             continue;
                         }
+
+                        if (weak == null && unknown == 0 && unconfirmed > 0 && DateTime.UtcNow - ownReadAt > TimeSpan.FromHours(1) && DateTime.UtcNow - ownConfirmAt > TimeSpan.FromHours(1))
+                        {
+                            ownConfirmAt = DateTime.UtcNow;
+                            Log("Crew: " + unconfirmed + " " + Game.RarityTitle(best) + (unconfirmed == 1 ? "" : "s") + " under " + min + " read only once - their own stats are read again before one is dismissed");
+                            ReadOwnStats();
+                            ownJustRead = true;
+                            readAgain = true;
+                            if (crewUnequipped) { stop = "the crew's gear isn't back on yet - that goes first"; break; }
+                            continue;
+                        }
                         if (weak == null)
                         {
-                            if (unknown == 0) { stop = everyone + ", with " + min + "+ attack and defense of their own"; done = finished = true; }
-                            else { stop = "couldn't read the own stats of " + unknown + " henchm" + (unknown == 1 ? "an" : "en"); statsWait = true; statsSoon = unknown > ownUnknownLeft; }
+                            if (unknown == 0 && unconfirmed > 0) { stop = unconfirmed + " " + Game.RarityTitle(best) + (unconfirmed == 1 ? "" : "s") + " read only once - read again before one is dismissed"; statsWait = statsSoon = true; }
+                            else if (unknown == 0) { stop = everyone + ", with " + min + "+ attack and defense of their own"; done = finished = true; }
+                            else
+                            {
+                                var unread = crew.Where(r => r.Rarity == best && Dismissable(r) && !Skipped(r) && Game.OwnOf(r, ownStats) == null).Select(r => r.Name).Take(5);
+                                stop = "couldn't read the own stats of " + unknown + " henchm" + (unknown == 1 ? "an" : "en") + " (" + string.Join(", ", unread) + ") - looked at again in an hour";
+                                statsWait = statsSoon = true;
+                            }
                             break;
                         }
 
-                        bool sorted = false;
-                        for (int go = 0; go < (only ? 10 : 2) && !sorted; go++) SortCrew(40, out sorted);
-                        if (!sorted) { stop = "sorting the crew by their own stats first"; readAgain = true; break; }
                         worst = weak;
                         weakOwn = Game.OwnOf(weak, ownStats);
                         byStats = true;
-                        info.Status = "Rerolling the weakest " + Game.RarityTitle(best) + ": " + weak.Name + " (own " + weakOwn + ", under " + min + ").";
+                        info.Status = "Rerolling the weakest " + Game.RarityTitle(best) + ", " + weak.Name + " (own " + weakOwn + ", under " + min + ").";
                     }
-                    else info.Status = "Rerolling the worst: " + worst + ".";
+                    else info.Status = "Rerolling the worst, " + worst + ".";
 
                     if ((byStats || worst.Rarity >= (int)Rarity.Mythic) && !counted)
                     {
                         string why;
                         var all = ReadAllHenchmen(info, out why);
-                        if (all == null) { stop = "no Mythic or better dismissed: " + why; listShort = true; break; }
+                        if (all == null) { stop = "no Mythic or better dismissed, " + why; listShort = true; break; }
                         crew = all;
                         counted = true;
                         lastHired = null;
@@ -4470,7 +6280,14 @@ namespace IdleMafiaBot
                                 || (byStats && weakOwn != null && worst.Rarity == best && crew.All(r => r.Rarity >= best));
 
                     string open;
-                    if (SlotStandsEmpty(out open))
+                    int openBefore = S.CrewFill ? -1 : OpenBeforeDismiss();
+
+                    if (!S.CrewFill)
+                    {
+                        if (openBefore < 0) { stop = "the crew page's count didn't read - nobody is dismissed until it does"; fails++; game.Wait(1000); continue; }
+                        OwnOpenBefore = openBefore;
+                    }
+                    if (S.CrewFill && SlotStandsEmpty(out open))
                     {
 
                         if (++emptyHolds > 3) { stop = "a slot stands empty (" + open + ") and couldn't be filled - nobody is dismissed"; game.Snapshot("crew empty slot not filled", 60); fails = 3; break; }
@@ -4486,9 +6303,10 @@ namespace IdleMafiaBot
                         emptied = late != null && late.Anchor.CenterY >= row.Top && late.Anchor.CenterY <= row.Bottom ? late : null;
 
                         string nowOpen;
-                        if (emptied == null && SlotStandsEmpty(out nowOpen))
+                        if (emptied == null && (S.CrewFill ? SlotStandsEmpty(out nowOpen) : OpenedSince(openBefore, out nowOpen)))
                         {
                             rerollEmpty = true;
+                            OwnOpenBefore = S.CrewFill ? -2 : openBefore;
                             counted = false;
                             if (game.FindCrewRow(r => Game.NamedLike(r, worst), out p) == null)
                             {
@@ -4506,6 +6324,20 @@ namespace IdleMafiaBot
                             var again = game.FindCrewRow(r => Game.NamedLike(r, worst), out p);
                             if (again == null || !game.DismissHenchman(again, worst, sure, out emptied))
                             {
+
+                                string lateOpen;
+                                bool lateLook = Program.Reroller ? S.CrewFill : again == null;
+                                if (lateLook) game.Wait(Bridge.On ? 2000 : 1000);
+                                if (lateLook && (S.CrewFill ? SlotStandsEmpty(out lateOpen) : OpenedSince(openBefore, out lateOpen)))
+                                {
+                                    dismissFails = 0;
+                                    crew.Remove(worst);
+                                    if (byStats) ownStats.Remove(weakOwn);
+                                    rerollEmpty = true; OwnOpenBefore = S.CrewFill ? -2 : openBefore; counted = false;
+                                    emptiedRarity = worst.Rarity; emptiedByStats = byStats;
+                                    Log("Crew: dismissed " + worst + " - its slot showed empty late (" + lateOpen + "): it's filled next");
+                                    continue;
+                                }
                                 stop = "DISMISS didn't take on " + worst; game.Snapshot("crew dismiss failed", 60);
                                 game.NoteFailure(stop);
                                 dismissFails = dismissFailsOn == worst.Key ? dismissFails + 1 : 1;
@@ -4532,13 +6364,14 @@ namespace IdleMafiaBot
                         Log("Crew: dismissed " + worst.Name + " (" + worst.RarityName + ", own " + weakOwn + ", under " + Settings.PerfectFor(worst.Rarity) + ") to roll a better one");
                     }
                     rerollEmpty = true;
+                    OwnOpenBefore = openBefore >= 0 ? openBefore : -2;
                     emptiedRarity = worst.Rarity; emptiedByStats = byStats;
 
                     if (AutoRollMay(byStats, worst.Rarity, best))
                     {
                         if (StartRollInto(emptied, roll, best, worst, crew))
                         {
-                            rerollEmpty = false; emptiedRarity = -1; emptiedByStats = false; counted = false;
+                            rerollEmpty = false; OwnOpenBefore = -1; emptiedRarity = -1; emptiedByStats = false; counted = false;
                             stop = "the game's Auto Roll rolls " + worst.Name + "'s slot for " + Game.RarityTitle(best) + " or better";
                             break;
                         }
@@ -4553,12 +6386,12 @@ namespace IdleMafiaBot
                         if (emptied != null) emptied = game.EmptyRowNear(emptied.Anchor.CenterY) ?? emptied;
                     }
 
-                    got = HireForReroll(emptied, roll, cash, keep, out used, out paid);
+                    got = HireForReroll(emptied, roll, cash, hold, out used, out paid);
                     if (got == null && game.HiredUnseen != null)
                     {
 
                         var seen = game.HiredUnseen;
-                        rerollEmpty = false; fails = 0; rerollHireFails = 0; reread = false; readAgain = true; counted = false; lastHired = null;
+                        rerollEmpty = false; OwnOpenBefore = -1; fails = 0; rerollHireFails = 0; reread = false; readAgain = true; counted = false; lastHired = null;
                         emptiedRarity = -1; emptiedByStats = false;
                         rolls++; spent += paid; Count.Rerolls++; Count.CrewCash += paid;
                         if (seen.Rarity > worst.Rarity) better.Add(seen.ToString());
@@ -4574,9 +6407,10 @@ namespace IdleMafiaBot
                         if (!only) break;
                         continue;
                     }
-                    rerollEmpty = false; fails = 0; rerollHireFails = 0; reread = false; emptiedRarity = -1; emptiedByStats = false;
-                    rolls++; spent += paid; Count.Rerolls++; Count.CrewCash += paid;
-                    counted = false;
+                    rerollEmpty = false; OwnOpenBefore = -1; fails = 0; rerollHireFails = 0; reread = false; emptiedRarity = -1; emptiedByStats = false;
+                    rolls++; spent += paid; Count.Rerolls++; Count.CrewCash += paid; cashEst -= paid;
+
+                    if (!Program.Reroller) counted = false;
                     got.Recruit = true;
                     crew.Add(got);
                     Game.NoteOwn(ownStats, got);
@@ -4599,20 +6433,22 @@ namespace IdleMafiaBot
 
             if (rolls == 0 && (pausedFor != null || rerollShort)) Neutral();
             if (pausedFor != null && rolls == 0) { pausedIdle = pausedFor; pausedIdleAt = DateTime.UtcNow; }
-            if (pausedFor != null) { nextReroll = DateTime.UtcNow; info.Status = "Rerolls paused for: " + pausedFor + "."; }
+            if (pausedFor != null) { nextReroll = DateTime.UtcNow; info.Status = "Rerolls paused for " + pausedFor + "."; }
             else if (rolls >= 500) nextReroll = DateTime.UtcNow;
             else if (stop != null)
             {
-                info.Status = (done ? "Rerolls done: " : "Rerolls wait: ") + stop + ".";
-                if (done) nextReroll = DateTime.UtcNow.AddMinutes(30);
+                info.Status = (done ? "Rerolls done, " : "Rerolls wait, ") + stop + ".";
+
+                if (done) nextReroll = DateTime.UtcNow.AddMinutes(finished ? 120 : 30);
                 if (statsWait) nextReroll = ownReadAt.AddHours(statsSoon ? 1 : 6);
+                if (statsWait && statsSoon && ownConfirmAt.AddHours(1) > nextReroll) nextReroll = ownConfirmAt.AddHours(1);
                 if (skipWait) nextReroll = rerollSkip.Select(x => x.Item3).DefaultIfEmpty(DateTime.UtcNow.AddMinutes(30)).Min();
                 if (awayWait) nextReroll = DateTime.UtcNow.AddMinutes(5);
 
                 if (listShort)
                 {
                     nextReroll = DateTime.UtcNow.AddMinutes(listShortFails <= 1 ? 5 : listShortFails == 2 ? 10 : 20);
-                    info.Status = "Rerolls stuck since " + listShortSince.ToLocalTime().ToString("HH:mm") + ": " + stop.Replace("no Mythic or better dismissed: ", "") + ".";
+                    info.Status = "Rerolls stuck since " + listShortSince.ToLocalTime().ToString("HH:mm") + ", " + stop.Replace("no Mythic or better dismissed, ", "") + ".";
                 }
 
                 string said = rerollShort ? "saving up " + roll + (keep > 0 ? " and keeping " + M(keep) : "") : stop;
@@ -4624,7 +6460,7 @@ namespace IdleMafiaBot
             if (only) OnlyGo(done, stop, rolls, keep);
         }
 
-        sealed class AutoRun
+        internal sealed class AutoRun
         {
             public CrewRoll Tier;
             public int Target;
@@ -4637,6 +6473,8 @@ namespace IdleMafiaBot
             public int Hires = -1, HiresBefore;
             public string Now = "";
             public int Starts;
+            public bool Restored;
+            public int Misses;
         }
 
         AutoRun autoRun;
@@ -4654,7 +6492,236 @@ namespace IdleMafiaBot
             return AutoRollOn && !byStats && rarity < best && now >= autoRollNext && now >= autoRollRest;
         }
 
-        bool AutoRollHoldsBank() { return autoRun != null && autoRun.Running && S.CrewAutoRoll; }
+        bool AutoRollHoldsBank() { return autoRun != null && autoRun.Running && !FightOnly; }
+
+        const string RollStopTask = "stop auto roll";
+        const int RollStopSeconds = 15;
+        int rollStopTries;
+        DateTime rollStopNext = DateTime.MinValue;
+
+        bool RollUnwanted { get { return autoRun != null && autoRun.Running && !(S.CrewAutoRoll && S.CrewReroll); } }
+
+        bool RollStopDue(DateTime now) { return RollUnwanted && now >= rollStopNext && Can(Tab.Crew); }
+
+        void DoRollStop()
+        {
+            var run = autoRun;
+            if (run == null || !run.Running) return;
+            string why;
+            bool done;
+            try { done = StopOwnRoll(!S.CrewReroll ? "the rerolls are off" : "\"Use the game's Auto Roll\" is off", out why); }
+            catch (NeverPressException) { done = false; why = "the press was refused"; }
+            catch (UserBusyException) { throw; }
+            catch (StopException) { throw; }
+            catch (NeedUserException) { throw; }
+            catch (Exception e) { RollStopMissed(run, e is WindowChangedException ? e.Message : "an error: " + e.Message, false); throw; }
+            if (!done) RollStopMissed(run, why, true);
+        }
+
+        void RollStopMissed(AutoRun run, string why, bool say)
+        {
+            if (autoRun != run || !run.Running) return;
+            if (say) game.NoteFailure("the Auto Roll's STOP: " + why);
+            if (++rollStopTries >= 3 && RollStopGivesUp(S.Bank, S.BankAt, Can(Tab.Bank)))
+            {
+                Log("Auto Roll: STOP not pressed on " + run.Replaced + "'s slot (" + why + ", 3 tries) - left to the game; the bank goes on, its deposit ends the roll");
+                EndRun(run);
+                return;
+            }
+            int wait = rollStopTries >= 3 ? 10 : 1;
+            rollStopNext = DateTime.UtcNow.AddMinutes(wait);
+            if (say) Log("Auto Roll: STOP not pressed on " + run.Replaced + "'s slot (" + why + ") - again in " + (wait == 1 ? "a minute" : wait + " minutes"));
+        }
+
+        internal static bool RollStopGivesUp(bool bank, long bankAt, bool bankInMenu) { return bank && bankAt <= 0 && bankInMenu; }
+
+        bool StopOwnRoll(string reason, out string why)
+        {
+            why = null;
+            var run = autoRun;
+            if (run == null || !run.Running) return true;
+            if (!game.OpenTab(Tab.Crew)) { why = "the Crew page didn't open"; return false; }
+            if (game.LookAtCrew() == null) { why = "the Crew page didn't read"; return false; }
+            string told;
+            var row = FindOwnRoll(run, out told);
+            if (row == null)
+            {
+                if (told == "over")
+                {
+                    Log("Auto Roll: " + run.Replaced + "'s slot isn't rolling any more - " + reason);
+                    EndRun(run);
+                    return true;
+                }
+                if (told == "yours" && run.Restored) { LeaveRun(run, "the slot rolling now isn't the bot's roll from before"); return true; }
+                why = told == "yours" ? "its slot wasn't found in the list" : "couldn't tell whether it still rolls";
+                game.Snapshot("crew auto roll stop not found", 60);
+                return false;
+            }
+            if (row.RollSpent >= 0) run.Spent = row.RollSpent;
+            if (row.RollHires >= 0) run.Hires = row.RollHires;
+            if (row.Name.Length > 0) run.Now = row.ToString();
+            if (!game.StopAutoRoll(row)) { why = "its STOP didn't take"; game.Snapshot("crew auto roll stop failed", 60); return false; }
+            Log("Auto Roll: stopped on " + run.Replaced + "'s slot - " + reason + "; " + (run.HiresBefore + Math.Max(0, run.Hires)) + " hires, "
+                + M(run.SpentBefore + Math.Max(0, run.Spent)) + " spent" + (run.Now.Length > 0 ? ", " + run.Now + " stays" : ""));
+            EndRun(run);
+            return true;
+        }
+
+        internal static bool RollMayBe(int rollFor, bool tierRead, CrewRoll tier, int target, CrewRoll runTier)
+        {
+            return (rollFor < 0 || rollFor == target) && (!tierRead || tier == runTier);
+        }
+
+        internal static bool RunMayBe(int rollFor, bool tierRead, CrewRoll tier, int hires, double spent, AutoRun run)
+        {
+            if (!RollMayBe(rollFor, tierRead, tier, run.Target, run.Tier)) return false;
+            if (!run.Restored) return true;
+            return rollFor >= 0 && (hires < 0 || run.Hires < 0 || hires >= run.Hires) && (spent < 0 || run.Spent < 0 || spent >= run.Spent);
+        }
+
+        Game.CrewRow FindOwnRoll(AutoRun run, out string told)
+        {
+            told = null;
+            Func<Game.CrewRow, bool> mine = r => RunMayBe(r.RollFor, r.RollTierRead, r.RollTier, r.RollHires, r.RollSpent, run);
+            Game.CrewPage page;
+            var any = game.FindRollingRow(out page);
+            if (any == null)
+            {
+                if (page != null && page.Page && page.TopInSight && !page.AutoRolls) told = "over";
+                return null;
+            }
+            if (mine(any)) return any;
+
+            var row = game.FindRollingRow(out page, mine);
+            if (row == null && page != null && page.Page && page.TopInSight) told = "yours";
+            return row;
+        }
+
+        void EndRun(AutoRun run)
+        {
+            Count.CrewCash += run.SpentBefore + Math.Max(0, run.Spent);
+            if (autoRun == run) autoRun = null;
+            rollStopTries = 0; rollStopNext = DateTime.MinValue;
+            NoteRun();
+        }
+
+        void LeaveRun(AutoRun run, string why)
+        {
+            Log("Auto Roll: " + why + " - left to you");
+            if (autoRun == run) autoRun = null;
+            rollStopTries = 0; rollStopNext = DateTime.MinValue;
+            NoteRun();
+        }
+
+        bool Finishing { get { return finishing && !stopAgain && finishEnd - Environment.TickCount > 0; } }
+
+        void StopRollAtEnd()
+        {
+            var run = autoRun;
+            if (run == null || !run.Running) return;
+            string why = null;
+            bool done = false, turn = false;
+            var t = turns;
+            if (!stopAgain)
+            {
+                finishEnd = Environment.TickCount + RollStopSeconds * 1000;
+                finishing = true;
+                State("Stopping the game's Auto Roll first");
+                try
+                {
+                    while (Finishing && game.Win.UserActiveWithin(1000)) Thread.Sleep(200);
+                    if (!Finishing) why = "you were using " + Device;
+                    else if (t != null && !(turn = t.Take(this, 100, () => !Finishing, Math.Max(1, finishEnd - Environment.TickCount)))) why = "another account had the mouse";
+                    else if (!game.Win.Find()) why = "Roblox isn't open";
+                    else if (!game.Win.BeginAct()) why = "Roblox couldn't be brought to the front";
+                    else
+                    {
+                        acting = true;
+                        try
+                        {
+                            while (!done && Finishing)
+                            {
+                                done = StopOwnRoll("the bot was stopped", out why);
+                                if (!done) game.Wait(1000);
+                            }
+                        }
+                        catch (UserBusyException) { why = "you used the PC"; }
+                        finally { acting = false; game.Win.EndAct(S.GiveFocusBack, false); }
+                    }
+                }
+                catch (StopException) { }
+                catch (Exception e) { why = e.Message; }
+                finally
+                {
+                    finishing = false;
+                    if (turn) t.Pass(this);
+                }
+            }
+            if (!done && autoRun == run)
+                Log("Auto Roll: STOP not pressed on " + run.Replaced + "'s slot (" + (stopAgain ? (keepRoll ? "the bot was closed" : "you pressed Stop again") : why ?? "it took too long")
+                    + ") - the bot stopped anyway; the next Start looks at it again");
+        }
+
+        void NoteRun()
+        {
+            var r = autoRun;
+            var now = DateTime.UtcNow;
+            string want = r != null && r.Running ? RunText(r, now) : "";
+            string had = S.AutoRollMine ?? "";
+            if (want == had) return;
+
+            DateTime seen;
+            if (want.Length > 0 && had.Length > 0 && RunBody(want) == RunBody(had) && RunSeen(had, out seen) && now - seen < TimeSpan.FromMinutes(10)) return;
+            S.AutoRollMine = want;
+            SaveSettings();
+        }
+
+        void RestoreRun()
+        {
+            var r = RunFrom(S.AutoRollMine, DateTime.UtcNow);
+            if (r == null)
+            {
+                if (!string.IsNullOrEmpty(S.AutoRollMine)) { S.AutoRollMine = ""; SaveSettings(); }
+                return;
+            }
+            autoRun = r;
+            rollStopTries = 0; rollStopNext = DateTime.MinValue;
+            Log("Auto Roll: the bot's own roll on " + r.Replaced + "'s slot may still run (from before) - the bot looks for its slot before it watches it");
+        }
+
+        internal static string RunText(AutoRun r, DateTime seen)
+        {
+            var c = CultureInfo.InvariantCulture;
+            return string.Join("|", seen.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", c), ((int)r.Tier).ToString(c), r.Target.ToString(c), r.SpentBefore.ToString("R", c),
+                               r.HiresBefore.ToString(c), r.Spent.ToString("R", c), r.Hires.ToString(c), r.ReplacedRarity.ToString(c), r.Starts.ToString(c),
+                               (r.Replaced ?? "").Replace("|", " ").Replace("\r", " ").Replace("\n", " "));
+        }
+
+        static string RunBody(string text) { int bar = text.IndexOf('|'); return bar < 0 ? text : text.Substring(bar); }
+
+        static bool RunSeen(string text, out DateTime seen)
+        {
+            int bar = text.IndexOf('|');
+            return DateTime.TryParse(bar < 0 ? text : text.Substring(0, bar), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out seen);
+        }
+
+        internal static AutoRun RunFrom(string text, DateTime now)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            var p = text.Split(new[] { '|' }, 10);
+            if (p.Length != 10) return null;
+            var c = CultureInfo.InvariantCulture;
+            DateTime seen;
+            int tier, target, hiresBefore, hires, replacedRarity, starts;
+            double spentBefore, spent;
+            if (!RunSeen(text, out seen) || now - seen > TimeSpan.FromHours(6) || seen - now > TimeSpan.FromMinutes(10)) return null;
+            if (!int.TryParse(p[1], NumberStyles.Integer, c, out tier) || tier < 0 || tier > 2 || !int.TryParse(p[2], NumberStyles.Integer, c, out target) || target < 0
+                || !double.TryParse(p[3], NumberStyles.Float, c, out spentBefore) || !int.TryParse(p[4], NumberStyles.Integer, c, out hiresBefore)
+                || !double.TryParse(p[5], NumberStyles.Float, c, out spent) || !int.TryParse(p[6], NumberStyles.Integer, c, out hires)
+                || !int.TryParse(p[7], NumberStyles.Integer, c, out replacedRarity) || !int.TryParse(p[8], NumberStyles.Integer, c, out starts)) return null;
+            return new AutoRun { Tier = (CrewRoll)tier, Target = target, SpentBefore = Math.Max(0, spentBefore), HiresBefore = Math.Max(0, hiresBefore), Spent = spent, Hires = hires,
+                                 ReplacedRarity = replacedRarity, Starts = Math.Max(1, starts), Replaced = p[9], Running = true, StartedAt = seen, Restored = true };
+        }
 
         bool StartRollInto(Game.CrewRow emptied, CrewRoll roll, int best, Game.CrewRow worst, List<Game.CrewRow> crew)
         {
@@ -4691,6 +6758,7 @@ namespace IdleMafiaBot
                     autoRollNext = DateTime.UtcNow.AddMinutes(30);
                     Log("Auto Roll: not started on " + worst.Name + "'s slot - " + game.AutoRollWhy + "; the bot hires into it itself (Auto Roll again in 30 minutes)");
                 }
+                NoteRun();
                 return false;
             }
             autoRollGrey = 0;
@@ -4702,11 +6770,14 @@ namespace IdleMafiaBot
             run.Replaced = worst.Name; run.ReplacedRarity = run.Starts == 0 ? worst.Rarity : run.ReplacedRarity;
             run.Before = crew.ToList();
             run.Running = true;
+            run.Restored = false; run.Misses = 0;
             run.StartedAt = DateTime.UtcNow;
             run.Starts++;
             autoRun = run;
+            rollStopTries = 0; rollStopNext = DateTime.MinValue;
             Log("Auto Roll: " + (run.Starts == 1 ? "started" : "started again (" + run.Starts + ")") + " on " + worst + "'s slot - " + roll + " hires until " + Game.RarityTitle(best)
                 + " or better, this slot only" + (run.SpentBefore > 0 ? " (" + M(run.SpentBefore) + " spent there so far)" : "") + "; the bank waits while it rolls");
+            NoteRun();
             SnapshotOnce("crew auto roll started");
             return true;
         }
@@ -4737,7 +6808,33 @@ namespace IdleMafiaBot
                     {
 
                         Game.CrewPage page;
-                        rolling = game.FindRollingRow(out page);
+                        var run = autoRun;
+                        if (run.Restored)
+                        {
+
+                            string told;
+                            rolling = FindOwnRoll(run, out told);
+                            if (rolling == null)
+                            {
+                                if (told == "yours" || ++run.Misses >= 5)
+                                {
+                                    LeaveRun(run, told == "yours" ? "the slot rolling now isn't the bot's roll from before" : "the bot's roll from before wasn't found in the list (5 looks)");
+                                    wait = "a slot is auto-rolling in the game that the bot didn't start - the rerolls wait until it's done";
+                                    nextReroll = now.AddMinutes(5);
+                                    return true;
+                                }
+
+                                wait = "the bot's Auto Roll from before: its slot wasn't found in the list";
+                                game.Snapshot("crew auto roll row not found", 60);
+                                nextReroll = now.AddMinutes(1);
+                                return true;
+                            }
+
+                            run.Restored = false; run.Misses = 0;
+                            if (run.Before == null) run.Before = crew.ToList();
+                            Log("Auto Roll: the bot's own roll from before still rolls on " + run.Replaced + "'s slot - watched again");
+                        }
+                        else rolling = game.FindRollingRow(out page);
                         if (rolling == null)
                         {
                             wait = "the game's Auto Roll rolls, but its slot wasn't found in the list";
@@ -4751,8 +6848,9 @@ namespace IdleMafiaBot
                         double total = autoRun.SpentBefore + Math.Max(0, autoRun.Spent);
                         double cashNow = CashNow();
 
+                        double floor = KeepFloorRead(keep, false);
                         string stopWhy = RollOverLimit(autoRun.SpentBefore, autoRun.Spent, S.AutoRollLimit) ? "its rolls spent " + M(total) + " (the limit is " + M(S.AutoRollLimit) + ")"
-                                       : keep > 0 && cashNow >= 0 && cashNow < keep ? "the cash on hand is down to what's kept for the next property (" + M(keep) + ")" : null;
+                                       : floor > 0 && cashNow >= 0 && cashNow < floor ? "the cash on hand is down to what's kept for the next property (" + M(floor) + ")" : null;
                         if (stopWhy != null)
                         {
                             bool stopped = game.StopAutoRoll(rolling);
@@ -4768,7 +6866,7 @@ namespace IdleMafiaBot
                         }
 
                         double price = crewHirePrice[(int)autoRun.Tier];
-                        if (price > 0 && cashNow >= 0 && cashNow < price * 3 + keep && RollCash(autoRun.Tier, keep, total)) game.OpenTab(Tab.Crew);
+                        if (price > 0 && !RollUnwanted && cashNow >= 0 && cashNow < price * 3 + Math.Max(0, floor) && RollCash(autoRun.Tier, keep, total, out floor)) game.OpenTab(Tab.Crew);
                         nextReroll = now.AddMinutes(1);
                         wait = "the game's Auto Roll rolls " + autoRun.Replaced + "'s slot for " + Game.RarityTitle(autoRun.Target) + " or better: "
                                + (autoRun.HiresBefore + Math.Max(0, autoRun.Hires)) + " hires, " + M(total) + " spent" + (autoRun.Now.Length > 0 ? ", now " + autoRun.Now : "");
@@ -4785,8 +6883,9 @@ namespace IdleMafiaBot
                         autoRun.Running = false;
                         if (got == null)
                         {
-                            Log("Auto Roll: the roll on " + autoRun.Replaced + "'s slot ended, but the henchman it left wasn't told apart (" + fresh + " new in the list) - about "
-                                + hires + " hires, " + M(total) + " spent");
+
+                            Log("Auto Roll: the roll on " + autoRun.Replaced + "'s slot " + (autoRun.Restored ? "from before is over"
+                                : "ended, but the henchman it left wasn't told apart (" + fresh + " new in the list)") + " - about " + hires + " hires, " + M(total) + " spent");
                             Count.CrewCash += total;
                             autoRun = null;
                             autoRollNext = DateTime.MinValue;
@@ -4861,28 +6960,54 @@ namespace IdleMafiaBot
             return Math.Max(price, Math.Min(limit > 0 ? limit - spent : price * 100, price * 100));
         }
 
-        bool RollCash(CrewRoll tier, double keep, double spent)
+        internal static double RollWant(double stake, double cash, double banked, double keep)
         {
+            return Math.Min(stake - Math.Max(0, cash), banked - Math.Max(0, keep));
+        }
+
+        internal static bool RollTakes(double want, double cash, double price)
+        {
+            return want > 0 && cash + want >= price && (want >= price || cash < price);
+        }
+
+        internal static long RollAmount(double want, double cash, double banked, double keep)
+        {
+            long amount = AmountToWithdraw(cash + want, cash, banked);
+            if (amount <= 0) return 0;
+            double free = Math.Floor(banked * 0.995 - Math.Max(0, keep));
+            return free < 1 ? 0 : (long)Math.Min(amount, free);
+        }
+
+        bool RollCash(CrewRoll tier, double keep, double spent, out double floor)
+        {
+            floor = Math.Max(0, keep);
+            if (RerollOnly) return false;
             double stake = RollStake(crewHirePrice[(int)tier], S.AutoRollLimit, spent);
             if (stake <= 0 || !CanWithdraw() || BankFee() != 0) return false;
             double cash = CashNow();
-            if (cash < 0 || cash >= stake + keep) return false;
+            if (cash < 0) return false;
             double banked;
             using (var f = game.Capture()) banked = game.ReadHeader(f).Banked;
+            if (banked < 0) return false;
+
+            floor = KeepOnHand(keep, banked);
             if (banked <= 0) return false;
-            double want = Math.Min(stake + keep - cash, banked - keep);
-            if (want < crewHirePrice[(int)tier]) return false;
-            long amount = AmountToWithdraw(cash + want, cash, banked);
-            if (amount <= 0) return false;
+            double want = RollWant(stake, cash, banked, keep);
+            if (!RollTakes(want, cash, crewHirePrice[(int)tier])) return false;
+            long amount = RollAmount(want, cash, banked, keep);
+
+            if (amount <= 0 || !RollTakes(amount, cash, crewHirePrice[(int)tier])) return false;
             string why;
             bool seen;
             string typed = game.WithdrawAmount(amount, out why, out seen);
             if (typed != null && seen)
             {
                 Log("Bank: took " + M(amount) + " out for the crew's Auto Roll (it rolls on the cash on hand)");
+                floor = KeepOnHand(keep, banked - amount);
                 return true;
             }
-            if (typed != null) { cashOut = true; nextBank = DateTime.UtcNow; }
+
+            if (typed != null) { cashOut = true; nextBank = DateTime.UtcNow; floor = KeepOnHand(keep, banked - amount); }
             SayOnce("auto roll cash " + (why ?? "unseen").Split('(', '"')[0], "Bank: no cash came out for the Auto Roll (" + (why ?? "the top bar showed none coming out") + ")");
             return false;
         }
@@ -4898,8 +7023,19 @@ namespace IdleMafiaBot
         bool LuckRollPaid(CrewRoll roll)
         {
             double price = crewHirePrice[(int)roll];
-            if (price <= 0 || last == null || last.Cash < 0) return true;
+            if (price <= 0 || last == null) return true;
+            if (RerollOnly)
+            {
+                double cash = rerollCash >= 0 ? rerollCash : last.Cash;
+                return cash < 0 || cash >= price;
+            }
+            if (last.Cash < 0) return true;
             return Spendable(last) >= price + (rerollEmpty ? 0 : PropertyKeep());
+        }
+
+        internal static CrewRoll EmptySlotHire(CrewRoll now, CrewRoll usual, double price, double cash)
+        {
+            return now != usual && cash >= 0 && price > cash ? usual : now;
         }
 
         bool LuckRollShort() { return S.Events && EventOn(GameEvent.RecruitLuck) && LuckRollFor(S.CrewRollType, S.CrewLuckRoll, true) != S.CrewRollType && RollNow() == S.CrewRollType; }
@@ -4969,6 +7105,7 @@ namespace IdleMafiaBot
             var now = DateTime.UtcNow;
             if (rolls > 0) { onlyFails = 0; onlyProgressAt = now; }
             if (why == null && rolls > 0) return;
+            if (rerollerBreak != null) { onlyFails = 0; onlyProgressAt = now; return; }
 
             if (autoRun != null) { onlyFails = 0; onlyProgressAt = now; if (nextReroll < now) nextReroll = now.AddMinutes(1); return; }
             if (done) { EndRerollOnly(why, true); return; }
@@ -4992,15 +7129,21 @@ namespace IdleMafiaBot
         {
             var got = game.HireInto(empty, roll, false, cash, keep, out used, out paid);
             if (game.HireBusy) return null;
+
+            bool greyed = false;
             if (got == null && paid <= 0)
             {
 
+                if (game.CloseTerritoryToasts()) game.ForgetView();
                 game.Wait(400);
                 var again = game.EmptyRowNear(empty.Anchor.CenterY);
+
+                if (again != null && again.Hire.All(b => b == null)) again = game.EmptyRowWithHires() ?? again;
+                if (again != null) greyed = again.Hire[(int)roll] != null && !again.HireGold[(int)roll];
                 if (again != null) got = game.HireInto(again, roll, false, cash, keep, out used, out paid);
             }
 
-            if (got == null && game.HiredUnseen == null && (paid <= 0 || rerollHireFails >= 2)) game.Snapshot(paid > 0 ? "crew hire no recruit" : "crew hire not pressed", 60);
+            if (got == null && !greyed && game.HiredUnseen == null && (paid <= 0 || rerollHireFails >= 2)) game.Snapshot(paid > 0 ? "crew hire no recruit" : "crew hire not pressed", 60);
             return got;
         }
 
@@ -5012,6 +7155,7 @@ namespace IdleMafiaBot
                 readAt = Environment.TickCount;
                 var fresh = unsure && !luck ? ReadBarsSettled(4000, x => x.Energy >= 0 && x.Stamina >= 0) : ReadBarsSettled(0, x => true);
                 NoteTicks(fresh);
+                NoteHealth(fresh.Health, fresh.HealthMax, DateTime.UtcNow);
                 read = true;
                 if (last == null) last = fresh;
                 else
@@ -5033,89 +7177,29 @@ namespace IdleMafiaBot
             if (st >= 0) { last.Stamina = st; last.StaminaMax = staminaRegen.Max; }
 
             if (read) NoteFullBars(new Header { Energy = e, EnergyMax = energyRegen.Max, Stamina = st, StaminaMax = staminaRegen.Max });
-            if (luck) return null;
+            if (luck && !GlobalBossCuts("rerolls")) return null;
             if (rerollCash >= 0) last.Cash = rerollCash;
             var due = WhatIsDue(last, false);
             return due.Count > 0 ? string.Join(", ", due) : null;
         }
 
-        int SortCrew(int maxMoves, out bool done)
+        int SortCrew(bool changed, out bool done)
         {
-            done = false;
+            done = true;
             sortWasStuck = false;
-            int moves = 0, noArrow = 0;
-            var movedUp = new List<string>();
-
-            bool autoTried = ByOwnStats, restart = false;
-            try
-            {
-                for (int pass = 0; pass < 6 && moves < maxMoves; pass++)
-                {
-                    int before = moves;
-                    string lastSig = null;
-                    Game.CrewRow lastMover = null;
-                    bool top = false;
-                    restart = false;
-                    game.CrewListEnd(-1);
-                    for (int look = 0; look < 120; look++)
-                    {
-                        Game.CrewPage p;
-                        using (var f = game.Capture()) p = game.ReadCrew(f);
-                        if (!p.Page) return moves;
-                        var inSight = p.Rows.Where(r => !r.Empty && !r.Locked && !r.Cut && r.Rarity >= 0).ToList();
-                        int missing;
-
-                        var mover = Game.NextToMoveUp(inSight, out missing, ByOwnStats ? ownStats : null, SortSkipped);
-                        noArrow += missing;
-                        if (mover != null && !autoTried)
-                        {
-                            autoTried = true;
-                            string why;
-                            if (game.AutoSortCrew(out why)) { Log("Crew: AUTO SORT CREW pressed (the higher rarities on top)"); restart = true; break; }
-                            if (firstSeen.Add("crew auto sort " + why)) Log("Crew: AUTO SORT CREW not pressed (" + why + ") - sorting with the arrows");
-                        }
-                        if (mover != null)
-                        {
-                            if (moves >= maxMoves) return moves;
-
-                            if (lastMover != null && Game.SameHenchman(lastMover, mover) && Math.Abs(lastMover.Anchor.CenterY - mover.Anchor.CenterY) < 4)
-                            {
-                                sortStuck.Add(Tuple.Create(mover.Name, mover.Rarity, DateTime.UtcNow.AddHours(1)));
-                                sortWasStuck = true;
-                                Log("Crew: an up arrow didn't move " + mover + " - it stays where it is for an hour, the sort goes on without it");
-                                SnapshotOnce("crew arrow no move");
-                                lastMover = null;
-                                continue;
-                            }
-                            game.CrewMoveUp(mover);
-                            string who = (mover.Name.Length > 0 ? mover.Name : "a henchman") + " (" + mover.RarityName + ")";
-                            if (!movedUp.Contains(who)) movedUp.Add(who);
-                            lastMover = mover;
-                            moves++;
-                            continue;
-                        }
-                        string sig = string.Join(",", p.Rows.Select(r => r.Empty ? "empty" : r.Locked ? "locked" : r.Key));
-                        if (sig == lastSig) { top = true; break; }
-                        lastSig = sig;
-                        game.ScrollPage(0.62, game.ListNotches(3));
-                    }
-                    if (restart) continue;
-                    if (!top) break;
-                    if (moves == before) { done = true; break; }
-                }
-            }
-            finally
-            {
-                if (moves > 0)
-                    Log("Crew: sorted by rarity" + (ByOwnStats && ownStats.Count > 0 ? " and own stats" : "") + ", " + moves + " move" + (moves == 1 ? "" : "s") + " up: " + string.Join(", ", movedUp.Take(5)) + (movedUp.Count > 5 ? " and " + (movedUp.Count - 5) + " more" : ""));
-            }
-            if (noArrow > 0 && moves == 0 && firstSeen.Add("crew arrows")) { Log("Crew: couldn't find the up arrows to sort the crew"); SnapshotOnce("crew arrows not found"); }
-            return moves;
+            if (!changed && DateTime.UtcNow < autoSortNext) return 0;
+            autoSortNext = DateTime.UtcNow.AddHours(1);
+            string why;
+            if (game.AutoSortCrew(out why)) { Log("Crew: AUTO SORT CREW pressed"); return 1; }
+            autoSortNext = DateTime.UtcNow.AddMinutes(10);
+            if (firstSeen.Add("crew auto sort " + why)) Log("Crew: AUTO SORT CREW not pressed (" + why + ") - the crew stays in its order");
+            return 0;
         }
 
         bool ByOwnStats { get { return S.CrewReroll && S.CrewRerollStats > 0; } }
 
         readonly List<Tuple<string, int, DateTime>> sortStuck = new List<Tuple<string, int, DateTime>>();
+        DateTime autoSortNext;
         bool sortWasStuck;
         int sortStuckRounds;
 
@@ -5131,6 +7215,7 @@ namespace IdleMafiaBot
         const int UnreadEventSeconds = 10 * 60;
         readonly Dictionary<GameEvent, DateTime> eventsOn = new Dictionary<GameEvent, DateTime>();
         string briefcasesSaid;
+        bool briefcasesMissed;
 
         void NoteBadges(Frame f)
         {
@@ -5183,16 +7268,23 @@ namespace IdleMafiaBot
             return now < at.AddHours(24);
         }
 
+        bool eventsUnread;
+
         void DoEvents()
         {
             var now = DateTime.UtcNow;
             nextEvents = now.AddMinutes(30);
             List<Game.EventBadge> badges;
             using (var f = game.Capture()) badges = Game.FindBadges(f);
+
+            if (badges.Count == 0 && eventsOn.Count > 0) { game.Wait(1000); using (var f = game.Capture()) badges = Game.FindBadges(f); }
             string sig = Game.BadgeSignature(badges);
             badgeSig = eventsSig = sig;
             if (badges.Count == 0) { if (eventsOn.Count > 0) { eventsOn.Clear(); Log("Events: none running now"); } return; }
             var read = game.ReadEvents(badges);
+
+            if (read.Count == 0 && !eventsUnread) { eventsUnread = true; nextEvents = now.AddMinutes(2); return; }
+            eventsUnread = false;
             var before = new HashSet<GameEvent>(eventsOn.Where(kv => kv.Value > now).Select(kv => kv.Key));
             eventsOn.Clear();
             foreach (var e in read.Where(e => e.Kind != GameEvent.Other))
@@ -5211,43 +7303,418 @@ namespace IdleMafiaBot
             if (eventsOn.ContainsKey(GameEvent.BossDamage) && !before.Contains(GameEvent.BossDamage) && BossesDoneUntil(now) <= now) nextBosses = now;
             if (eventsOn.ContainsKey(GameEvent.RecruitLuck) && !before.Contains(GameEvent.RecruitLuck)) nextReroll = now;
             if (eventsOn.ContainsKey(GameEvent.OpsSpeed) && !before.Contains(GameEvent.OpsSpeed)) nextOps = now;
+
+            var opsEvent = read.FirstOrDefault(e => e.Kind == GameEvent.OpsSpeed);
+            if (opsEvent != null)
+            {
+
+                string words = (opsEvent.Title ?? "") + " " + (opsEvent.Text ?? "");
+                int op = words.IndexOf("OPERATION", StringComparison.OrdinalIgnoreCase);
+                var pct = Regex.Matches(words, @"(\d{1,3})\s*%").Cast<Match>().OrderBy(m => op < 0 ? m.Index : Math.Abs(m.Index - op)).FirstOrDefault();
+                int share = pct != null ? int.Parse(pct.Groups[1].Value) : 0;
+                opsSpeedFactor = share > 0 && share < 100 ? 1 + share / 100.0 : 2;
+            }
+
+            var x2 = read.FirstOrDefault(e => e.Kind == GameEvent.Exp && !Parse.Key(e.Title).Contains("BOOST") && e.SecondsLeft > 0 && e.SecondsLeft <= (ExpMinutes + 1) * 60);
+            if (x2 != null && !S.ExpUsed && !ExpRunning(now))
+            {
+                S.ExpUsed = true;
+                S.ExpUntil = UtcText(now.AddSeconds(x2.SecondsLeft));
+                expHeld = opsWaiting = false;
+                SaveSettings();
+                if (BossesDoneUntil(now) <= now) nextBosses = now;
+                Log("2X EXP: it's running already (claimed in the game) - until " + now.AddSeconds(x2.SecondsLeft).ToLocalTime().ToString("HH:mm") + ", the bosses first");
+            }
             if (read.Count < badges.Count) SnapshotOnce("event badge words not read");
 
-            if (read.Any(e => e.Kind == GameEvent.Other)) SnapshotOnce("event title not known");
+            if (read.Any(e => e.Kind == GameEvent.Other && !e.Title.StartsWith("TRICK", StringComparison.OrdinalIgnoreCase))) SnapshotOnce("event title not known");
         }
 
         DateTime playtimeClaimed = DateTime.MinValue;
         bool expHeld;
         DateTime opsReadyAt = DateTime.MinValue;
+        double opsSpeedFactor = 2;
+        bool opsKnown;
+        bool opsTried;
+        bool opsWaiting;
         bool bossesNow;
+        readonly Dictionary<string, string> expSaid = new Dictionary<string, string>();
+        int expMissing;
+        int expClaimFails;
+        int expUnread;
+        DateTime expClaimAgain;
+
+        const int MostWantedFrom = 33;
+        const int ExpMinutes = 30;
+
+        static string UtcDay(DateTime utc) { return utc.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); }
+        static string UtcText(DateTime utc) { return utc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture); }
+        static DateTime UtcParse(string s)
+        {
+            DateTime t;
+            return DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out t) ? t : DateTime.MinValue;
+        }
+
+        void ExpSay(string key, string line)
+        {
+            string was;
+            if (expSaid.TryGetValue(key, out was) && was == line) return;
+            expSaid[key] = line;
+            Log(line);
+        }
+
+        string ExpWhen(DateTime now)
+        {
+            DateTime at;
+            var route = ExpPlan(now, out at);
+            if (route == ExpRoute.Operations && at > now) return " (the operations finish at " + at.ToLocalTime().ToString("HH:mm") + ", the 2X then)";
+            if (ExpOpsUnread(now)) return " (until the operations are read)";
+            return " (the 2X is claimed once health is almost full)";
+        }
+
+        void ResetExpState()
+        {
+            expHeld = opsKnown = opsTried = opsWaiting = bossesNow = false;
+            opsReadyAt = DateTime.MinValue;
+            expSaid.Clear();
+            expMissing = expClaimFails = expUnread = 0;
+            expClaimAgain = DateTime.MinValue;
+            healthSeen = healthSeenMax = healthBase = -1;
+            healthSpentAt = DateTime.MinValue;
+        }
+
+        void ExpNewDay(DateTime now)
+        {
+            if (S.ExpDay == UtcDay(now)) return;
+            bool had = S.ExpDay.Length > 0;
+            S.ExpDay = UtcDay(now);
+            S.ExpCardAt = "";
+            S.ExpUsed = S.ExpMostWantedDone = false;
+            expHeld = opsWaiting = false;
+            expSaid.Clear();
+            expMissing = expClaimFails = expUnread = 0;
+            if (had) nextPlaytime = now;
+            SaveSettings();
+        }
+
+        bool ExpPending(DateTime now)
+        {
+            ExpNewDay(now);
+            if (Program.Whale) return false;
+            if (!S.Playtime || !Can(Tab.Safehouse) || S.ExpUsed || S.ExpCardAt == "none") return false;
+
+            var at = UtcParse(S.ExpCardAt);
+            return at == DateTime.MinValue || at < now.Date.AddDays(1).AddMinutes(-10);
+        }
+
+        bool ExpRunning(DateTime now) { return now < UtcParse(S.ExpUntil); }
+
+        bool ExpCardReady(DateTime now)
+        {
+            var at = UtcParse(S.ExpCardAt);
+            return expHeld || (at != DateTime.MinValue && now >= at);
+        }
+
+        void NoteOpStart(string name)
+        {
+            var now = DateTime.UtcNow;
+            var keep = (S.OpsStarts ?? "").Split(';').Where(e => e.Contains("|") && UtcParse(e.Split('|')[0]) > now.AddDays(-2)).ToList();
+            keep.Add(UtcText(now) + "|" + name.Replace(";", "").Replace("|", ""));
+            S.OpsStarts = string.Join(";", keep.Skip(Math.Max(0, keep.Count - 8)));
+        }
+
+        DateTime OpsStartsKnown(List<OpSlot> running)
+        {
+            var now = DateTime.UtcNow;
+            var starts = (S.OpsStarts ?? "").Split(';').Where(e => e.Contains("|"))
+                .Select(e => new { At = UtcParse(e.Split('|')[0]), Name = e.Substring(e.IndexOf('|') + 1) })
+                .Where(e => e.At != DateTime.MinValue).OrderByDescending(e => e.At).ToList();
+            DateTime soonest = DateTime.MinValue;
+            foreach (var slot in running)
+            {
+                int len = Game.KnownOpSeconds(slot.Name);
+                if (len <= 0) continue;
+                var st = starts.FirstOrDefault(e => (Parse.Key(e.Name) == Parse.Key(slot.Name) || Game.SameOp(e.Name, slot.Name)) && e.At.AddSeconds(len) > now && e.At > now.AddSeconds(-len - 3600));
+                if (st == null) continue;
+                starts.Remove(st);
+                var end = st.At.AddSeconds(len);
+                if (soonest == DateTime.MinValue || end < soonest) soonest = end;
+            }
+            return soonest;
+        }
+
+        enum ExpRoute { Unknown, Operations, Bosses }
+
+        ExpRoute ExpPlan(DateTime now, out DateTime at)
+        {
+            at = DateTime.MinValue;
+            var card = expHeld ? now : UtcParse(S.ExpCardAt);
+            if (card == DateTime.MinValue) return ExpRoute.Unknown;
+            if (opsWaiting) { at = now; return ExpRoute.Operations; }
+            bool ops = S.Operations && Can(Tab.Operations);
+            if (ops && !opsKnown) return ExpRoute.Unknown;
+            if (ops && opsReadyAt != DateTime.MinValue && opsReadyAt < now.Date.AddDays(1))
+            {
+                if (opsReadyAt < card) return ExpRoute.Unknown;
+                at = opsReadyAt;
+                return ExpRoute.Operations;
+            }
+            at = card < now ? now : card;
+            return ExpRoute.Bosses;
+        }
+
+        int healthSeen = -1, healthSeenMax = -1, healthBase = -1;
+        DateTime healthSeenAt, healthBaseAt, healthSaidAt = DateTime.MinValue;
+
+        double HealthRate { get { return (S.HealthPerHour > 0 ? S.HealthPerHour : 360) / 3600.0; } }
+
+        int HealthMaxKnown { get { return healthSeenMax > 0 ? healthSeenMax : game != null ? game.BarMax(2) : -1; } }
+
+        void NoteHealth(int v, int max, DateTime now)
+        {
+            if (v < 0 || max <= 0 || v > max) return;
+            healthSeen = v; healthSeenMax = max; healthSeenAt = now;
+            if (v >= max || healthBase < 0 || v < healthBase) { healthBase = v >= max ? -1 : v; healthBaseAt = now; return; }
+            double s = (now - healthBaseAt).TotalSeconds;
+            if (s < 300 || v - healthBase < 10) return;
+            int perHour = (int)Math.Round((v - healthBase) * 3600 / s);
+            if (perHour <= 0 || Math.Abs(perHour - S.HealthPerHour) * 10 <= S.HealthPerHour) return;
+            S.HealthPerHour = perHour;
+            SaveSettings();
+
+            if (now - healthSaidAt < TimeSpan.FromHours(6)) return;
+            healthSaidAt = now;
+            Log(string.Format(CultureInfo.InvariantCulture, "Health: it refills about {0:0.#} a minute (the bar full from empty in {1})", perHour / 60.0, SpanText((int)(max * 3600.0 / perHour))));
+        }
+
+        DateTime healthSpentAt = DateTime.MinValue;
+
+        void HealthSpent() { healthBase = -1; healthSpentAt = DateTime.UtcNow; }
+
+        int HealthNow(DateTime now)
+        {
+            if (healthSeen >= 0 && healthSeenAt >= healthSpentAt)
+                return (int)Math.Min(healthSeenMax, healthSeen + HealthRate * Math.Max(0, (now - healthSeenAt).TotalSeconds));
+            int max = HealthMaxKnown;
+            if (healthSpentAt == DateTime.MinValue || max <= 0) return -1;
+            return (int)Math.Min(max, HealthRate * Math.Max(0, (now - healthSpentAt).TotalSeconds));
+        }
+
+        bool ExpBarsReady(DateTime now, Header h, out string why)
+        {
+            why = null;
+            if (!ExpForBosses) return true;
+            int hp = HealthNow(now), max = HealthMaxKnown;
+
+            if (hp < 0 && (h == null || h.Stamina < 0)) { why = "health unread"; return false; }
+            if (hp >= 0 && max > 0 && hp < max - HealthRate * 60) { why = "health " + hp + "/" + max; return false; }
+            if (h != null && h.Stamina >= 0 && h.StaminaMax > 0)
+            {
+
+                int cost = S.BossHitHealth > 0 ? S.BossHitHealth : 10;
+                int need = hp >= 0 && max > 0 ? Math.Min(h.StaminaMax - 10, (hp - max * LowHealthPct / 100) / cost) : h.StaminaMax - 10;
+                if (h.Stamina < need) { why = "stamina " + h.Stamina + "/" + h.StaminaMax; return false; }
+            }
+            return true;
+        }
+
+        bool ExpForBosses { get { return S.Bosses && Can(Tab.Bosses); } }
+
+        void PingExpTrouble(DateTime now, string what)
+        {
+            Discord.Problem("2x exp " + what.Substring(0, Math.Min(30, what.Length)) + " " + UtcDay(now), "⚠️ 2X EXP not claimed",
+                what + " Bosses wait until " + ExpGiveUpAt(now).ToLocalTime().ToString("HH:mm") + ".",
+                Shot, false, 24 * 60, Discord.Red, true);
+        }
+
+        static DateTime ExpGiveUpAt(DateTime now) { return now.Date.AddDays(1).AddHours(-1); }
+
+        bool BossesWaitForExp(DateTime now)
+        {
+            ExpNewDay(now);
+            if (!S.Playtime || !Can(Tab.Safehouse) || S.ExpUsed || ExpRunning(now)) return false;
+            if (now >= ExpGiveUpAt(now)) return false;
+            if (!ExpPending(now)) SayOnce("bosses wait exp " + UtcDay(now), "Bosses: the 2X EXP isn't claimed yet - every boss but the Most Wanted waits for it until "
+                                          + ExpGiveUpAt(now).ToLocalTime().ToString("HH:mm") + " (an hour before the reset)");
+            return true;
+        }
+
+        static bool ExpLastCall(DateTime now) { return now >= now.Date.AddDays(1).AddMinutes(-10); }
+
+        DateTime ExpSaveFrom(DateTime now)
+        {
+            if (!ExpPending(now) || !ExpForBosses) return DateTime.MaxValue;
+            DateTime at;
+            var route = ExpPlan(now, out at);
+            if (route == ExpRoute.Unknown) return DateTime.MaxValue;
+            int max = HealthMaxKnown;
+            double fill = (max > 0 ? max : 500) / HealthRate + 300;
+
+            if (route == ExpRoute.Bosses) { var late = now.Date.AddDays(1).AddMinutes(-10).AddSeconds(-fill); return at < late ? at : late; }
+            return at.AddSeconds(-fill);
+        }
+
+        bool ExpHoldsHealth(DateTime now)
+        {
+            if (ExpRunning(now)) return S.Bosses && Can(Tab.Bosses) && !crewUnequipped && BossesDoneUntil(now) <= now;
+            return ExpOpsUnread(now) || now >= ExpSaveFrom(now);
+        }
+
+        bool ExpOpsUnread(DateTime now)
+        {
+            return !opsKnown && !opsTried && S.Operations && Can(Tab.Operations) && ExpForBosses && ExpPending(now);
+        }
+
+        bool ExpKeepsStamina(DateTime now) { return ExpRunning(now) || ExpOpsUnread(now) || now >= ExpSaveFrom(now); }
+
+        int ExpHealthFloor(DateTime now)
+        {
+            if (!ExpPending(now)) return 0;
+            if (ExpOpsUnread(now)) return Math.Max(0, HealthMaxKnown);
+            DateTime at;
+            var route = ExpPlan(now, out at);
+            int max = HealthMaxKnown;
+            if (route == ExpRoute.Unknown || max <= 0) return 0;
+            if (route == ExpRoute.Bosses && now >= at && S.ExpMostWantedDone) return max;
+
+            var by = route == ExpRoute.Bosses ? now.Date.AddDays(1).AddMinutes(-10) : at;
+            double floor = max - HealthRate * ((by - now).TotalSeconds - 60);
+            return floor <= 0 ? 0 : (int)Math.Min(max, floor);
+        }
+
+        bool ExpClaimDue(DateTime now, Header h)
+        {
+            if (!ExpPending(now) || !ExpCardReady(now)) return false;
+            DateTime at;
+            if (ExpPlan(now, out at) != ExpRoute.Bosses || now < at) return false;
+            bool mw = S.Bosses && Can(Tab.Bosses) && !crewUnequipped && BossesDoneUntil(now) <= now;
+            if (mw && !S.ExpMostWantedDone && !ExpLastCall(now)) return false;
+            string why;
+            if (ExpBarsReady(now, h, out why) || ExpLastCall(now)) return true;
+
+            string claimWait = "2X EXP: waiting to claim it until " + (why.StartsWith("health") ? "health is almost full" : "there's the stamina to spend it");
+            string claimWas;
+            if (!expSaid.TryGetValue("claim", out claimWas) || !claimWas.StartsWith(claimWait)) ExpSay("claim", claimWait + " (" + why.Split(' ')[0] + " now " + why.Split(' ')[1] + ")");
+            return false;
+        }
+
+        void NoteExpCard(DateTime now)
+        {
+            ExpNewDay(now);
+            if (Program.Whale) return;
+            int s = game.PlaytimeExpSeconds;
+            string card = S.ExpCardAt;
+            bool used = S.ExpUsed;
+
+            if (s == -3 && (game.PlaytimeWeekend || now.DayOfWeek == DayOfWeek.Saturday || now.DayOfWeek == DayOfWeek.Sunday))
+            {
+                expMissing = expUnread = 0;
+                if (S.ExpUsed) return;
+                S.ExpUsed = true;
+                SaveSettings();
+                Log("Playtime rewards: no 2X EXP card - it's the weekend, its WEEKEND BUFF gives 2X EXP all day: the bosses and fights as usual");
+                return;
+            }
+
+            expMissing = s == -3 && game.PlaytimeNextSeconds != -1 ? expMissing + 1 : 0;
+
+            expUnread = s == -1 || s == -3 ? expUnread + 1 : 0;
+
+            bool justReset = now - now.Date < TimeSpan.FromMinutes(85);
+            if (S.ExpUsed && !ExpRunning(now) && (s == 0 || game.PlaytimeExpHeld || s > 0) && game.PlaytimeExpSeconds != -2)
+            {
+                S.ExpUsed = false;
+                used = true;
+                Log("Playtime rewards: today's 2X EXP card is still there after all - it's planned as usual");
+            }
+            if (s == -2 && !justReset) S.ExpUsed = true;
+            else if (s == 0) { var was = UtcParse(S.ExpCardAt); if (was == DateTime.MinValue || was > now) S.ExpCardAt = UtcText(now); }
+            else if (s > 0) S.ExpCardAt = UtcText(now.AddSeconds(s));
+            else if (expMissing >= 2 || (s == -3 && game.PlaytimeNextSeconds == -2)) S.ExpCardAt = "none";
+
+            else if (expUnread >= 3 && !justReset && UtcParse(S.ExpCardAt) == DateTime.MinValue && !expHeld) S.ExpCardAt = "none";
+            if (card == S.ExpCardAt && used == S.ExpUsed) return;
+            SaveSettings();
+            if (S.ExpUsed && !used) { if (!ExpRunning(now)) Log("Playtime rewards: today's 2X EXP is claimed already - the bosses and fights as usual"); return; }
+            if (S.ExpCardAt == "none")
+            {
+                Log((expMissing >= 2 || s == -3 ? "Playtime rewards: no 2X EXP among today's rewards" : "Playtime rewards: couldn't read when the 2X EXP can be claimed (3 looks)")
+                    + " - the bosses wait for it until " + ExpGiveUpAt(now).ToLocalTime().ToString("HH:mm") + " (an hour before the reset), then go as usual");
+                PingExpTrouble(now, "Can't find it in the playtime rewards.");
+                return;
+            }
+            if (s > 0 && (card.Length == 0 || Math.Abs((UtcParse(card) - UtcParse(S.ExpCardAt)).TotalMinutes) > 5))
+                Log("Playtime rewards: the 2X EXP can be claimed at " + UtcParse(S.ExpCardAt).ToLocalTime().ToString("HH:mm") + " - until it's used the bosses only hit the Most Wanted");
+        }
 
         bool ClaimHeldExp(Tab back, string why)
         {
-            if (!expHeld || !S.Playtime) return false;
+            var now = DateTime.UtcNow;
+            if (!S.Playtime || !ExpCardReady(now)) return false;
             int got = game.ClaimPlaytimeRewards(true, true);
             expHeld = game.PlaytimeExpHeld;
             if (got > 0)
             {
-                expHeld = false;
-                playtimeClaimed = DateTime.UtcNow;
+                expHeld = opsWaiting = false;
+                playtimeClaimed = now;
                 Count.Rewards += got;
-                Log("Playtime rewards: claimed the 2X EXP one for " + why);
+                S.ExpUsed = true;
+                S.ExpUntil = UtcText(now.AddMinutes(ExpMinutes));
+                SaveSettings();
+                nextJobs = now;
+                int hp = HealthNow(now);
+                Log("Playtime rewards: claimed the 2X EXP one for " + why + (hp >= 0 ? " (health " + hp + "/" + HealthMaxKnown + ")" : "")
+                    + " - for " + ExpMinutes + " minutes stages 1-" + (MostWantedFrom - 1) + " first, no player fights or Takedown while a boss is left");
             }
-            else if (game.PlaytimeNextSeconds != 0) expHeld = false;
+            else
+            {
+                if (game.PlaytimeExpWrongCard) PingExpTrouble(now, "Pressed the wrong reward, trying again.");
+                NoteExpCard(now);
+
+                if (!S.ExpUsed && game.PlaytimeExpSeconds <= 0 && ++expClaimFails >= 3)
+                {
+                    expClaimFails = 0;
+                    S.ExpCardAt = "none";
+                    SaveSettings();
+                    Log("Playtime rewards: couldn't claim the 2X EXP 3 times - the bosses wait for it until " + ExpGiveUpAt(now).ToLocalTime().ToString("HH:mm") + " (an hour before the reset), then go as usual");
+                    PingExpTrouble(now, "Claim didn't work 3 times.");
+                    game.Snapshot("2x exp claim not found", 60);
+                }
+            }
             game.OpenTab(back);
             return got > 0;
         }
 
-        bool BossesClaimExp()
+        bool RefillHeld(DateTime now)
+        {
+            if (!S.Bosses || !Can(Tab.Bosses) || crewUnequipped) return false;
+            return ExpPending(now) || BossesWaitForExp(now) || (ExpRunning(now) && BossesDoneUntil(now) <= now);
+        }
+
+        DateTime refillTried;
+
+        bool ClaimRefillForBosses()
         {
             var now = DateTime.UtcNow;
-            return !S.Operations || !Can(Tab.Operations) || opsReadyAt == DateTime.MinValue || opsReadyAt >= now.Date.AddDays(1);
+            if (!S.Playtime || !Can(Tab.Safehouse) || now < refillTried.AddMinutes(10)) return false;
+            refillTried = now;
+            int got = game.ClaimPlaytimeRewards(false, false, true, true);
+            if (got > 0)
+            {
+                Count.Rewards += got;
+                playtimeClaimed = now;
+                Log("Playtime rewards: claimed the Stamina Refill for the 2X EXP's bosses (their stamina ran out)");
+            }
+            game.OpenTab(Tab.Bosses);
+            return got > 0;
         }
 
         void BossesAfter(List<string> due, int i)
         {
             if (!bossesNow) return;
             bossesNow = false;
+
+            if (S.GlobalBoss && globalBossUp) { nextBosses = DateTime.UtcNow; return; }
             if (!S.Bosses || crewUnequipped || !Can(Tab.Bosses) || BossesDoneUntil(DateTime.UtcNow) > DateTime.UtcNow) return;
             nextBosses = DateTime.UtcNow;
             int at = due.IndexOf("bosses");
@@ -5274,6 +7741,15 @@ namespace IdleMafiaBot
             nextBriefcases = DateTime.UtcNow.AddMinutes(20);
             if (!game.OpenBriefcases())
             {
+
+                if (briefcasesSaid == "on" && !briefcasesMissed)
+                {
+                    briefcasesMissed = true;
+                    nextBriefcases = DateTime.UtcNow.AddMinutes(5);
+                    SnapshotOnce("briefcase event not opened");
+                    return;
+                }
+                briefcasesMissed = false;
                 nextBriefcases = DateTime.UtcNow.AddHours(1);
                 briefcasesStopped = false;
                 if (briefcasesSaid != "off")
@@ -5284,6 +7760,7 @@ namespace IdleMafiaBot
                 }
                 return;
             }
+            briefcasesMissed = false;
             if (briefcasesSaid != "on") { briefcasesSaid = "on"; Log("Lucky Briefcases: the event is on - the bot picks a briefcase with each free pick (one every 20 minutes online), never with keys"); }
 
             try { PickBriefcases(); }
@@ -5308,6 +7785,7 @@ namespace IdleMafiaBot
                 {
 
                     nextBriefcases = DateTime.UtcNow.AddSeconds(page.NextSeconds > 0 ? Math.Min(page.NextSeconds + 15, 3600) : 20 * 60);
+                    if (page.ButtonFree < 0) SnapshotOnce("briefcase pick button unread");
                     SayBriefcases(page.ButtonFree < 0 ? "the pick button didn't read - looked at again in 20 minutes"
                                   : "no free pick right now - the next one in " + (page.NextSeconds > 0 ? Parse.Short(page.NextSeconds) : "? (its time didn't read; looked at again in 20 minutes)"));
                     break;
@@ -5349,6 +7827,8 @@ namespace IdleMafiaBot
         Game.BriefcasePage ReadBriefcasesSteady()
         {
             Game.BriefcasePage a, b;
+
+            if (game.CloseTerritoryToasts()) game.ForgetView();
             using (var f = game.Capture()) a = game.ReadBriefcases(f);
             if (!a.Page) return a;
             game.Wait(1000);
@@ -5357,10 +7837,319 @@ namespace IdleMafiaBot
             return a.ButtonFree == b.ButtonFree ? b : null;
         }
 
+        DateTime nextSafe;
+        string safeSaid;
+        bool safeMissed;
+        int safeStuckAt = -1;
+        int safeStuckTimes;
+        DateTime safeSaidAt = DateTime.MinValue;
+        DateTime safeBarSaidAt = DateTime.MinValue;
+        bool safeAllSaid;
+        int safeOf = -1;
+        int safeCounted = -1;
+        readonly Dictionary<int, int[]> safeTyped = new Dictionary<int, int[]>();
+        static readonly SafeColours safeColours = SafeColours.Seen();
+
+        void ResetSafe() { nextSafe = DateTime.UtcNow; safeSaid = null; safeMissed = false; safeStuckAt = -1; safeStuckTimes = 0; safeOf = -1; safeTyped.Clear(); safeAllSaid = false; }
+
+        void SaySafe(string what)
+        {
+            if (DateTime.UtcNow < safeSaidAt) return;
+            safeSaidAt = DateTime.UtcNow.AddHours(1);
+            Log("Crack the Safe: " + what);
+        }
+
+        void DoCrackSafe()
+        {
+            nextSafe = DateTime.UtcNow.AddMinutes(20);
+            if (!game.OpenSafe())
+            {
+
+                if (game.EventPressed && safeMissed)
+                {
+                    nextSafe = DateTime.UtcNow.AddMinutes(20);
+                    SaySafe("its page still didn't open (" + game.EventMiss + ") - looked at again in 20 minutes");
+                    game.Snapshot("crack the safe not opened", 60);
+                    return;
+                }
+                if (game.EventPressed || safeSaid == "on" && !safeMissed)
+                {
+                    safeMissed = true;
+                    nextSafe = DateTime.UtcNow.AddMinutes(5);
+
+                    if (!game.EventPressed)
+                    {
+                        Log("Crack the Safe: not in the game's menu now (" + game.EventMiss + ") - looked at again in 5 minutes, then the event is over");
+                        return;
+                    }
+                    Log("Crack the Safe: its page didn't open (" + game.EventMiss + ") - looked at again in 5 minutes");
+                    SnapshotOnce("crack the safe not opened");
+                    return;
+                }
+                safeMissed = false;
+                safeStuckAt = -1; safeStuckTimes = 0; safeAllSaid = false;
+                nextSafe = DateTime.UtcNow.AddHours(1);
+                if (safeSaid != "off")
+                {
+                    Log(safeSaid == "on" ? "Crack the Safe: no longer in the game's menu - the event is over. The bot looks again every hour"
+                                         : "Crack the Safe: not in the game's menu (no event right now). The bot looks again every hour" + (game.EventMiss.Length > 0 ? " (" + game.EventMiss + ")" : ""));
+                    safeSaid = "off";
+                }
+
+                else if (game.EventMiss.Contains("bar unread") && DateTime.UtcNow >= safeBarSaidAt)
+                {
+                    safeBarSaidAt = DateTime.UtcNow.AddHours(24);
+                    Log("Crack the Safe: still not in the game's menu, no EVENTS bar at the menu's foot (" + game.EventMiss + ") - right while the game runs no event. Looked at every hour");
+                }
+                return;
+            }
+            safeMissed = false;
+            if (safeSaid != "on") { safeSaid = "on"; Log("Crack the Safe: the event is on - the bot spends each free guess, every digit halved (4 guesses a safe at most)"); }
+            try { CrackSafes(); }
+            finally { game.FoldEvents(); }
+        }
+
+        DateTime nextTourney;
+        string tourneySaid;
+        bool tourneyMissed;
+
+        void SayTourney(string state, string line)
+        {
+            if (tourneySaid == state) return;
+            tourneySaid = state;
+            Log("Tournament: " + line);
+        }
+
+        void DoTournament()
+        {
+            nextTourney = DateTime.UtcNow.AddMinutes(30);
+            if (!game.OpenTournament())
+            {
+                if (game.EventPressed && !tourneyMissed)
+                {
+                    tourneyMissed = true;
+                    nextTourney = DateTime.UtcNow.AddMinutes(5);
+                    Log("Tournament: its page didn't open (" + game.EventMiss + ") - looked at again in 5 minutes");
+                    SnapshotOnce("tournament not opened");
+                    return;
+                }
+                if (game.EventPressed) { game.Snapshot("tournament not opened", 60); tourneyMissed = false; return; }
+                tourneyMissed = false;
+                nextTourney = DateTime.UtcNow.AddHours(1);
+                SayTourney("off", "not in the game's menu (no tournament right now). The bot looks again every hour");
+                return;
+            }
+            tourneyMissed = false;
+            try
+            {
+                Game.TournamentPage p;
+                using (var f = game.Capture()) p = game.ReadTournament(f);
+                if (!p.Page) { SnapshotOnce("tournament page unread"); return; }
+                if (p.Refused != null) { SayTourney("refused " + p.Refused, "left alone - " + p.Refused); SnapshotOnce("tournament robux button"); }
+
+                for (int w = 0; w < 4 && p.Claim != null && p.Lines.ToUpperInvariant().Contains("LOADING"); w++)
+                {
+                    game.Wait(2000);
+                    using (var f = game.Capture()) p = game.ReadTournament(f);
+                }
+                if (p.Claim != null)
+                {
+                    SnapshotOnce("tournament claim");
+                    game.PressTournament(p.Claim);
+                    using (var f = game.Capture()) p = game.ReadTournament(f);
+                    if (p.Page && p.Claim == null) { tourneySaid = "claimed"; Log("Tournament: claimed the prizes"); SnapshotOnce("tournament claimed"); }
+                    else { Log("Tournament: CLAIM didn't take - tried again in 5 minutes"); game.Snapshot("tournament claim didn't take", 60); nextTourney = DateTime.UtcNow.AddMinutes(5); }
+                    return;
+                }
+                if (p.Enter != null)
+                {
+                    SnapshotOnce("tournament entry open");
+                    game.PressTournament(p.Enter);
+                    using (var f = game.Capture()) p = game.ReadTournament(f);
+                    if (p.Page && p.Enter == null) { tourneySaid = "entered"; Log("Tournament: entered - the game plays the matches, the prizes are claimed when it ends"); SnapshotOnce("tournament entered"); }
+                    else { Log("Tournament: entering didn't take - tried again in 5 minutes"); game.Snapshot("tournament enter didn't take", 60); nextTourney = DateTime.UtcNow.AddMinutes(5); }
+                    return;
+                }
+                string status = p.Status.Length > 0 ? p.Status.ToLowerInvariant() : "on";
+                if (p.NotIn) SayTourney("notin " + status, status + ", not in it - nothing to enter or claim now");
+                else
+                {
+                    SayTourney("in " + status, status + " - nothing to press now");
+
+                    string key = "tournament " + System.Text.RegularExpressions.Regex.Replace(status, "[^a-z ]", "").Trim();
+                    if (firstSeen.Add(key)) { game.Snapshot(key, 0, true); Log("Tournament: the page said: " + p.Lines); }
+                }
+            }
+            finally { game.FoldEvents(); }
+        }
+
+        void CrackSafes()
+        {
+            bool safeToastsShut = false;
+            for (int go = 0; go < 12; go++)
+            {
+                var page = ReadSafeSteady();
+                if (page == null || !page.Page)
+                {
+                    if (page == null) SaySafe("the guesses didn't read the same twice - looked at again in 10 minutes");
+                    else SnapshotOnce("crack the safe page unread");
+                    nextSafe = DateTime.UtcNow.AddMinutes(10);
+                    return;
+                }
+
+                if (page.Done)
+                {
+
+                    bool last = page.SafesLeft == 0 || page.Last;
+                    if (!(last && safeAllSaid)) Log("Crack the Safe: " + SafeDone(page));
+                    if (last) { AllSafesOpen(); return; }
+                    if (!NextSafe(page)) return;
+                    continue;
+                }
+                if (page.SafesLeft == 0) { AllSafesOpen(); return; }
+                if (page.SafesLeft > 0) safeAllSaid = false;
+                if (page.SafesLeft != safeOf) { safeOf = page.SafesLeft; safeTyped.Clear(); safeStuckAt = -1; safeStuckTimes = 0; }
+
+                if (page.Guesses < 0 && !safeToastsShut && game.CloseTerritoryToasts()) { safeToastsShut = true; game.ForgetView(); game.Wait(600); continue; }
+                if (page.Guesses <= 0)
+                {
+                    if (page.Guesses < 0) SnapshotOnce("crack the safe guesses unread");
+                    nextSafe = DateTime.UtcNow.AddSeconds(page.Guesses == 0 && page.NextSeconds > 0 ? Math.Max(page.NextSeconds + 15, 15 * 60) : 20 * 60);
+                    SaySafe(page.Guesses < 0 ? "the guesses left didn't read - looked at again in 20 minutes" : "no guess left - the next in " + (page.NextSeconds > 0 ? Parse.Short(page.NextSeconds) : "?"));
+                    return;
+                }
+                if (page.Keys == null)
+                {
+                    Log("Crack the Safe: the keypad didn't read - looked at again in an hour");
+                    SnapshotOnce("crack the safe keypad unread");
+                    nextSafe = DateTime.UtcNow.AddHours(1);
+                    return;
+                }
+
+                if (page.GuessNo < 1)
+                {
+                    SnapshotOnce("crack the safe guess number unread");
+                    SaySafe("the guess number (N OF 10) didn't read - looked at again in 10 minutes");
+                    nextSafe = DateTime.UtcNow.AddMinutes(10);
+                    return;
+                }
+
+                int made = page.Made;
+                var digits = (int[])page.Digit.Clone();
+                for (int r = 0; r < made; r++)
+                {
+                    int[] typed;
+                    if (!safeTyped.TryGetValue(r, out typed)) continue;
+                    for (int c = 0; c < 4; c++) digits[r * 4 + c] = typed[c];
+                }
+                string why = Game.LearnSafeColours(made, digits, page.Hue, safeColours);
+                int[] code = why == null ? Game.NextSafeGuess(made, digits, page.Hue, safeColours, out why) : null;
+                if (code == null)
+                {
+
+                    safeStuckTimes = page.SafesLeft == safeStuckAt ? safeStuckTimes + 1 : 1;
+                    safeStuckAt = page.SafesLeft;
+                    bool longer = safeStuckTimes >= 3;
+                    if (safeStuckTimes == 1 || safeStuckTimes == 3)
+                        Log("Crack the Safe: nothing guessed - " + why + ". Read again in " + (longer ? "3 hours (the third time in a row: the picture in the problems folder shows the board)" : "15 minutes"));
+                    if (longer) game.Snapshot("crack the safe marks unread", 60);
+                    nextSafe = longer ? DateTime.UtcNow.AddHours(3) : DateTime.UtcNow.AddMinutes(15);
+                    return;
+                }
+                safeStuckAt = -1; safeStuckTimes = 0;
+                Game.SafePage after;
+                string fail;
+                if (!game.TrySafeCode(page, code, out after, out fail))
+                {
+                    Log("Crack the Safe: nothing tried - " + fail + ". Looked at again in 10 minutes");
+                    game.Snapshot("crack the safe guess not tried", 60);
+                    nextSafe = DateTime.UtcNow.AddMinutes(10);
+                    return;
+                }
+                safeTyped[made] = code;
+                SnapshotOnce("crack the safe after a guess");
+                string said = "guess " + (made + 1) + " on safe " + (page.SafesLeft >= 0 ? (11 - Math.Min(10, page.SafesLeft)).ToString() : "?") + ": " + string.Join(" ", code);
+                if (after != null && after.Done)
+                {
+                    Log("Crack the Safe: " + said + " - " + SafeDone(after));
+                    if (after.SafesLeft == 0 || after.Last) { AllSafesOpen(); return; }
+                    if (!NextSafe(after)) return;
+                    continue;
+                }
+                if (after == null)
+                {
+                    SnapshotOnce("crack the safe window after a guess");
+                    Log("Crack the Safe: " + said + " - the page went away (a window over it), looked at again in 2 minutes");
+                    nextSafe = DateTime.UtcNow.AddMinutes(2);
+                    return;
+                }
+                Log("Crack the Safe: " + said);
+            }
+        }
+
+        string SafeDone(Game.SafePage p)
+        {
+            bool cracked = !Regex.IsMatch(p.Result ?? "", @"NOT\s*CRACK", RegexOptions.IgnoreCase);
+            if (cracked && p.SafesLeft != safeCounted) Count.Rewards++;
+            safeCounted = p.SafesLeft;
+            string res = p.Result.Length > 0 ? CultureInfo.InvariantCulture.TextInfo.ToTitleCase(p.Result.ToLowerInvariant()) : "the safe is done (its result didn't read)";
+            return res + (p.Prize.Length > 0 ? ". " + p.Prize : "");
+        }
+
+        void AllSafesOpen()
+        {
+
+            if (!safeAllSaid) Log("Crack the Safe: every safe of this event is open - looked at again every 6 hours");
+            safeAllSaid = true;
+            nextSafe = DateTime.UtcNow.AddHours(6);
+        }
+
+        bool NextSafe(Game.SafePage p)
+        {
+            if (game.PressNextSafe(p)) return true;
+            SnapshotOnce("crack the safe next safe not shown");
+            Log("Crack the Safe: NEXT SAFE didn't bring the next safe - looked at again in 10 minutes");
+            nextSafe = DateTime.UtcNow.AddMinutes(10);
+            return false;
+        }
+
+        Game.SafePage ReadSafeSteady()
+        {
+            Game.SafePage a, b;
+            using (var f = game.Capture()) a = game.ReadSafe(f);
+            if (!a.Page) return a;
+            game.Wait(1000);
+            using (var f = game.Capture()) b = game.ReadSafe(f);
+            if (!b.Page) return b;
+            return a.Guesses == b.Guesses && a.GuessNo == b.GuessNo ? b : null;
+        }
+
         DateTime nextGlobalBoss;
         string globalBossSaid;
         DateTime globalBossPinged = DateTime.MinValue;
-        const int GlobalBossMinutes = 5;
+        bool globalBossUp;
+        bool globalBossWaits;
+        int globalBossFails;
+        int globalBossHits;
+        DateTime globalBossSaidHits = DateTime.MinValue;
+        int globalBossClaimFails;
+        DateTime globalBossClaimAfter = DateTime.MinValue;
+        const int GlobalBossMinutes = 30;
+
+        void ResetGlobalBoss() { globalBossSaid = null; globalBossUp = false; globalBossFails = globalBossHits = 0; }
+
+        bool GlobalBossHoldsExp(DateTime now)
+        {
+            if (!S.GlobalBoss || ExpLastCall(now)) return false;
+            return globalBossUp;
+        }
+
+        bool GlobalBossCuts(string task)
+        {
+            var now = DateTime.UtcNow;
+            if (!S.GlobalBoss || !globalBossUp || task == "global boss" || ExpLastCall(now)) return false;
+            return now >= nextGlobalBoss || task == "fights" || task == "bosses" || task == "takedown" || task == "give stamina";
+        }
 
         void DoGlobalBoss()
         {
@@ -5368,6 +8157,7 @@ namespace IdleMafiaBot
             nextGlobalBoss = now.AddMinutes(GlobalBossMinutes);
             if (!game.OpenGlobalBoss())
             {
+                if (globalBossUp) { GlobalBossFailed("its page didn't open"); return; }
                 if (globalBossSaid != "off")
                 {
                     Log("Global Boss: not in the game's menu right now - the bot looks every " + GlobalBossMinutes + " minutes");
@@ -5375,8 +8165,20 @@ namespace IdleMafiaBot
                 }
                 return;
             }
+
             try { ReadGlobalBoss(now); }
-            finally { game.FoldEvents(); }
+            finally { if (!globalBossUp || ExpLastCall(DateTime.UtcNow)) game.FoldEvents(); }
+        }
+
+        void GlobalBossFailed(string why)
+        {
+            globalBossFails++;
+            if (globalBossFails < 3) { nextGlobalBoss = DateTime.UtcNow.AddMinutes(1); return; }
+            Log("Global Boss: " + why + " three times in a row - the rest plays again, the boss is looked at again in " + GlobalBossMinutes + " minutes");
+            game.Snapshot("global boss " + why, 60);
+            globalBossUp = false;
+            globalBossFails = 0;
+            nextGlobalBoss = DateTime.UtcNow.AddMinutes(GlobalBossMinutes);
         }
 
         void ReadGlobalBoss(DateTime now)
@@ -5386,15 +8188,26 @@ namespace IdleMafiaBot
             using (var f = game.Capture()) a = game.ReadGlobalBoss(f);
             game.Wait(1000);
             using (var f = game.Capture()) b = game.ReadGlobalBoss(f);
-            if (!a.Page || !b.Page || a.State != b.State) return;
+            if (!a.Page || !b.Page || a.State != b.State)
+            {
+                if (globalBossUp) GlobalBossFailed("its page didn't read");
+                return;
+            }
             string who = b.Boss != null ? CultureInfo.InvariantCulture.TextInfo.ToTitleCase(b.Boss.ToLowerInvariant()) : null;
+            if (b.State != Game.BossState.Live && globalBossUp)
+            {
+                globalBossUp = false;
+                Log("Global Boss: it's over" + (globalBossHits > 0 ? " - " + globalBossHits + " hits on it" : "") + " - the rest plays again");
+            }
+            if (b.State != Game.BossState.Live) globalBossHits = 0;
             switch (b.State)
             {
                 case Game.BossState.Settled:
                     if (globalBossSaid != "settled")
-                        Log("Global Boss: " + (who != null ? who + " is" : "the last one was") + " beaten (its page closes in "
-                            + (b.Seconds > 0 ? Parse.Short(b.Seconds) : "?") + ") - the bot looks for the next one every " + GlobalBossMinutes + " minutes");
+                        Log("Global Boss: " + (who != null ? who + " is" : "the last one was") + " beaten"
+                            + (b.Seconds > 0 ? " (its page closes in " + Parse.Short(b.Seconds) + ")" : "") + " - the bot looks for the next one every " + GlobalBossMinutes + " minutes");
                     globalBossSaid = "settled";
+                    if (b.Claim != null) ClaimGlobalBoss(b, now);
                     break;
                 case Game.BossState.Upcoming:
 
@@ -5405,20 +8218,194 @@ namespace IdleMafiaBot
                     SnapshotOnce("global boss upcoming");
                     break;
                 case Game.BossState.Live:
-                    if (globalBossSaid != "live")
+                    if (!globalBossUp)
                     {
-                        Log("Global Boss: " + (who != null ? who : "a boss") + " is up! (\"" + b.Status + "\") - the bot doesn't attack it yet, a picture is kept for that");
+                        globalBossUp = true;
+                        globalBossWaits = false;
+                        globalBossHits = 0;
+                        globalBossSaidHits = now;
+                        Log("Global Boss: " + (who != null ? who : "a boss") + " is up! (\"" + b.Status + "\") - it comes first, every stamina point goes on it"
+                            + (ExpPending(now) ? "; the 2X EXP after it" : ""));
                         SnapshotOnce("global boss live");
                     }
                     globalBossSaid = "live";
                     if (now >= globalBossPinged.AddHours(12))
                     {
                         globalBossPinged = now;
-                        Discord.Post(Ping.GlobalBoss, "\U0001F480 Global Boss is up", (who != null ? who + " is up" : "A Global Boss is up") + " in Idle Mafia. The bot doesn't attack it yet: hit it yourself for a share of its drops.",
+                        Discord.Post(Ping.GlobalBoss, "\U0001F480 Global Boss is up", (who != null ? who : "A Global Boss") + " is up. Hitting it now.",
                                      Shot, Discord.Red, true);
                     }
+                    HitGlobalBoss(b);
                     break;
             }
+        }
+
+        void ClaimGlobalBoss(Game.GlobalBossPage p, DateTime now)
+        {
+            if (now < globalBossClaimAfter) return;
+            SnapshotOnce("global boss claim drops");
+            var after = game.ClaimGlobalBossDrops(p);
+            if (after == null)
+            {
+                if (++globalBossClaimFails < 3)
+                {
+                    Log("Global Boss: pressed CLAIM DROPS, the button stayed - tried again at the next look");
+                    return;
+                }
+                Log("Global Boss: CLAIM DROPS didn't take three times - left alone for 12 hours");
+                game.Snapshot("global boss claim didn't take", 60);
+                globalBossClaimFails = 0;
+                globalBossClaimAfter = now.AddHours(12);
+                return;
+            }
+            globalBossClaimFails = 0;
+            Log("Global Boss: claimed the drops - " + (after.Received.Count > 0 ? string.Join(", ", after.Received) : "what it gave didn't read"));
+            SnapshotOnce("global boss drops claimed");
+        }
+
+        void HitGlobalBoss(Game.GlobalBossPage p)
+        {
+            int hits;
+            string stop = GlobalBossHits(p, out hits);
+            globalBossHits += hits;
+            if (hits > 0) Count.BossHits += hits;
+            var now = DateTime.UtcNow;
+            if (hits > 0 || stop == "stamina" || stop == "health") globalBossFails = 0;
+
+            if (hits > 0 && now >= globalBossSaidHits.AddMinutes(15))
+            {
+                globalBossSaidHits = now;
+                Log("Global Boss: " + globalBossHits + " hits so far");
+            }
+
+            if ((stop == "stamina" || stop == "health") && S.GlobalBossConsumables && UseConsumable(stop == "stamina")) { nextGlobalBoss = DateTime.UtcNow; return; }
+            globalBossWaits = stop == "stamina" || stop == "health";
+            switch (stop)
+            {
+                case "stamina":
+                    SayOnce("global boss stamina " + now.ToString("yyyyMMddHH"), "Global Boss: no stamina left - the rest plays until a point has refilled");
+                    nextGlobalBoss = now.AddSeconds(20);
+                    break;
+                case "health":
+                    SayOnce("global boss health " + now.ToString("yyyyMMddHH"), "Global Boss: health is low - the rest plays until it has refilled");
+                    nextGlobalBoss = now.AddMinutes(2);
+                    break;
+                case "over": nextGlobalBoss = now; break;
+                case null: nextGlobalBoss = now; break;
+                case "bars": GlobalBossFailed("stamina didn't read"); break;
+                case "no attack": GlobalBossFailed("no ATTACK on its page"); break;
+                case "nothing": GlobalBossFailed("hits took no stamina"); break;
+                default: GlobalBossFailed(stop); break;
+            }
+        }
+
+        bool FightItemsReady(DateTime now) { return S.FightItems && now >= consumablesNoneUntil0; }
+
+        bool HealWithItem() { return S.FightItems && UseConsumable(false, "the fights"); }
+
+        DateTime consumablesNoneUntil0 = DateTime.MinValue, consumablesNoneUntil1 = DateTime.MinValue;
+
+        bool UseConsumable(bool stamina, string forWhat = "the Global Boss")
+        {
+            var now = DateTime.UtcNow;
+            if (now < (stamina ? consumablesNoneUntil0 : consumablesNoneUntil1)) return false;
+            string what = stamina ? "stamina" : "health";
+            Header before;
+            using (var f = game.Capture()) before = game.ReadHeader(f);
+
+            if (!stamina && forWhat == "the fights")
+            {
+                if (before.Health < 0) before = ReadBarsSettled(3000, x => x.Health >= 0);
+                if (before.Health >= 0 && before.HealthAtLeast(50))
+                {
+                    SayOnce("consumables health fine " + now.ToString("yyyyMMddHH"), "Consumables: health is " + before.Health + " / " + before.HealthMax + " - no health item needed, the fights go on");
+                    return true;
+                }
+            }
+            bool none;
+            string used;
+            try { used = game.UseConsumable(stamina, out none); }
+            finally { game.FoldEvents(); }
+            if (used == null)
+            {
+                if (stamina) consumablesNoneUntil0 = now.AddMinutes(30); else consumablesNoneUntil1 = now.AddMinutes(30);
+                SayOnce("consumables none " + what + " " + now.ToString("yyyyMMddHH"), "Consumables: " + (none ? "no " + what + " item left in the inventory" : "couldn't use a " + what + " item")
+                        + " - " + forWhat + " wait for the bar; looked for again in 30 minutes");
+                return false;
+            }
+            SnapshotOnce("consumable used");
+            var after = ReadBarsSettled(5000, x => stamina ? x.Stamina >= 0 : x.Health >= 0);
+            int b = stamina ? before.Stamina : before.Health, a = stamina ? after.Stamina : after.Health;
+            int max = stamina ? Math.Max(before.StaminaMax, after.StaminaMax) : Math.Max(before.HealthMax, after.HealthMax);
+            bool worked = Game.ItemWorked(b, a, max);
+            Log("Consumables: " + (worked ? "used a " : "pressed USE on a ") + used + " for " + forWhat + " (" + what + " " + (b >= 0 ? b.ToString() : "?") + " -> " + (a >= 0 ? a.ToString() : "?") + ")"
+                + (worked ? "" : " - the bar didn't rise, so it wasn't used"));
+            if (!worked)
+            {
+
+                game.Snapshot("consumable used no change", 60);
+                if (stamina) consumablesNoneUntil0 = now.AddMinutes(30); else consumablesNoneUntil1 = now.AddMinutes(30);
+                return false;
+            }
+            return true;
+        }
+
+        string GlobalBossHits(Game.GlobalBossPage p, out int hits)
+        {
+            hits = 0;
+            var h = ReadBarsSettled(8000);
+            if (h.Stamina < 0) return "bars";
+            int stamina = h.Stamina, checkAt = h.Stamina, presses = 0, misses = 0, looks = 0;
+            for (int go = 0; go < 400; go++)
+            {
+
+                if (p.YourHealthMax > 0 && p.YourHealth >= 0 ? p.YourHealth * 100 < LowHealthPct * p.YourHealthMax
+                                                             : h.Health >= 0 && !h.HealthAtLeast(LowHealthPct)) { hits += presses; return "health"; }
+                if (stamina <= 0) { hits += presses; return "stamina"; }
+                if (p.Attack == null)
+                {
+
+                    if (looks++ >= 3) { hits += presses; return "no attack"; }
+                    game.Wait(700);
+                    using (var f = game.Capture()) p = game.ReadGlobalBoss(f);
+                    if (!p.Page || p.State != Game.BossState.Live) { hits += presses; return "over"; }
+                    continue;
+                }
+                looks = 0;
+                game.GlobalBossAttack(p);
+                presses++; stamina--;
+                game.Wait(500);
+
+                bool refused = false;
+                using (var f = game.Capture())
+                {
+                    p = game.ReadGlobalBoss(f);
+                    refused = p.YourHealthMax > 0 && p.YourHealth >= 0 && p.YourHealth * 2 < p.YourHealthMax && Game.TopRightYouHospitalized(f);
+                }
+                if (refused) { hits += presses - 1; return "health"; }
+                if (!p.Page || p.State != Game.BossState.Live)
+                {
+
+                    game.Wait(800);
+                    using (var f = game.Capture()) p = game.ReadGlobalBoss(f);
+                    if (!p.Page || p.State != Game.BossState.Live) { hits += presses; return "over"; }
+                }
+                if (presses >= 10 || stamina <= 0)
+                {
+                    h = ReadBarsSettled(5000);
+                    if (h.Stamina < 0) { hits += presses; return "bars"; }
+                    int spent = checkAt - h.Stamina;
+                    if (spent <= 0)
+                    {
+                        if (++misses >= 2) { game.Snapshot("global boss hits take no stamina", 60); return "nothing"; }
+                    }
+                    else { misses = 0; hits += Math.Min(presses, spent); }
+                    stamina = checkAt = h.Stamina;
+                    presses = 0;
+                }
+            }
+            hits += presses;
+            return null;
         }
 
         DateTime nextEquip, nextShop, nextSafehouse;
@@ -5437,6 +8424,8 @@ namespace IdleMafiaBot
             bool gearDue = now >= nextEquip;
             nextEquip = now.AddHours(6);
             int bought = 0, opened = 0;
+
+            if (ShopFeedDue(now)) ShopFeed();
             if (ShopOn() && now >= nextShop && Can(Tab.Shop)) bought = BuyFromShop();
             if (S.Crates && now >= nextCrates && Can(Tab.Inventory) && !CratesHeld(now))
             {
@@ -5453,80 +8442,186 @@ namespace IdleMafiaBot
             if (bought > 0 || opened > 0 || gearDue) EquipThenDeposit();
         }
 
-        string shopLeftSaid;
+        string shopGoldSaid;
+        DateTime nextShopFeed;
+        DateTime lastFeedStock;
+        int feedMisses;
+
+        bool ShopFeedDue(DateTime now) { return !string.IsNullOrWhiteSpace(S.ShopFeedDir) && now >= nextShopFeed && Can(Tab.Shop); }
+
+        void ShopFeed()
+        {
+            var now = DateTime.UtcNow;
+            nextShopFeed = now.AddMinutes(4);
+            Game.ShopFeedShot shot = null;
+            try
+            {
+                shot = game.ShotShop(lastFeedStock);
+
+                if (shot == null)
+                {
+                    feedMisses++;
+                    if (feedMisses < 3) nextShopFeed = now.AddSeconds(30);
+                    Log("Shop feed: the shop didn't read - again in " + (feedMisses < 3 ? "30 seconds" : "4 minutes"));
+                    if (feedMisses >= 3) feedMisses = 0;
+                    return;
+                }
+                feedMisses = 0;
+                if (shot.StockSeconds >= 0) ShareStock(now.AddSeconds(shot.StockSeconds));
+                if (shot.Picture == null) { nextShopFeed = now.AddSeconds(Math.Max(0, shot.StockSeconds) + 5); return; }
+                Game.WriteShopFeed(shot, S.ShopFeedDir, now);
+
+                ShopShare.Offer(shot, now);
+
+                if (shot.StockSeconds >= 0) { lastFeedStock = now.AddSeconds(shot.StockSeconds); nextShopFeed = lastFeedStock.AddSeconds(5); }
+                int top = shot.Items.Count(i => i.Rarity >= 5);
+                Log("Shop feed: " + shot.Items.Count + " items" + (top > 0 ? ", " + top + " Mythic or better" : "") + " (" + shot.Picture.Width + "x" + shot.Picture.Height + ")");
+            }
+            catch (IOException e) { Log("Shop feed: not written - " + e.Message); }
+            catch (UnauthorizedAccessException e) { Log("Shop feed: not written - " + e.Message); }
+            catch (System.Runtime.InteropServices.ExternalException e) { Log("Shop feed: not written - " + e.Message); }
+            finally { if (shot != null && shot.Picture != null) shot.Picture.Dispose(); }
+        }
+
+        DateTime shareStockEnd;
+        DateTime nextShareLook;
+        readonly Random shareRnd = new Random();
+
+        void ShareStock(DateTime end)
+        {
+            shareStockEnd = end;
+            if (nextShareLook < end) nextShareLook = end.AddSeconds(shareRnd.Next(5, 61));
+            ShopShare.Saw(end);
+        }
+
+        bool ShopShareShotDue(DateTime now) { return ShopShare.Enabled() && ShopShare.Due(now) != DateTime.MinValue && Can(Tab.Shop); }
+
+        bool ShopShareDue(DateTime now)
+        {
+            if (!ShopShare.Enabled() || !Can(Tab.Shop)) return false;
+            if (ShopShare.Due(now) != DateTime.MinValue) return true;
+            if (shareStockEnd > now || now < nextShareLook) return false;
+            if (!string.IsNullOrWhiteSpace(S.ShopFeedDir)) return false;
+            if (ShopOn() && nextShop <= now.AddSeconds(90)) return false;
+            return true;
+        }
+
+        void ShopShareTask()
+        {
+            var now = DateTime.UtcNow;
+            var want = ShopShare.Due(now);
+            if (want == DateTime.MinValue)
+            {
+                nextShareLook = now.AddMinutes(4);
+                int secs = game.ShopStockSeconds();
+                if (secs >= 0) ShareStock(now.AddSeconds(secs));
+                return;
+            }
+            ShopShare.Done(want);
+            Game.ShopFeedShot shot = null;
+            try
+            {
+                shot = game.ShotShop(DateTime.MinValue);
+                if (shot == null || shot.Picture == null) { Log("Shop feed sharing: the shop wasn't shot whole - nothing sent"); return; }
+                if (shot.StockSeconds < 0 || Math.Abs((now.AddSeconds(shot.StockSeconds) - want).TotalSeconds) >= 60) return;
+                ShareStock(now.AddSeconds(shot.StockSeconds));
+                ShopShare.SendNow(shot, now);
+            }
+            finally { if (shot != null && shot.Picture != null) shot.Picture.Dispose(); }
+        }
 
         string shopRaritySaid;
-        string shopKeepSaid;
+        string shopLimitSaid;
 
-        bool ShopOn() { return S.ShopBuy && (S.ShopAnyOn() || TutorialOn); }
+        bool ShopOn() { return S.ShopBuy; }
 
-        double ShopKeep(bool all)
-        {
-            if (TutorialOn) return 0;
-            double keep = PropertyKeep();
-            if (keep <= 0 && S.SafehouseUpgrade && upgradePrice > 0 && Can(Tab.Safehouse)) keep = upgradePrice;
-            if (keep <= 0 || all) return Math.Max(0, keep);
-            double banked = CanWithdraw() && last != null && last.Banked > 0 ? last.Banked : 0;
-            return Math.Max(0, keep - banked);
-        }
-
-        string ShopKeepLine(double keep)
-        {
-            string keptFor = keep > 0 ? (PropertyKeep() > 0 ? "the next property" : "the next safehouse upgrade") : null;
-            string say = keptFor == null ? null : keptFor + " " + M(ShopKeep(true));
-            string line = say != null && say != shopKeepSaid ? "Shop: keeps " + M(keep) + " of the cash on hand for " + keptFor : null;
-            shopKeepSaid = say;
-            return line;
-        }
+        double ShopKeep(bool all) { return 0; }
 
         int BuyFromShop()
         {
             int stock;
 
-            double keep = ShopKeep(false);
-            string keepLine = ShopKeepLine(keep);
-            if (keepLine != null) Log(keepLine);
+            double keepAll = ShopKeep(true), keep = keepAll;
             var dear = new List<Game.ShopItem>();
 
-            var left = new HashSet<string>();
+            var goldLeft = new HashSet<string>();
+
+            var overLimit = new Dictionary<string, KeyValuePair<string, int>>();
+            var limitUnsure = new HashSet<string>();
+            Func<Game.ShopItem, string> nameKey = i => Parse.Key(string.IsNullOrEmpty(i.Name) ? i.ToString() : i.Name);
             Func<Game.ShopItem, bool> want = i =>
             {
-                if (S.ShopWants(i.Rarity) || (TutorialOn && tutorialItem != null && i.Name != null && Parse.Key(i.Name) == Parse.Key(tutorialItem))) return true;
-                left.Add((i.Name ?? "an item") + (i.Rarity < 0 ? " (its rarity didn't read)" : " (" + Game.Rarities[i.Rarity].ToLowerInvariant() + ")"));
-                return false;
+                if (i.Gold)
+                {
+                    if (i.Price <= S.ShopGoldMax) return true;
+                    goldLeft.Add(i.ToString());
+                    return false;
+                }
+                if (TutorialOn && tutorialItem != null && i.Name != null && Parse.Key(i.Name) == Parse.Key(tutorialItem)) return true;
+                if (!S.ShopCashFor(i.Price))
+                {
+
+                    overLimit[nameKey(i)] = new KeyValuePair<string, int>(i + (string.IsNullOrEmpty(i.PriceText) ? "" : " [read \"" + i.PriceText + "\"]"), i.Rarity);
+                    if (i.Rarity >= 5 && !i.PriceSure) limitUnsure.Add(nameKey(i)); else limitUnsure.Remove(nameKey(i));
+                    return false;
+                }
+                return true;
             };
-            var bought = game.BuyFromShop(out stock, keep, TutorialOn ? tutorialItem : null, dear, 0, want);
+            game.StopAtRestock = !string.IsNullOrWhiteSpace(S.ShopFeedDir);
+            var bought = game.BuyFromShop(out stock, keep, TutorialOn ? tutorialItem : null, dear, 0, want, S.ShopGoldMax > 0 && !TutorialOn);
+
+            foreach (var i in bought.Concat(dear.Where(d => d.Price > 0 && !d.Gold && S.ShopCashFor(d.Price)))) overLimit.Remove(nameKey(i));
+
+            if (overLimit.Any(v => v.Value.Value >= 5 && limitUnsure.Contains(v.Key))) game.Snapshot("shop over price limit", 1440, false, false);
 
             if (S.Events && EventOn(GameEvent.ShopSale)) SnapshotOnce("shop sale page");
 
             nextShop = DateTime.UtcNow.AddSeconds(stock >= 0 ? Math.Max(120, stock + 5) : 15 * 60);
 
-            bool bankPays = S.ShopWithdraw && S.Bank && BankFee() == 0 && (S.ShopBankMythic || S.ShopBankSecret || S.ShopBankForbidden);
+            if (stock >= 0) ShareStock(DateTime.UtcNow.AddSeconds(stock));
+
+            bool bankPays = S.ShopWithdraw && S.Bank && BankFee() == 0;
             var unread = bankPays ? dear.Where(i => i.Rarity < 0 && i.Price > 0).ToList() : new List<Game.ShopItem>();
             string unreadSay = unread.Count == 0 ? null : "Shop: left " + string.Join(", ", unread.Select(i => i.ToString())) + " for the cash on hand - its rarity didn't read, and the bank's cash only pays for the rarities picked";
             if (unreadSay != null && unreadSay != shopRaritySaid) { Log(unreadSay); SnapshotOnce("shop rarity not read"); }
             if (unreadSay != null) shopRaritySaid = unreadSay;
             dear.RemoveAll(i => !S.ShopBankFor(i.Rarity));
+            if (game.StoppedAtRestock) dear.Clear();
             if (S.ShopWithdraw && dear.Count > 0)
             {
-                double cheapest = dear.Min(i => i.Price), keepAll = ShopKeep(true);
+                double cheapest = dear.Min(i => i.Price), floor, spent = -1;
 
-                bool took = WithdrawUpTo(cheapest + keepAll, false, dear.Where(i => i.Price > 0).Sum(i => i.Price) + keepAll);
+                bool took = WithdrawKeeping(cheapest, false, dear.Where(i => i.Price > 0).Sum(i => i.Price), keepAll, out floor);
                 try
                 {
                     int again;
-                    if (took) bought.AddRange(game.BuyFromShop(out again, keepAll, null, null, cheapest * 0.99, i => want(i) && S.ShopBankFor(i.Rarity)));
+                    if (took)
+                    {
+                        var more = game.BuyFromShop(out again, floor, null, null, cheapest * 0.99, i => want(i) && S.ShopBankFor(i.Rarity));
+                        bought.AddRange(more);
+                        spent = more.Where(i => !i.Gold && i.Price > 0).Sum(i => i.Price);
+                    }
                 }
-                finally { if (took) DepositBack(); }
+                finally { if (took) DepositBack(spent); }
             }
-
-            string leftSay = left.Count == 0 ? null : "Shop: left in the shop (its rarity is switched off): " + string.Join(", ", left.OrderBy(x => x));
-            if (leftSay != null && leftSay != shopLeftSaid) Log(leftSay);
-            shopLeftSaid = leftSay;
+            foreach (var i in bought) overLimit.Remove(nameKey(i));
+            string limitSay = overLimit.Count == 0 ? null : "Shop: left in the shop (over your price limit): " + string.Join(", ", overLimit.Values.Select(v => v.Key).OrderBy(x => x));
+            if (limitSay != null && limitSay != shopLimitSaid) Log(limitSay);
+            shopLimitSaid = limitSay;
+            string goldSay = goldLeft.Count == 0 || S.ShopGoldMax <= 0 ? null : "Shop: left in the shop (over your " + S.ShopGoldMax + " gold limit): " + string.Join(", ", goldLeft.OrderBy(x => x));
+            if (goldSay != null && goldSay != shopGoldSaid) Log(goldSay);
+            shopGoldSaid = goldSay;
             if (bought.Count == 0) return 0;
             Count.Bought += bought.Count;
             Log("Shop: bought " + string.Join(", ", bought.Select(i => i.ToString())));
             SnapshotOnce("shop bought");
+
+            var good = bought.Where(i => S.ShopPingFor(i.Rarity)).OrderByDescending(i => i.Rarity).ToList();
+            Func<int, string> rarity = r => Game.Rarities[r].Substring(0, 1) + Game.Rarities[r].Substring(1).ToLowerInvariant();
+            if (good.Count > 0)
+                Discord.Post(Ping.Shop, "\U0001F6CD️ Bought " + (good.Count == 1 ? "a " + rarity(good[0].Rarity) + " item" : good.Count + " good items") + " in the shop",
+                             string.Join("\n", good.Select(i => rarity(i.Rarity) + ": " + i)), Shot,
+                             Discord.RarityColors[Math.Min(good[0].Rarity, Discord.RarityColors.Length - 1)], true);
             return bought.Count;
         }
 
@@ -5594,6 +8689,17 @@ namespace IdleMafiaBot
             SnapshotOnce("collection deposit");
         }
 
+        int refusedAttack = -1, refusedDefense = -1;
+
+        internal static bool PowerLow(int read, int kept) { return read > 0 && kept > 0 && read * 3 < kept; }
+
+        internal static bool PowerAgain(int read, ref int refused)
+        {
+            bool again = refused > 0 && Math.Abs(read - refused) * 10 <= refused;
+            refused = again ? -1 : read;
+            return again;
+        }
+
         void ReadSafehouse()
         {
             nextSafehouse = DateTime.UtcNow.AddHours(24);
@@ -5605,8 +8711,16 @@ namespace IdleMafiaBot
                 return;
             }
 
-            if (info.AttackPower > 0 && S.LastAttackPower > 0 && info.AttackPower * 3 < S.LastAttackPower) info.AttackPower = -1;
-            if (info.DefensePower > 0 && S.LastDefensePower > 0 && info.DefensePower * 3 < S.LastDefensePower) info.DefensePower = -1;
+            bool atkLow = PowerLow(info.AttackPower, S.LastAttackPower), defLow = PowerLow(info.DefensePower, S.LastDefensePower);
+            if (!(atkLow && defLow))
+            {
+                if (atkLow && !PowerAgain(info.AttackPower, ref refusedAttack)) info.AttackPower = -1;
+                if (defLow && !PowerAgain(info.DefensePower, ref refusedDefense)) info.DefensePower = -1;
+            }
+            if (!atkLow && info.AttackPower > 0) refusedAttack = -1;
+            if (!defLow && info.DefensePower > 0) refusedDefense = -1;
+
+            if (info.AttackPower < 0 && refusedAttack > 0 || info.DefensePower < 0 && refusedDefense > 0) nextSafehouse = DateTime.UtcNow.AddHours(1);
             if ((info.AttackPower > 0 && info.AttackPower != S.LastAttackPower) || (info.DefensePower > 0 && info.DefensePower != S.LastDefensePower))
             {
                 if (info.AttackPower > 0) S.LastAttackPower = info.AttackPower;
@@ -5617,7 +8731,7 @@ namespace IdleMafiaBot
             {
                 S.LastPrestige = info.Prestige;
                 SaveSettings();
-                Log("Safehouse: prestige " + info.Prestige + " of 6");
+                Log("Safehouse: prestige " + info.Prestige);
             }
             foreach (var line in info.Lines()) Log(line);
             if (info.Hired >= 0) { hiredRead = info.Hired; hiredReadAt = DateTime.UtcNow; }
@@ -5639,8 +8753,28 @@ namespace IdleMafiaBot
                 return;
             }
             LastGameStats = st;
+            if (st.Level > 0) { statsLevel = st.Level; statsAt = DateTime.UtcNow; }
+
+            if (st.Level > 0 && level > 0 && Math.Abs(st.Level - level) <= 5 && lastJump > 0 && Math.Abs(lastJump - st.Level) > 5) { refutedLevel = lastJump; refutedAt = DateTime.UtcNow; }
+
+            if (st.Level > 0 && level > st.Level + 5)
+            {
+                Log("Level " + st.Level + " from the game's STATS (the bot had " + level + ", too high)");
+                level = st.Level;
+                S.LastLevel = level;
+                ReportTarget();
+            }
             Log("Game stats (" + st.Found + " read):");
             foreach (var line in st.Lines()) Log("Game stats: " + line);
+
+            if (st.Level > 0 && st.Level > level && (last == null || last.Level <= 0 || last.Level < st.Level))
+            {
+                Log("Level " + st.Level + " from the game's STATS (the bot had " + (level > 0 ? level.ToString() : "none") + ")");
+                level = st.Level;
+                S.LastLevel = level;
+                game.MenuChanged(); PropertiesLevelUp();
+                ReportTarget();
+            }
             var g = GameStatsRead;
             if (g != null) g(st);
         }
@@ -5648,28 +8782,93 @@ namespace IdleMafiaBot
         void DoOperations()
         {
             nextOps = DateTime.UtcNow.AddMinutes(5);
+            opsTried = true;
             if (!game.OpenTab(Tab.Operations)) { Visited(Tab.Operations, null, true); return; }
             int collectedBefore = Count.OpsCollected, startedBefore = Count.OpsStarted;
+
+            if (game.CloseTerritoryToasts()) game.ForgetView();
             List<OpSlot> slots;
             using (var f = game.Capture()) slots = game.ReadOpSlots(f);
-            if (slots.Any(x => x.Collect != null) && ClaimHeldExp(Tab.Operations, "the finished operations, then the bosses"))
+            var now = DateTime.UtcNow;
+            bool hold = false;
+            var holdUntil = now;
+            var cardAt = UtcParse(S.ExpCardAt);
+            bool cardSoon = !ExpCardReady(now) && cardAt != DateTime.MinValue && cardAt - now <= TimeSpan.FromMinutes(5);
+            if (slots.Any(x => x.Collect != null) && ExpPending(now) && cardSoon)
             {
-                bossesNow = true;
-                using (var f = game.Capture()) slots = game.ReadOpSlots(f);
-            }
 
-            for (int i = 0; i < 4; i++)
+                hold = true;
+                holdUntil = cardAt;
+            }
+            else if (slots.Any(x => x.Collect != null) && ExpPending(now) && ExpCardReady(now) && GlobalBossHoldsExp(now))
+            {
+
+                hold = true;
+                holdUntil = now.AddMinutes(10);
+                ExpSay("ops gb", "2X EXP: waits for the Global Boss - the finished operations are kept for it");
+            }
+            else if (slots.Any(x => x.Collect != null) && ExpPending(now) && ExpCardReady(now))
+            {
+
+                string why;
+                if (ExpBarsReady(now, last, out why) || ExpLastCall(now))
+                {
+                    if (ClaimHeldExp(Tab.Operations, "the finished operations, then the bosses"))
+                    {
+                        bossesNow = true;
+                        using (var f = game.Capture()) slots = game.ReadOpSlots(f);
+                    }
+                    else if (game.PlaytimeExpSeconds > 0 && game.PlaytimeExpSeconds <= 300 && ExpPending(now))
+                    {
+
+                        hold = true;
+                        holdUntil = UtcParse(S.ExpCardAt);
+                    }
+                }
+                else
+                {
+                    hold = true;
+
+                    int hp = HealthNow(now), max = HealthMaxKnown;
+                    double s = why.StartsWith("health") && hp >= 0 && max > 0 ? (max - HealthRate * 60 - hp) / HealthRate : 300;
+                    holdUntil = now.AddSeconds(Math.Max(60, Math.Min(600, s)));
+                    ExpSay("ops", "2X EXP: the operations are finished - collected inside the 2X once " + (why.StartsWith("health") ? "health is almost full" : "there's the stamina to spend it")
+                        + " (" + why.Split(' ')[0] + " now " + why.Split(' ')[1] + ")");
+                }
+                if (hold && holdUntil < now.AddMinutes(1)) holdUntil = now.AddMinutes(1);
+            }
+            opsWaiting = hold;
+
+            bool lookedAgain = false;
+            for (int i = 0; i < 4 && !hold; i++)
             {
                 var s = slots.FirstOrDefault(x => x.Collect != null);
+                if (s == null && !lookedAgain && slots.Any(x => x.Done && x.Collect == null))
+                {
+
+                    lookedAgain = true;
+                    game.Wait(1500);
+                    game.CloseTerritoryToasts();
+                    using (var f = game.Capture()) slots = game.ReadOpSlots(f);
+                    i--;
+                    continue;
+                }
                 if (s == null) break;
                 game.CollectOp(s);
                 Count.OpsCollected++;
                 string toast = game.ReadToast(1500, t => Parse.Has(t, "COLLECTED"));
                 Log(toast != null ? "Operation done - " + Regex.Replace(toast, @"\s+[xX×]$", "")
                                                                      : "Collected operation \"" + s.Name + "\"");
+
+                game.CloseTerritoryToasts();
                 using (var f = game.Capture()) slots = game.ReadOpSlots(f);
             }
 
+            if (slots.Any(x => !x.Locked && !x.Running && !x.Done && x.Collect == null && x.Name.Length > 0))
+            {
+                game.Wait(1500);
+                if (game.CloseTerritoryToasts()) using (var f = game.Capture()) slots = game.ReadOpSlots(f);
+            }
             int free = slots.Count(x => !x.Locked && !x.Running && !x.Done && x.Collect == null && x.Name.Length == 0);
             if (slots.Any(x => x.Done && x.Collect == null) && firstSeen.Add("finished operation without collect"))
             {
@@ -5696,9 +8895,20 @@ namespace IdleMafiaBot
             {
                 soonest = left.Min();
 
-                if (S.Events && EventOn(GameEvent.OpsSpeed)) soonest /= 2;
+                if (S.Events && EventOn(GameEvent.OpsSpeed)) soonest = (int)(soonest / opsSpeedFactor);
                 opsReadyAt = DateTime.UtcNow.AddSeconds(soonest);
+
+                var started = OpsStartsKnown(slots.Where(x => x.Running && x.SecondsLeft > 0).ToList());
+                if (started != DateTime.MinValue) opsReadyAt = started;
                 nextOps = DateTime.UtcNow.AddSeconds(Math.Min(soonest + 8, 30 * 60));
+            }
+            opsKnown = true;
+            if (hold)
+            {
+
+                nextOps = holdUntil;
+                Visited(Tab.Operations, false, true, holdUntil.AddSeconds(90));
+                return;
             }
 
             Visited(Tab.Operations, Count.OpsCollected > collectedBefore || Count.OpsStarted > startedBefore, !allRunning,
@@ -5707,32 +8917,69 @@ namespace IdleMafiaBot
 
         bool opsNoneSaid;
 
-        void StartOperations(int free)
+        bool OpsWalkOn(List<OpRow> rows, ref string lastSig, int step)
+        {
+
+            string sig = string.Join(",", rows.Select(r => r.Name));
+            bool same = sig.Length > 0 && sig == lastSig;
+            lastSig = sig;
+            return game.OpsDownMoved(step) || !same && game.OpsDownMoved(step);
+        }
+
+        OpRow FindOpRow(string name, int step)
         {
             game.OpsTop();
-            var all = new List<OpRow>();
             string lastSig = null;
-            int step = 1;
             for (int page = 0; page < 30; page++)
             {
                 List<OpRow> rows;
                 using (var f = game.Capture()) rows = game.ReadOpRows(f, page);
-                if (page == 0) step = Game.OpsStep(rows);
-                foreach (var r in rows)
-                    if (!all.Any(a => Parse.Key(a.Name) == Parse.Key(r.Name))) all.Add(r);
-                string sig = string.Join(",", rows.Select(r => r.Name));
-                if (sig == lastSig) break;
-                lastSig = sig;
-                game.OpsDown(step);
+
+                var row = rows.FirstOrDefault(r => Parse.Key(r.Name) == Parse.Key(name)) ?? rows.FirstOrDefault(r => Game.SameOp(r.Name, name));
+                if (row != null) return row;
+                if (!OpsWalkOn(rows, ref lastSig, step)) break;
+            }
+            return null;
+        }
+
+        void StartOperations(int free)
+        {
+            var all = new List<OpRow>();
+            int step = 1;
+
+            for (int walk = 0; walk < 2 && !all.Any(r => Parse.Key(r.StartText) == "START"); walk++)
+            {
+                game.OpsTop();
+                all.Clear();
+                string lastSig = null;
+                step = 1;
+                for (int page = 0; page < 30; page++)
+                {
+                    List<OpRow> rows;
+                    using (var f = game.Capture()) rows = game.ReadOpRows(f, page);
+                    if (page == 0 && walk == 0) step = Game.OpsStep(rows);
+                    foreach (var r in rows)
+                        if (!all.Any(a => Parse.Key(a.Name) == Parse.Key(r.Name))) all.Add(r);
+                    if (!OpsWalkOn(rows, ref lastSig, step)) break;
+                }
             }
 
-            OpRow pick = all.Where(r => r.CanStart && r.Seconds > 0 && r.Xp > 0).OrderByDescending(r => (double)r.Xp / r.Seconds).FirstOrDefault();
+            string only = (S.OperationOnly ?? "").Trim();
+            OpRow best = all.Where(r => r.CanStart && r.Seconds > 0 && r.Xp > 0).OrderByDescending(r => (double)r.Xp / r.Seconds).FirstOrDefault();
+            OpRow pick = only.Length > 0 ? all.FirstOrDefault(r => r.CanStart && Game.SameOp(r.Name, only)) : best;
+
+            if (pick == null && only.Length > 0 && best != null)
+            {
+                pick = best;
+                SayOnce("op pick locked " + only + " " + best.Name, "Operations: \"" + only + "\" can't be started yet - \"" + best.Name + "\" (the most XP per hour) until it can");
+            }
             if (pick == null)
             {
 
-                if (!opsNoneSaid) Log("A slot is free but no operation can be started (not enough cash on hand?) - looking again every 15 minutes");
+                if (!opsNoneSaid) Log(only.Length > 0 ? "A slot is free but \"" + only + "\" can't be started (still locked, or not enough cash on hand?) - looking again every 15 minutes"
+                                                      : "A slot is free but no operation can be started (not enough cash on hand?) - looking again every 15 minutes");
                 opsNoneSaid = true;
-                SnapshotOnce("no operation to start");
+                if (only.Length == 0) SnapshotOnce("no operation to start");
                 nextOps = DateTime.UtcNow.AddMinutes(15);
                 return;
             }
@@ -5743,9 +8990,24 @@ namespace IdleMafiaBot
             for (int n = 0; n < free; n++)
             {
                 OpRow row;
-                using (var f = game.Capture()) row = game.ReadOpRows(f, pick.Page).FirstOrDefault(r => Parse.Key(r.Name) == Parse.Key(pick.Name));
-                if (row == null || !row.CanStart) break;
+                using (var f = game.Capture())
+                {
+                    var rows = game.ReadOpRows(f, pick.Page);
+                    row = rows.FirstOrDefault(r => Parse.Key(r.Name) == Parse.Key(pick.Name)) ?? rows.FirstOrDefault(r => Game.SameOp(r.Name, pick.Name));
+                }
+
+                if (row == null) row = FindOpRow(pick.Name, step) ?? FindOpRow(pick.Name, 1);
+                if (row == null || !row.CanStart)
+                {
+                    if (n == 0)
+                    {
+                        Log("Operations: \"" + pick.Name + "\" " + (row == null ? "wasn't found again in the list" : "can't be started now") + " - looking again in 5 minutes");
+                        game.Snapshot("operation pick not found again", 60);
+                    }
+                    break;
+                }
                 game.StartOp(row);
+                NoteOpStart(row.Name);
                 Count.OpsStarted++;
                 Log("Started operation \"" + row.Name + "\"");
             }
@@ -5757,12 +9019,60 @@ namespace IdleMafiaBot
             return DateTime.TryParse(S.BossesDoneUntil, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out until) && until > now ? until : now;
         }
 
+        int stagesLocked = -1;
+        int readyPressed = -1;
+        bool stagesWalked;
+
+        void BossesLevelUp(int newLevel)
+        {
+            var now = DateTime.UtcNow;
+            if (newLevel > 0 && newLevel < S.BossesOpenLevel && BossesDoneUntil(now) > now) return;
+            nextBosses = now;
+            S.BossesDoneUntil = "";
+            S.BossesOpenLevel = 0;
+        }
+
+        void BossesDone(DateTime until)
+        {
+            nextBosses = until;
+            S.BossesDoneUntil = until.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+            S.BossesOpenLevel = stagesLocked > level ? stagesLocked : 0;
+            SaveSettings();
+            if (S.BossesOpenLevel > 0) SayOnce("bosses open " + S.BossesOpenLevel, "Bosses: nothing to fight now - the next stage opens at level " + S.BossesOpenLevel);
+        }
+
         void DoBosses()
         {
             nextBosses = DateTime.UtcNow.AddMinutes(20);
+            stagesLocked = -1; stagesWalked = false; readyPressed = -1;
+
+            var now = DateTime.UtcNow;
+            bool exp = ExpRunning(now), mwOnly = !exp && (ExpPending(now) || BossesWaitForExp(now));
+
+            if (softDay != UtcDay(now)) { softDay = UtcDay(now); softTop = MostWantedFrom - 1; softMw = MostWantedFrom; }
+            bool soften = mwOnly && StageHitsKnown(now);
+            int floor = mwOnly ? ExpHealthFloor(now) : 0, lowest = mwOnly ? MostWantedFrom : 1;
+            var softened = new SortedDictionary<int, string>();
+            int softSeeks = 0;
+            DateTime claimAt;
+            var route = ExpPlan(now, out claimAt);
+            if (mwOnly && floor > 0 && HealthNow(now) >= 0 && HealthNow(now) <= floor)
+            {
+
+                ExpSay("mw", "Bosses: the Most Wanted wait - the health left is saved for the 2X EXP");
+                nextBosses = claimAt > now ? claimAt : now.AddMinutes(10);
+                return;
+            }
             if (!game.OpenTab(Tab.Bosses)) return;
             var st = ReadStage();
             if (st != null && st.Stage < 0 && st.StagesTab != null) { game.StagesTab(st); st = ReadStage(); }
+
+            if (st == null || st.Stage < 0)
+            {
+                using (var f = game.Capture()) game.CloseRulingFamily(f);
+                game.Wait(1500); game.ForgetView();
+                st = ReadStage();
+            }
             if (st == null || st.Stage < 0)
             {
                 Log("Bosses: the stages page didn't read" + (st != null && st.Said.Length > 0 ? " (\"" + Cut(st.Said, 160) + "\")" : ""));
@@ -5770,20 +9080,35 @@ namespace IdleMafiaBot
                 nextBosses = DateTime.UtcNow.AddMinutes(15);
                 return;
             }
+            int hits = 0, waits = 0, nexts = 0, stamina = -1, sinceBars = 99, stageHits = 0, stageAt = st.Stage, seeks = 0, lastBeaten = -1, idle = 0, calm = 0;
 
-            if (st.Attack != null && BossesClaimExp() && ClaimHeldExp(Tab.Bosses, "the boss fights"))
-            {
-                st = ReadStage();
-                if (st == null || st.Stage < 0) { nextBosses = DateTime.UtcNow.AddMinutes(1); return; }
-            }
-            int hits = 0, waits = 0, nexts = 0, stamina = -1, sinceBars = 99, stageHits = 0, stageAt = st.Stage, seeks = 0, lastBeaten = -1, idle = 0;
-            bool sought = !S.BossWeakestFirst, noneReady = false, rescued = false, reopened = false;
+            bool known = !exp && !mwOnly && noReadyDay == UtcDay(now);
+            bool sought = !(S.BossWeakestFirst || exp || mwOnly) || known, noneReady = known, rescued = known, reopened = false;
+            int rulingTries = 0;
+            var hitCosts = new List<int>();
             string stageBoss = st.Boss, stop = null;
             var done = new List<string>();
+            int progressAt = Environment.TickCount, readsAt = stageReads;
             for (int look = 0; look < 400 && stop == null; look++)
             {
+
+                int still = Environment.TickCount - progressAt;
+                if (still > 180000 && (stageReads - readsAt >= 40 || still > 600000))
+                {
+                    stop = "the stages list went round 3 minutes without a hit";
+                    game.Snapshot("boss stages went round", 60);
+                    break;
+                }
                 if (st == null || st.Stage < 0)
                 {
+
+                    if (rulingTries < 2)
+                    {
+                        rulingTries++;
+                        bool shut;
+                        using (var f = game.Capture()) shut = game.CloseRulingFamily(f);
+                        if (shut) { game.ForgetView(); st = ReadStage(); continue; }
+                    }
 
                     if (waits == 8 && !reopened)
                     {
@@ -5802,6 +9127,7 @@ namespace IdleMafiaBot
 
                     if (!noneReady && lastBeaten > 0 && st.Stage != lastBeaten + 1 && seeks < 4) sought = false;
                     stageAt = st.Stage; stageBoss = st.Boss; stageHits = 0;
+                    progressAt = Environment.TickCount; readsAt = stageReads;
                 }
                 if (st.Boss.Length > 0) stageBoss = st.Boss;
                 if (st.Attack == null)
@@ -5812,23 +9138,28 @@ namespace IdleMafiaBot
                     if (!sought)
                     {
                         sought = true; seeks++;
-                        if (SeekReady(ref st, lastBeaten > 0 ? lastBeaten + 1 : 1)) { waits = 0; continue; }
-                        noneReady = true;
+                        if (mwOnly ? soften && SeekSoft(ref st) : SeekReady(ref st, Math.Max(lowest, lastBeaten > 0 ? lastBeaten + 1 : 1))) { waits = 0; continue; }
+                        noneReady = true; if (!mwOnly && !exp) noReadyDay = UtcDay(DateTime.UtcNow);
                         if (st == null || st.Stage < 0) continue;
                     }
 
-                    if (!st.Cleared && !st.DefeatedToday && st.Next == null && !rescued)
+                    if (!st.Cleared && !st.DefeatedToday && st.Next == null && !rescued && !stagesWalked)
                     {
                         rescued = true; sought = true; seeks++;
-                        if (SeekReady(ref st, 1)) { waits = 0; continue; }
+                        if (SeekReady(ref st, lowest, mwOnly)) { waits = 0; continue; }
                         noneReady = true;
                         if (st == null || st.Stage < 0) continue;
                     }
 
-                    if ((st.Cleared || st.DefeatedToday) && nexts < 2)
+                    if ((st.Cleared || st.DefeatedToday) && nexts < 2 && !stagesWalked)
                     {
                         nexts++;
-                        for (int roll = 0; roll < 6 && st != null && st.Next == null && !st.ListAt.IsEmpty; roll++) { game.StagesListScroll(st, -3); game.Wait(500); st = ReadStage(); }
+                        for (int roll = 0; roll < 6 && st != null && st.Next == null && !st.ListAt.IsEmpty; roll++)
+                        {
+                            string sig = st.ListSig;
+                            game.StagesListScroll(st, -3); game.Wait(500); st = ReadStage();
+                            if (ListStill(sig, st)) break;
+                        }
                         if (st != null && st.Next != null)
                         {
                             game.StageNext(st);
@@ -5847,10 +9178,13 @@ namespace IdleMafiaBot
                         st = ReadStage();
                         continue;
                     }
-                    stop = st.Cleared || st.DefeatedToday ? "cleared" : "no attack";
+
+                    if (calm < (stagesWalked ? 1 : 4)) { calm++; game.Wait(1500); st = ReadStage(); continue; }
+
+                    stop = st.Cleared || st.DefeatedToday ? "cleared" : stageHits > 0 ? "no attack on a stage just hit" : "no attack";
                     break;
                 }
-                waits = 0;
+                waits = 0; calm = 0;
 
                 if (sinceBars >= 5 || stamina <= 1)
                 {
@@ -5866,29 +9200,92 @@ namespace IdleMafiaBot
                     if (h.Stamina < 0) { Log("Couldn't read stamina (" + game.BarLook(1) + ") - bosses wait a couple of minutes"); game.Snapshot("stamina unreadable at bosses", 60); stop = "bars"; break; }
                     stamina = h.Stamina;
                     sinceBars = 0;
+                    NoteHealth(h.Health, h.HealthMax, DateTime.UtcNow);
                     if (h.Health >= 0 && !h.HealthAtLeast(LowHealthPct)) { stop = "health"; break; }
                 }
 
                 if (st.YourHealthMax > 0 && st.YourHealth * 100 < LowHealthPct * st.YourHealthMax) { stop = "health"; break; }
                 if (stamina <= 0) { stop = "stamina"; break; }
 
+                if (mwOnly)
+                {
+                    NoteHealth(st.YourHealth, st.YourHealthMax, DateTime.UtcNow);
+                    floor = ExpHealthFloor(DateTime.UtcNow);
+                    int hp = HealthNow(DateTime.UtcNow);
+                    if (floor > 0 && hp >= 0 && hp - (S.BossHitHealth > 0 ? S.BossHitHealth : 10) < floor) { stop = "saving"; break; }
+                }
+
                 if (!sought)
                 {
                     sought = true; seeks++;
-                    if (SeekReady(ref st, lastBeaten > 0 ? lastBeaten + 1 : 1)) { waits = 0; continue; }
-                    noneReady = true;
+                    if (mwOnly ? soften && SeekSoft(ref st) : SeekReady(ref st, Math.Max(lowest, lastBeaten > 0 ? lastBeaten + 1 : 1))) { waits = 0; continue; }
+                    noneReady = true; if (!mwOnly && !exp) noReadyDay = UtcDay(DateTime.UtcNow);
                     if (st == null || st.Stage < 0 || st.Attack == null) continue;
                 }
-                int bossBefore = st.Health;
+
+                bool softHit = false;
+                if (mwOnly)
+                {
+                    string why = null;
+                    bool target = soften && SoftTarget(st.Stage);
+                    if (target && SoftenOk(ref st, out why)) softHit = true;
+                    else
+                    {
+                        if (st == null || st.Stage < 0) continue;
+                        if (target)
+                        {
+
+                            if (stageHits == 0 && why != null && why != "it's low already" && saidOnce.Add("soften " + softDay + " " + st.Stage))
+                            {
+                                Log("Bosses: stage " + st.Stage + " not brought low before the 2X EXP - " + why);
+
+                                if (why.Contains("didn't read")) SnapshotOnce("boss stage health unread");
+                            }
+                            SoftPassed(st.Stage);
+                        }
+                        if (soften && softSeeks++ < 60 && SeekSoft(ref st)) { waits = 0; continue; }
+                        stop = "no most wanted";
+                        break;
+                    }
+                }
+                int bossBefore = st.Health, youBefore = st.YourHealth;
+                HealthSpent();
                 game.StageAttack(st);
+                progressAt = Environment.TickCount; readsAt = stageReads;
                 hits++; stageHits++; stamina--; sinceBars++;
                 Count.BossHits++;
 
                 game.Wait(1100);
                 st = ReadStage();
+                if (st != null) NoteHealth(st.YourHealth, st.YourHealthMax, DateTime.UtcNow);
+
+                if (st != null && youBefore > 0 && st.YourHealth >= 0 && st.YourHealth < youBefore) hitCosts.Add(youBefore - st.YourHealth);
+
+                if (st != null && st.Stage == stageAt && bossBefore > 0)
+                {
+                    bool beaten = st.DefeatedToday || st.Health == 0;
+
+                    int d = beaten ? (softHit ? Math.Max(bossBefore, st.Damage) : -1) : st.Health >= 0 && st.Health < bossBefore ? Math.Max(bossBefore - st.Health, st.Damage) : -1;
+                    if (d > 0) NoteStageHit(stageAt, d, DateTime.UtcNow, softHit && beaten);
+                    if (softHit && !beaten) softened[stageAt] = "stage " + stageAt + " at " + (st.Health >= 0 ? st.Health.ToString("N0", CultureInfo.InvariantCulture) : "?")
+                                                               + (st.HealthMax > 0 ? " / " + st.HealthMax.ToString("N0", CultureInfo.InvariantCulture) : "");
+                    if (softHit && beaten)
+                    {
+                        Log("Bosses: stage " + stageAt + " was beaten by a hit meant to bring it low (" + bossBefore.ToString("N0", CultureInfo.InvariantCulture)
+                            + " health left, the biggest hit lately said less) - its hits count bigger from now on");
+                        game.Snapshot("boss beaten before the 2X", 60);
+                    }
+                }
 
                 if (st != null && st.Stage == stageAt && bossBefore >= 0 && st.Health == bossBefore && !st.DefeatedToday) idle++;
                 else idle = 0;
+
+                if (idle >= 1)
+                {
+                    bool hospital;
+                    using (var f = game.Capture()) hospital = Game.TopRightYouHospitalized(f);
+                    if (hospital) { stop = "health"; break; }
+                }
                 if (idle >= 6) { stop = "hits change nothing (in the hospital?)"; game.Snapshot("boss hits change nothing", 60); break; }
                 if (st != null && st.Stage == stageAt && (st.DefeatedToday || st.Health == 0))
                 {
@@ -5900,38 +9297,78 @@ namespace IdleMafiaBot
                     stageHits = 0;
                 }
             }
+            if (softened.Count > 0) Log("Bosses: brought low for the 2X EXP (not beaten): " + string.Join(", ", softened.Values));
             if (done.Count > 0) Log("Bosses: beat " + string.Join(", ", done) + (st != null && st.Tokens >= 0 ? " - " + st.Tokens.ToString("N0", CultureInfo.InvariantCulture) + " boss tokens" : ""));
             int reset = st != null && st.ResetSeconds >= 0 ? st.ResetSeconds : SecondsToUtcMidnight();
             string where = st != null && st.Stage > 0 ? "stage " + st.Stage + (st.Boss.Length > 0 ? " (" + st.Boss + ")" : "") : "the next stage";
+            if (hitCosts.Count >= 3)
+            {
+
+                int cost = hitCosts.OrderBy(x => x).ElementAt(hitCosts.Count / 2);
+                if (cost != S.BossHitHealth) { S.BossHitHealth = cost; SaveSettings(); }
+            }
+            if (mwOnly)
+            {
+
+                if (stop == "cleared" || stop == "no attack") stop = "no most wanted";
+                if (route == ExpRoute.Bosses && DateTime.UtcNow >= claimAt && stop != null && stop != "bars" && !S.ExpMostWantedDone)
+                {
+                    S.ExpMostWantedDone = true;
+                    SaveSettings();
+                    Log("Bosses: the Most Wanted had their round - the 2X EXP next, once health is almost full");
+                }
+                if (stop == "saving" || stop == "no most wanted")
+                {
+                    ExpSay("mw", stop == "saving" ? "Bosses: the Most Wanted stop - the health left is saved for the 2X EXP"
+                                                  : "Bosses: nothing left to bring low safely - every boss waits for the 2X EXP");
+
+                    nextBosses = claimAt > DateTime.UtcNow && claimAt < DateTime.UtcNow.AddHours(1) ? claimAt : DateTime.UtcNow.AddHours(1);
+
+                    var giveUp = ExpGiveUpAt(DateTime.UtcNow);
+                    if (!ExpPending(DateTime.UtcNow) && giveUp > DateTime.UtcNow && giveUp < nextBosses) nextBosses = giveUp.AddMinutes(1);
+                    NoteBossRound(1, int.MaxValue);
+                    return;
+                }
+            }
             switch (stop)
             {
                 case "cleared":
 
                     SayOnce("bosses cleared " + DateTime.UtcNow.ToString("yyyyMMdd"), "Bosses: every stage you can reach is beaten today (highest " + (st != null ? st.Highest : -1)
                             + ") - back after the game's reset at 00:00 UTC");
-                    nextBosses = DateTime.UtcNow.AddSeconds(reset + 60);
 
-                    S.BossesDoneUntil = nextBosses.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
-                    SaveSettings();
+                    BossesDone(DateTime.UtcNow.AddSeconds(reset + 60));
                     break;
                 case "no attack":
+
+                    if (st != null && st.Stage > 0 && st.NeedLevel < 0 && (readyPressed == st.Stage || st.Readies.Any(r => r.Key == st.Stage)))
+                    {
+                        Log("Bosses: stage " + st.Stage + " is READY in the list but its ATTACK didn't read - the bot looks again in 5 minutes"
+                            + (st.Said.Length > 0 ? " (\"" + Cut(st.Said, 300) + "\")" : ""));
+                        game.Snapshot("boss attack not read", 60);
+                        nextBosses = DateTime.UtcNow.AddMinutes(5);
+                        stop = "attack unread";
+                        break;
+                    }
 
                     if (saidOnce.Add("bosses noattack " + DateTime.UtcNow.ToString("yyyyMMdd") + " " + (st != null ? st.Stage : -1)))
                     {
                         Log("Bosses: " + where + " shows no ATTACK" + (st != null && st.NeedLevel > 0 ? " - it needs level " + st.NeedLevel : " (a higher level needed?)")
                             + (st != null ? " - highest stage " + st.Highest + ", " + (st.Next != null ? "the list's NEXT pressed " + nexts + "x" : "no NEXT in the list's sight") : "")
-                            + " - the bot looks again after a level-up or the game's reset" + (st != null && st.Said.Length > 0 ? " (\"" + Cut(st.Said, 160) + "\")" : ""));
+                            + (level >= 180 ? " - the bot looks again in 15 minutes" : " - the bot looks again after a level-up or the game's reset") + (st != null && st.Said.Length > 0 ? " (\"" + Cut(st.Said, 160) + "\")" : ""));
                         SnapshotOnce("boss stage locked after the reset");
                     }
 
-                    nextBosses = DateTime.UtcNow.AddSeconds(reset + 60);
-                    S.BossesDoneUntil = nextBosses.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
-                    SaveSettings();
+                    if (level >= 180) { nextBosses = DateTime.UtcNow.AddMinutes(15); break; }
+                    BossesDone(DateTime.UtcNow.AddSeconds(reset + 60));
                     break;
                 case "stamina":
                 case "health":
+
+                    if (stop == "stamina" && exp && ClaimRefillForBosses()) { nextBosses = DateTime.UtcNow; break; }
                     if (hits == 0) Log("Bosses: " + where + " waits - " + (stop == "stamina" ? "no stamina left" : "health is low"));
-                    nextBosses = DateTime.UtcNow.AddMinutes(10);
+
+                    nextBosses = DateTime.UtcNow.AddMinutes(exp ? 2 : 10);
                     break;
                 case "bars": nextBosses = DateTime.UtcNow.AddMinutes(2); break;
                 case null: nextBosses = DateTime.UtcNow.AddMinutes(1); break;
@@ -5952,8 +9389,150 @@ namespace IdleMafiaBot
             NoteBossRound(up ? 1 : 0, up ? int.MaxValue : reset);
         }
 
+        string softDay = "", noReadyDay = "";
+        int softTop = MostWantedFrom - 1;
+        int softMw = MostWantedFrom;
+        const int SoftTimes = 3, SoftHitsNeeded = 3;
+        static readonly TimeSpan StageHitsKeep = TimeSpan.FromDays(3);
+
+        bool SoftTarget(int stage) { return stage > 0 && (stage < MostWantedFrom ? stage <= softTop : stage >= softMw); }
+
+        void SoftPassed(int stage)
+        {
+            if (stage <= 0) return;
+            if (stage < MostWantedFrom) softTop = Math.Min(softTop, stage - 1);
+            else softMw = Math.Max(softMw, stage + 1);
+        }
+
+        Dictionary<int, Tuple<int, DateTime, int>> StageHitsRead()
+        {
+            var d = new Dictionary<int, Tuple<int, DateTime, int>>();
+            foreach (var part in (S.StageHits ?? "").Split(';'))
+            {
+                var p = part.Split(':');
+                int stage, dmg, n;
+                DateTime at;
+                if (p.Length == 4 && int.TryParse(p[0], out stage) && int.TryParse(p[1], out dmg) && dmg > 0 && int.TryParse(p[3], out n) && n > 0
+                    && DateTime.TryParseExact(p[2], "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out at))
+                    d[stage] = Tuple.Create(dmg, at, n);
+            }
+            return d;
+        }
+
+        void NoteStageHit(int stage, int dmg, DateTime now, bool trusted = false)
+        {
+            if (stage <= 0 || dmg <= 0) return;
+            var d = StageHitsRead();
+            Tuple<int, DateTime, int> was;
+            bool fresh = d.TryGetValue(stage, out was) && now - was.Item2 < StageHitsKeep;
+            int big = fresh ? Math.Max(was.Item1, dmg) : dmg, n = (fresh ? was.Item3 : 0) + 1;
+            if (trusted) n = Math.Max(n, SoftHitsNeeded);
+            d[stage] = Tuple.Create(big, now.Date, Math.Min(n, 999));
+            S.StageHits = string.Join(";", d.OrderBy(kv => kv.Key).Select(kv => kv.Key + ":" + kv.Value.Item1 + ":"
+                + kv.Value.Item2.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ":" + kv.Value.Item3));
+            SaveSettings();
+        }
+
+        int StageHitOf(int stage, DateTime now)
+        {
+            Tuple<int, DateTime, int> was;
+            return StageHitsRead().TryGetValue(stage, out was) && now - was.Item2 < StageHitsKeep && was.Item3 >= SoftHitsNeeded ? was.Item1 : -1;
+        }
+
+        bool StageHitsKnown(DateTime now) { return StageHitsRead().Any(kv => now - kv.Value.Item2 < StageHitsKeep && kv.Value.Item3 >= SoftHitsNeeded); }
+
+        bool SoftenOk(ref BossStage st, out string why)
+        {
+            why = null;
+            if (st.Attack == null || st.DefeatedToday || st.Cleared) return false;
+            int big = StageHitOf(st.Stage, DateTime.UtcNow);
+            if (big <= 0) { why = "fewer than " + SoftHitsNeeded + " hits on it written down lately"; return false; }
+            if (st.Health <= 0 || st.HealthMax <= 0 || st.Health > st.HealthMax)
+            {
+
+                game.Wait(500);
+                var later = ReadStage();
+                if (later != null && later.Stage == st.Stage && later.Attack != null && later.Health > 0 && later.HealthMax > 0 && later.Health <= later.HealthMax) st = later;
+                else { why = "its health didn't read"; return false; }
+            }
+            if (st.Health <= (long)SoftTimes * big) { why = "it's low already"; return false; }
+            game.Wait(300);
+            var again = ReadStage();
+            if (again == null || again.Stage != st.Stage || again.Health != st.Health || again.Attack == null)
+            {
+                if (again != null && again.Stage > 0) st = again;
+                why = "its health read differently twice";
+                return false;
+            }
+            st = again;
+            return true;
+        }
+
+        bool SeekSoft(ref BossStage st)
+        {
+            if (st == null || st.Stage < 0) return false;
+
+            if (softTop >= 1)
+            {
+                if (SeekReadyDown(ref st, softTop)) { if (st != null && st.Stage > 0 && st.Stage < MostWantedFrom) softTop = Math.Min(softTop, st.Stage); return true; }
+                if (st == null || st.Stage < 0) return false;
+                softTop = 0;
+            }
+            if (SeekReadyFrom(ref st, softMw)) return true;
+            if (st == null || st.Stage < 0 || st.Next == null || st.NextStage < softMw) return false;
+            game.StageNext(st);
+            var now = ReadStage();
+            if (now != null && now.Stage > 0) st = now;
+            return true;
+        }
+
+        bool SeekReadyDown(ref BossStage st, int top)
+        {
+            if (st == null || st.ListAt.IsEmpty) return false;
+            for (int roll = 0; roll < 30 && st.ListLast > 0 && st.ListLast < top; roll++)
+            {
+                int was = st.ListLast;
+                string wasSig = st.ListSig;
+                game.StagesListScroll(st, -3);
+                game.Wait(400);
+                var now = ReadStage();
+                if (now == null || now.Stage < 0 || now.ListAt.IsEmpty) return false;
+                st = now;
+                if (st.ListLast == was || ListStill(wasSig, st)) break;
+            }
+            for (int roll = 0; roll < 30; roll++)
+            {
+                var r = st.Readies.Where(kv => kv.Key > 0 && kv.Key <= top).OrderByDescending(kv => kv.Key).FirstOrDefault();
+                if (r.Value != null)
+                {
+                    game.StageReady(r.Value);
+                    readyPressed = r.Key;
+                    var now = ReadStage();
+                    if (now != null && now.Stage > 0) st = now;
+                    if (st.Stage != r.Key && saidOnce.Add("bosses ready " + r.Key))
+                        Log("Bosses: READY pressed on stage " + r.Key + " but the page shows stage " + st.Stage);
+                    return true;
+                }
+                if (st.ListFirst == 1) return false;
+                int first = st.ListFirst;
+                string firstSig = st.ListSig;
+                game.StagesListScroll(st, 3);
+                game.Wait(400);
+                var then = ReadStage();
+                if (then == null || then.Stage < 0 || then.ListAt.IsEmpty) return false;
+                st = then;
+                if ((first > 0 && st.ListFirst == first) || ListStill(firstSig, st)) return false;
+            }
+            return false;
+        }
+
+        static bool ListStill(string before, BossStage now) { return now != null && !string.IsNullOrEmpty(before) && before == now.ListSig; }
+
+        int stageReads;
+
         BossStage ReadStage()
         {
+            stageReads++;
             BossStage st = null;
             for (int look = 0; look < 3; look++)
             {
@@ -5964,18 +9543,20 @@ namespace IdleMafiaBot
             return st;
         }
 
-        bool SeekReady(ref BossStage st, int from)
+        bool SeekReady(ref BossStage st, int from, bool strict = false)
         {
             if (st == null || st.ListAt.IsEmpty) return false;
+            if (strict) return SeekReadyFrom(ref st, from);
             for (int roll = 0; roll < 30 && !(st.ListFirst > 0 && st.ListFirst <= from); roll++)
             {
                 int was = st.ListFirst;
+                string wasSig = st.ListSig;
                 game.StagesListScroll(st, 10);
                 game.Wait(400);
                 var now = ReadStage();
                 if (now == null || now.Stage < 0 || now.ListAt.IsEmpty) break;
                 st = now;
-                if (was > 0 && st.ListFirst == was) break;
+                if ((was > 0 && st.ListFirst == was) || ListStill(wasSig, st)) break;
             }
             for (int roll = 0; roll < 60; roll++)
             {
@@ -5983,22 +9564,76 @@ namespace IdleMafiaBot
                 {
                     int at = st.ReadyStage, was = st.Stage;
                     game.StageReady(st);
+                    readyPressed = at;
                     var now = ReadStage();
                     if (now != null && now.Stage > 0) st = now;
 
                     SnapshotOnce("boss stage READY pressed");
                     if (at > 0 && st.Stage != at && saidOnce.Add("bosses ready " + at))
                         Log("Bosses: READY pressed on stage " + at + " but the page shows stage " + st.Stage + (was == st.Stage ? " still" : ""));
+
+                    if (at < 0 && st.Stage == was && st.Stage > 0)
+                    {
+
+                        if (st.Attack != null && st.Stage >= from) return false;
+                        if (saidOnce.Add("bosses ready still " + UtcDay(DateTime.UtcNow))) Log("Bosses: READY pressed in the list but the page still shows stage " + st.Stage);
+                        SnapshotOnce("boss READY did nothing");
+                        return false;
+                    }
                     return true;
                 }
+
+                if (st.LockedLevel > 0 && st.Readies.All(r => r.Key > 0 && r.Key < from)) { stagesLocked = st.LockedLevel; stagesWalked = st.Next == null; return false; }
                 if (st.Next != null || st.ListAt.IsEmpty) return false;
                 int last = st.ListLast;
+                string lastSig = st.ListSig;
                 game.StagesListScroll(st, -3);
                 game.Wait(400);
                 var then = ReadStage();
                 if (then == null || then.Stage < 0) return false;
                 st = then;
-                if (last > 0 && st.ListLast == last && st.Ready == null) return false;
+                if (last > 0 && st.ListLast == last && st.Ready == null) { stagesWalked = st.Next == null; return false; }
+
+                if (ListStill(lastSig, st)) { stagesWalked = st.Next == null; return false; }
+            }
+            return false;
+        }
+
+        bool SeekReadyFrom(ref BossStage st, int from)
+        {
+            for (int roll = 0; roll < 30 && !(st.ListFirst > 0 && st.ListFirst <= from); roll++)
+            {
+                int was = st.ListFirst;
+                string wasSig = st.ListSig;
+                game.StagesListScroll(st, 10);
+                game.Wait(400);
+                var now = ReadStage();
+                if (now == null || now.Stage < 0 || now.ListAt.IsEmpty) break;
+                st = now;
+                if ((was > 0 && st.ListFirst == was) || ListStill(wasSig, st)) break;
+            }
+            for (int roll = 0; roll < 60; roll++)
+            {
+                var r = st.Readies.FirstOrDefault(kv => kv.Key >= from);
+                if (r.Value != null)
+                {
+                    game.StageReady(r.Value);
+                    readyPressed = r.Key;
+                    var now = ReadStage();
+                    if (now != null && now.Stage > 0) st = now;
+                    if (st.Stage != r.Key && saidOnce.Add("bosses ready " + r.Key))
+                        Log("Bosses: READY pressed on stage " + r.Key + " but the page shows stage " + st.Stage);
+                    return true;
+                }
+                if (st.Next != null || st.ListAt.IsEmpty) return false;
+                int last = st.ListLast;
+                string lastSig = st.ListSig;
+                game.StagesListScroll(st, -3);
+                game.Wait(400);
+                var then = ReadStage();
+                if (then == null || then.Stage < 0) return false;
+                st = then;
+                if ((last > 0 && st.ListLast == last) || ListStill(lastSig, st)) return false;
             }
             return false;
         }
@@ -6006,6 +9641,41 @@ namespace IdleMafiaBot
         static int SecondsToUtcMidnight() { var now = DateTime.UtcNow; return (int)(now.Date.AddDays(1) - now).TotalSeconds; }
 
         static string Cut(string s, int n) { return s.Length <= n ? s : s.Substring(0, n) + "..."; }
+
+        DateTime barsUnreadSince = DateTime.MinValue, nextBarsClear = DateTime.MinValue;
+        int barsClearFails;
+
+        void NoteBarsUnread(Header h, DateTime now)
+        {
+            if (h == null || (h.Stamina >= 0 && h.Health >= 0)) barsUnreadSince = DateTime.MinValue;
+            else if (barsUnreadSince == DateTime.MinValue) barsUnreadSince = now;
+        }
+
+        bool BarsClearDue(Header h, DateTime now)
+        {
+            if (h == null || barsUnreadSince == DateTime.MinValue || now - barsUnreadSince < TimeSpan.FromMinutes(1) || now < nextBarsClear) return false;
+            return h.Stamina < 0 || h.Health < 0;
+        }
+
+        void ClearBars()
+        {
+            var now = DateTime.UtcNow;
+            var h = ReadBarsSettled(5000, x => x.Stamina >= 0 && x.Health >= 0);
+            NoteHealth(h.Health, h.HealthMax, DateTime.UtcNow);
+            var hr = HeaderRead;
+            if (hr != null) hr(h);
+            if (h.Stamina >= 0 && h.Health >= 0) { barsUnreadSince = DateTime.MinValue; barsClearFails = 0; nextBarsClear = now.AddMinutes(2); return; }
+
+            bool loading;
+            using (var f = game.Capture()) loading = Game.GameLoading(f);
+            if (loading) { nextBarsClear = now.AddMinutes(2); return; }
+            barsClearFails++;
+            nextBarsClear = now.AddMinutes(barsClearFails >= 3 ? 30 : 2);
+            Log("Bars: " + (h.Stamina < 0 ? "stamina (" + game.BarLook(1) + ")" : "") + (h.Stamina < 0 && h.Health < 0 ? " and " : "")
+                + (h.Health < 0 ? "health (" + game.BarLook(2) + ")" : "") + " still unread after closing what lay over them - again in " + (barsClearFails >= 3 ? "30" : "2") + " minutes");
+            game.Snapshot("bars unread", 60);
+            Neutral();
+        }
 
         Header ReadBarsSettled(int maxMs) { return ReadBarsSettled(maxMs, h => h.Stamina >= 0); }
 
@@ -6030,6 +9700,8 @@ namespace IdleMafiaBot
         const int LowHealthPct = 10;
 
         Rejoiner rejoiner = new Rejoiner();
+        int[] barsSeen;
+        DateTime barsSameSince = DateTime.MinValue;
         int dialogLookAt = Environment.TickCount - 60000;
         bool dialogUp;
         bool disconnectHint;
@@ -6040,7 +9712,7 @@ namespace IdleMafiaBot
         IntPtr focusBack;
         DateTime gameInput;
 
-        DateTime GameInput { get { return game.Win.LastInput > gameInput ? game.Win.LastInput : gameInput; } }
+        DateTime GameInput { get { return game != null && game.Win.LastInput > gameInput ? game.Win.LastInput : gameInput; } }
 
         internal static int LookEvery(bool hint, bool tryUnderWay, bool suspect, bool upLastTime, bool rejoining)
         {
@@ -6057,18 +9729,21 @@ namespace IdleMafiaBot
 
             if (dialog == null && !rejoiner.Active) eventWindow = !Game.EventPopupX(f).IsEmpty;
 
-            if (dialog == null && !rejoiner.Active && suspect) notifyWindow = Game.NotifyPromptCancel(f) != null;
+            if (dialog == null && !rejoiner.Active) inviteWindow = !Game.InviteIgnore(f).IsEmpty;
+
+            if (dialog == null && !rejoiner.Active) notifyWindow = Game.NotifyPromptCancel(f) != null;
             return true;
         }
 
         bool eventWindow;
         bool notifyWindow;
+        bool inviteWindow;
 
         string defendName, defendCity;
         int defendNo;
         bool defendStationed;
         DateTime defendHit = DateTime.MinValue, defendNext = DateTime.MinValue;
-        static readonly TimeSpan DefendAgain = TimeSpan.FromMinutes(3), DefendOver = TimeSpan.FromMinutes(30);
+        static readonly TimeSpan DefendAgain = TimeSpan.FromMinutes(3), DefendOver = TimeSpan.FromMinutes(2);
 
         DateTime nextRulingLook = DateTime.MinValue;
 
@@ -6076,13 +9751,20 @@ namespace IdleMafiaBot
         {
             bool lost;
             System.Drawing.Point x;
-            string read, by;
-            using (var f = game.Capture()) read = game.TerritoryToastDistrict(f, out lost, out x, out by);
-            if (read != null)
-            {
-                if (S.DefendTerritory) NoteAttack(read, lost);
+            string read, by, text;
 
-                if (S.DefendTerritory && defendName != null && DateTime.UtcNow >= defendNext) Defend(true);
+            for (int toast = 0; toast < 4; toast++)
+            {
+                using (var f = game.Capture()) read = game.TerritoryToastDistrict(f, out lost, out x, out by, out text);
+                if (read == null) break;
+
+                string spared = S.DefendTerritory ? DefendSpared(S.NeverDefend, by, text) : null;
+                if (spared != null)
+                    SayOnce("never defend " + Parse.Key(read) + DateTime.UtcNow.ToString("yyyyMMddHH"), "Territory: " + read + " is attacked by "
+                            + (by.Length > 0 ? by : spared) + " - not defended, \"" + spared + "\" is on your never-defend list");
+                bool ours = S.DefendTerritory && !Lowering && spared == null && NoteAttack(read, lost);
+
+                if (ours && DateTime.UtcNow >= defendNext && DateTime.UtcNow >= takedownHold && StationAllowed()) Defend(true);
                 using (var f = game.Capture()) game.CloseTerritoryToast(f);
             }
 
@@ -6093,13 +9775,54 @@ namespace IdleMafiaBot
             }
             Shipment();
             var now = DateTime.UtcNow;
-            if (!S.DefendTerritory || defendName == null) return;
-            if (now - defendHit >= DefendOver) EndDefence("nothing for 30 minutes");
 
-            else if (now >= defendNext && defendByList) Defend();
+            if (defendName == null || Lowering) return;
+            if (now - defendHit >= DefendOver) EndDefence("no attack notification for 2 minutes");
+
+            else if (S.DefendTerritory && now >= defendNext && now >= takedownHold && defendByList && StationAllowed()) Defend();
+        }
+
+        void SaveDefence()
+        {
+            S.Defence = defendName == null ? "" : string.Join("|", defendName, defendCity, defendNo.ToString(CultureInfo.InvariantCulture),
+                defendStationed ? "1" : "0", defendHit.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture));
+            SaveSettings();
+        }
+
+        void LoadDefence()
+        {
+            defendName = null; defendStationed = false; defendByList = false; defendNext = DateTime.MinValue;
+            var p = (S.Defence ?? "").Split('|');
+            int no;
+            DateTime hit;
+            if (p.Length != 5 || p[0].Length == 0 || !int.TryParse(p[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out no)
+                || !DateTime.TryParse(p[4], CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out hit)) return;
+            defendName = p[0]; defendCity = p[1]; defendNo = no; defendStationed = p[3] == "1"; defendHit = hit;
+            if (defendStationed) Log("Territory: henchmen are still stationed at " + defendName + " from before - recalled 2 minutes after its last attack");
         }
 
         bool defendByList;
+
+        internal static string DefendSpared(string list, string by, string text)
+        {
+            Func<string, string> key = s => Parse.Key(s).Replace("2", "II").Replace("3", "III");
+            string b = key(by), t = key(text);
+            foreach (var e in NeverAttackEntries(list))
+            {
+                string k = key(e);
+                if (k.Length < 3) continue;
+                if (b == k || (k.Length >= 6 && View.Distance(b, k) <= 1)) return e;
+                if (b.Length > 0) continue;
+
+                for (int i = 0; i + k.Length <= t.Length; i++)
+                {
+                    if (i + k.Length < t.Length && t[i + k.Length] == 'I') continue;
+                    string part = t.Substring(i, k.Length);
+                    if (part == k || (k.Length >= 6 && View.Distance(part, k) <= 1)) return e;
+                }
+            }
+            return null;
+        }
 
         readonly Dictionary<string, DateTime> shipmentsSaid = new Dictionary<string, DateTime>();
 
@@ -6107,34 +9830,49 @@ namespace IdleMafiaBot
         {
             string text;
             System.Drawing.Point x;
-            using (var f = game.Capture()) text = game.ShipmentToast(f, out x);
-            if (text == null) return;
-            var now = DateTime.UtcNow;
-            string key = Parse.Key(text);
-            foreach (var old in shipmentsSaid.Where(kv => now - kv.Value > TimeSpan.FromMinutes(30)).Select(kv => kv.Key).ToList()) shipmentsSaid.Remove(old);
-            if (!shipmentsSaid.ContainsKey(key))
+            System.Drawing.Rectangle box;
+            using (var f = game.Capture())
             {
-                shipmentsSaid[key] = now;
-                Log("Territory: a shipment notification: \"" + Cut(text, 200) + "\"");
-                SnapshotOnce("territory shipment notification");
+                text = game.ShipmentToast(f, out x, out box);
+                if (text == null) return;
+                var now = DateTime.UtcNow;
+                string key = Parse.Key(text);
+                foreach (var old in shipmentsSaid.Where(kv => now - kv.Value > TimeSpan.FromMinutes(30)).Select(kv => kv.Key).ToList()) shipmentsSaid.Remove(old);
+                if (!shipmentsSaid.ContainsKey(key))
+                {
+                    shipmentsSaid[key] = now;
+                    Log("Territory: a shipment notification: \"" + Cut(text, 200) + "\"");
+                    SnapshotOnce("territory shipment notification");
+                }
+
+                var b0 = box;
+                var f0 = f;
+                ShipmentPing(text, b0.IsEmpty ? null : (Func<byte[]>)(() => { using (var b = Game.Crop(f0, b0)) return Discord.Jpg(b); }));
             }
             game.CloseShipmentToast(x);
         }
 
-        void NoteAttack(string read, bool lost)
+        bool NoteAttack(string read, bool lost)
         {
             string city, name;
             int no;
             if (!Game.MatchDistrict(read, out city, out no, out name))
             {
+                if (string.IsNullOrWhiteSpace(read)) return false;
                 SayOnce("district unknown " + Parse.Key(read), "Territory: \"" + read + "\" is attacked, but it isn't one of the game's districts as the bot knows them - not defended");
-                return;
+                return false;
             }
-            if (defendName != null && defendName != name) EndDefence("another district is attacked");
+            if (defendName != null && defendName != name)
+            {
+                SayOnce("defending elsewhere " + name, "Territory: " + name + " is attacked too - the crew stays at " + defendName + " while that attack lasts");
+                return false;
+            }
             bool fresh = defendName == null;
             defendName = name; defendCity = city; defendNo = no; defendHit = DateTime.UtcNow;
             if (fresh) { defendNext = DateTime.MinValue; Log("Territory: " + name + " (" + city + ") is attacked - defending it"); }
             else if (lost) defendNext = DateTime.MinValue;
+            SaveDefence();
+            return true;
         }
 
         void Defend(bool toast = false)
@@ -6168,7 +9906,9 @@ namespace IdleMafiaBot
             DistrictWindow w;
             using (var f = game.Capture()) w = game.ReadDistrictWindow(f);
             string ours = last != null ? last.Family : null;
-            if (w != null && !string.IsNullOrEmpty(ours) && !Game.HeldByUs(w.HeldBy, ours))
+
+            bool canStation = w != null && (w.StationCrew != null || w.StationAll != null);
+            if (w != null && !canStation && !string.IsNullOrEmpty(ours) && !Game.HeldByUs(w.HeldBy, ours))
             {
                 game.CloseDistrict(w);
                 Log("Territory: " + defendName + " is held by " + w.HeldBy + " now - the defence ends");
@@ -6176,19 +9916,215 @@ namespace IdleMafiaBot
                 return;
             }
             int n = game.StationAllHere();
+
+            if (n <= 0 && game.BotCheckUp()) { StationCheck(); return; }
             if (n == -2) SnapshotOnce("territory station crew none free");
-            game.CloseDistrict();
-            if (n > 0) { defendStationed = true; Log("Territory: stationed " + n + " henchmen at " + defendName); }
-            else if (n == -2) SayOnce("station crew none free", "Territory: STATION CREW showed no free henchmen at " + defendName + " - none stationed (all away or busy)");
+
             else if (n < 0) game.Snapshot("territory station all not read", 60);
+            game.CloseDistrict();
+            if (n > 0) { defendStationed = true; SaveDefence(); Log("Territory: stationed " + n + " henchmen at " + defendName); }
+            else if (n == -2) SayOnce("station crew none free", "Territory: STATION CREW showed no free henchmen at " + defendName + " - none stationed (all away or busy)");
         }
+
+        void StationCheck()
+        {
+            SnapshotOnce("territory bot check");
+            Log("Territory: the game asks a bot check after stationing at " + defendName + " - do it " + CheckWhere + ": the bot leaves the game alone up to " + CheckWaitMinutes + " minutes for it");
+            Discord.Problem("station check", "⚠️ Bot check", "Do it in the game within " + CheckWaitMinutes + " minutes.", Shot, false, 30, mention: true);
+            var until = DateTime.UtcNow.AddMinutes(CheckWaitMinutes);
+            while (!stop && DateTime.UtcNow < until)
+            {
+                Sleep(15000);
+                if (stop) return;
+                bool up = true;
+                try { up = game.BotCheckUp(); } catch (Exception) { }
+                if (!up) { Log("Territory: the bot check is done - thanks"); return; }
+            }
+            if (stop) return;
+            game.NoteFailure("the game's bot check after stationing wasn't done");
+            defendNext = DateTime.UtcNow.AddMinutes(30);
+            CheckClosed("station|" + defendName + "|" + defendCity + "|" + defendNo.ToString(CultureInfo.InvariantCulture), "stationing at " + defendName);
+        }
+
+        DateTime stationHold = DateTime.MinValue;
+
+        bool StationAllowed()
+        {
+            if (DateTime.UtcNow < stationHold) return false;
+            if (!(S.BotCheckFor ?? "").StartsWith("station", StringComparison.Ordinal)) return true;
+            SayOnce("station waits for check " + S.BotCheckFor, "Territory: no crew stationed until you've done the game's bot check - " + DoItHow);
+            return false;
+        }
+
+        DateTime checkSaidAt = DateTime.MinValue;
+        volatile bool closeCheckDue;
+
+        void BotCheckOver()
+        {
+            if (checkAsk != null || checkAsked) return;
+            closeCheckDue = true;
+        }
+
+        volatile Action<bool, string> checkAsk;
+        bool checkAsked;
+
+        static string DoItHow
+        {
+            get
+            {
+                return License.Pro ? "press Do the bot check in the phone remote (afkmacro.com/phone, More) when you have a minute"
+                                   : "use Do the bot check in the phone remote, which comes with Pro (anything marked Pro in the macro opens it)";
+            }
+        }
+
+        public string CheckWaiting
+        {
+            get
+            {
+                string w = S.BotCheckFor ?? "";
+                return w.StartsWith("station", StringComparison.Ordinal) ? "stationing" : w.StartsWith("market", StringComparison.Ordinal) ? "Black Market listing" : "";
+            }
+        }
+
+        public void AskCheck(Action<bool, string> reply)
+        {
+            if (CheckWaiting.Length == 0) { reply(true, "No bot check is waiting."); return; }
+            if (!Running) { reply(false, "Start the macro first, then press it again."); return; }
+            var old = checkAsk;
+            checkAsk = reply;
+            if (old != null) old(false, "Pressed again.");
+        }
+
+        void CheckClosed(string what, string about)
+        {
+            bool gone = false;
+            try { gone = game.CloseBotCheck(); } catch (UserBusyException) { throw; } catch (Exception) { }
+            if (!gone) { closeCheckDue = true; Log("The game's bot check: its X didn't close it - tried again at the next round"); }
+            if (what.Length > 0) S.BotCheckFor = what;
+            else if ((S.BotCheckFor ?? "").Length == 0) S.BotCheckFor = defendName != null ? "station|" + defendName + "|" + defendCity + "|" + defendNo.ToString(CultureInfo.InvariantCulture) : "station";
+            SaveSettings();
+            Log("The game's bot check (" + about + ") wasn't done, so the bot closed it - " + CheckWaiting + " is off until you do one: " + DoItHow + ". Everything else plays on");
+            var now = DateTime.UtcNow;
+            if (now < checkSaidAt.AddMinutes(30)) return;
+            checkSaidAt = now;
+            string off = CheckWaiting.Length > 0 ? char.ToUpperInvariant(CheckWaiting[0]) + CheckWaiting.Substring(1) : "Stationing";
+            Discord.Problem("station check", "⚠️ Bot check closed",
+                off + " is off until you do it. " + (License.Pro ? "Phone remote, More, Do the bot check." : "Doing it from your phone comes with Pro."),
+                null, false, 30, mention: true);
+        }
+
+        void DoBotCheck()
+        {
+            var reply = checkAsk;
+            checkAsk = null;
+            if (reply == null)
+            {
+                closeCheckDue = false;
+                if (game.BotCheckUp()) CheckClosed("", "it lay over the game");
+                return;
+            }
+            Action<bool, string> say = (ok, text) => { try { reply(ok, text); } catch (Exception) { } };
+            string[] p = (S.BotCheckFor ?? "").Split('|');
+            if (p[0].Length == 0) { say(true, "No bot check is waiting."); return; }
+
+            bool up = game.BotCheckUp();
+            if (!up && p[0] == "station") up = BringStationCheck(p, say);
+            else if (!up && p[0] == "market") up = BringMarketCheck(say);
+            if (!up) return;
+            Log("The game's bot check is up again for you - the bot presses nothing until it's gone (5 minutes at most)");
+            say(true, "The bot check is up. Tap the words in Control the game.");
+            checkAsked = true;
+            try
+            {
+                var until = DateTime.UtcNow.AddMinutes(5);
+                bool still = true;
+                while (!stop && DateTime.UtcNow < until)
+                {
+                    RemoteTap.Hold();
+                    Sleep(2000);
+                    try { still = game.BotCheckUp(); } catch (Exception) { }
+                    if (!still) break;
+                }
+                if (still)
+                {
+                    if (stop) return;
+                    CheckClosed(S.BotCheckFor, "you didn't finish it in 5 minutes");
+                    return;
+                }
+            }
+            finally { checkAsked = false; RemoteTap.Release(); }
+            if (p[0] == "station") game.CloseDistrict();
+
+            string was = CheckWaiting;
+            S.BotCheckFor = "";
+            stationHold = DateTime.MinValue;
+            checkUndoneAt = DateTime.MinValue;
+            nextMarket = DateTime.UtcNow;
+            SaveSettings();
+            Log("The game's bot check is gone - " + was + " goes again");
+        }
+
+        bool BringStationCheck(string[] p, Action<bool, string> say)
+        {
+            string name = defendName ?? (p.Length > 1 ? p[1] : null), city = defendName != null ? defendCity : p.Length > 2 ? p[2] : null;
+            int no = defendName != null ? defendNo : 0;
+            if (defendName == null && p.Length > 3) int.TryParse(p[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out no);
+            if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(city))
+            {
+                S.BotCheckFor = ""; SaveSettings();
+                say(true, "Stationing goes again. The next time the macro stations crew the game asks its bot check, do it then.");
+                return false;
+            }
+            game.CloseDistrict();
+            if (!game.OpenDistrict(city, no, name)) { say(false, "The macro couldn't open " + name + " to bring the check up. Try again in a minute."); return false; }
+            int n = game.StationAllHere();
+            if (n <= 0 && game.BotCheckUp())
+            {
+
+                if (defendName == null) { defendName = name; defendCity = city; defendNo = no; defendHit = DateTime.UtcNow; }
+                defendStationed = true; SaveDefence();
+                return true;
+            }
+            game.CloseDistrict();
+            S.BotCheckFor = ""; stationHold = DateTime.MinValue; SaveSettings();
+            if (n > 0)
+            {
+                if (defendName == null) { defendName = name; defendCity = city; defendNo = no; defendHit = DateTime.UtcNow; }
+                defendStationed = true; SaveDefence();
+                Log("Territory: no bot check came this time - stationed " + n + " henchmen at " + name);
+                say(true, "No bot check came, the crew stationed at " + name + ". Stationing goes again.");
+            }
+            else say(true, "No bot check came. Stationing goes again.");
+            return false;
+        }
+
+        bool BringMarketCheck(Action<bool, string> say)
+        {
+            if ((S.MarketPending ?? "").Length == 0)
+            {
+                S.BotCheckFor = ""; SaveSettings();
+                say(true, "Nothing is waiting to go up. Black Market listing goes again.");
+                return false;
+            }
+            checkUndoneAt = DateTime.MinValue;
+            marketAsked = true;
+            try { PendingBackUp(); }
+            finally { marketAsked = false; }
+            if (game.BotCheckUp()) return true;
+            if ((S.MarketPending ?? "").Length == 0) { S.BotCheckFor = ""; SaveSettings(); say(true, "No bot check came, the listing went up. Black Market listing goes again."); }
+            else say(false, "The listing didn't go up and no bot check showed. Try again in a minute.");
+            return false;
+        }
+
+        bool marketAsked;
 
         void EndDefence(string why)
         {
             string name = defendName;
-            defendName = null; defendByList = false;
-            if (!defendStationed || name == null) { if (why != null && name != null) Log("Territory: the attack on " + name + " is over (" + why + ")"); return; }
-            defendStationed = false;
+            bool stationed = defendStationed;
+            defendName = null; defendByList = false; defendStationed = false;
+            SaveDefence();
+            if (!stationed || name == null) { if (why != null && name != null) Log("Territory: the attack on " + name + " is over (" + why + ")"); return; }
             int n = game.OpenTab(Tab.Crew) ? game.RecallFrom(name) : 0;
             Log("Territory: the attack on " + name + " is over" + (why != null ? " (" + why + ")" : "") + " - " + (n > 0 ? n + " henchmen recalled" : "none of yours were still there"));
         }
@@ -6201,6 +10137,11 @@ namespace IdleMafiaBot
             {
                 notifyWindow = false;
                 using (var f = game.Capture()) game.CloseNotifyPrompt(f);
+            }
+            if (inviteWindow)
+            {
+                inviteWindow = false;
+                using (var f = game.Capture()) game.CloseInvite(f);
             }
             if (!eventWindow) return;
             eventWindow = false;
@@ -6271,10 +10212,16 @@ namespace IdleMafiaBot
 
         int halfSaid;
         DateTime halfSaidAt = DateTime.MinValue;
+        readonly HashSet<string> coverSaid = new HashSet<string>();
 
         void NoteEmptyPictures()
         {
             NoteScreenFirst();
+
+            string cover = RobloxWindow.CoveredBy;
+            if (cover != null && coverSaid.Add(cover))
+                Log(cover + " lies over Roblox on this PC, so no game pictures go to Discord while it does (they could show it)"
+                    + (cover.EndsWith(" overlay") ? " - turn that overlay off to get them back" : ""));
 
             int half = RobloxWindow.HalfDrawn;
             if (half > halfSaid && DateTime.UtcNow - halfSaidAt >= TimeSpan.FromHours(1))
@@ -6315,11 +10262,33 @@ namespace IdleMafiaBot
 
         bool LeaveDeadGame()
         {
-            var step = rejoiner.DeadAfterTeleport(DateTime.UtcNow, game.TabFails, game.TabFailsSince, S.Rejoin);
-            if (step == Rejoiner.Step.Wait) return false;
+            var step = rejoiner.DeadAfterTeleport(DateTime.UtcNow, game.TabFails, game.TabFailsSince, Rejoins, BarsStillSince);
+            if (step == Rejoiner.Step.Wait)
+            {
+
+                step = rejoiner.BarsStill(DateTime.UtcNow, Rejoins, BarsStillSince);
+                if (step == Rejoiner.Step.Wait) return false;
+                game.Snapshot("game stopped answering", 60);
+                return TakeRejoinStep(step);
+            }
             game.Snapshot("game dead after teleport failed", 60);
             return TakeRejoinStep(step);
         }
+
+        void NoteBarsMoving(Header h, DateTime now)
+        {
+            var bars = new[] { h.Energy, h.EnergyMax, h.Stamina, h.StaminaMax, h.Health, h.HealthMax };
+            if (h.Energy < 0 || h.Stamina < 0 || h.Health < 0 || h.EnergyMax <= 0 || h.StaminaMax <= 0 || h.HealthMax <= 0) return;
+
+            bool gap = now - barsReadAt > TimeSpan.FromMinutes(3);
+            barsReadAt = now;
+            if (h.Energy >= h.EnergyMax && h.Stamina >= h.StaminaMax && h.Health >= h.HealthMax) { barsSeen = null; barsSameSince = DateTime.MinValue; return; }
+            if (barsSeen == null || gap || !bars.SequenceEqual(barsSeen)) { barsSeen = bars; barsSameSince = now; }
+        }
+
+        DateTime barsReadAt = DateTime.MinValue;
+
+        DateTime BarsStillSince { get { return DateTime.UtcNow - barsReadAt < TimeSpan.FromSeconds(90) ? barsSameSince : DateTime.MinValue; } }
 
         bool DisconnectBeforeRound(Frame f)
         {
@@ -6346,6 +10315,7 @@ namespace IdleMafiaBot
         IntPtr readHandle;
         bool readOk;
         bool rejoinIdleSaid;
+        bool minimizedIdleSaid;
 
         void GameReadable()
         {
@@ -6379,7 +10349,7 @@ namespace IdleMafiaBot
                     SnapshotOnce((d.Teleport ? "teleport failed " : "disconnected ") + (d.Code >= 0 ? d.Code.ToString() : "no code"));
                     dialogSeen = text;
                 }
-                step = rejoiner.OnDialog(now, d, S.Rejoin, robloxUsed, TimeSpan.FromMinutes((int)S.OtherDeviceRejoin));
+                step = rejoiner.OnDialog(now, d, Reconnects, robloxUsed, TimeSpan.FromMinutes((int)S.OtherDeviceRejoin));
 
                 if (!disconnectSaid && !robloxUsed && !(d.Teleport && (step == Rejoiner.Step.Dismiss || rejoiner.Busy)))
                 {
@@ -6390,7 +10360,7 @@ namespace IdleMafiaBot
             else
             {
                 dialogSeen = null;
-                step = rejoiner.OnUnreadable(now, S.Rejoin, robloxUsed);
+                step = rejoiner.OnUnreadable(now, Reconnects, robloxUsed);
             }
             return TakeRejoinStep(step);
         }
@@ -6402,8 +10372,8 @@ namespace IdleMafiaBot
             if (S.WaitWhileBusy && game.Win.UserActiveWithin(S.IdleSeconds * 1000))
             {
 
-                State("Roblox disconnected the game - getting back in once you stop using the mouse/keyboard");
-                if (!rejoinIdleSaid) { Log("Roblox disconnected the game - getting back in once you've been idle for " + S.IdleSeconds + " s (you're using the PC)"); rejoinIdleSaid = true; }
+                State("Roblox disconnected the game - getting back in once you stop using " + Input);
+                if (!rejoinIdleSaid) { Log("Roblox disconnected the game - getting back in once you've been idle for " + S.IdleSeconds + " s (you're using " + Device + ")"); rejoinIdleSaid = true; }
                 int end = Environment.TickCount + 30000;
                 do WatchRoblox(500);
                 while (!stop && !robloxUsed && game.Win.UserActiveWithin(S.IdleSeconds * 1000) && end - Environment.TickCount > 0);
@@ -6449,13 +10419,21 @@ namespace IdleMafiaBot
             }
             bool reconnect = step == Rejoiner.Step.Reconnect, dismiss = step == Rejoiner.Step.Dismiss, pressed = false;
             State(dismiss ? "Roblox's Teleport Failed window - pressing Ok" : reconnect ? "Roblox disconnected the game - pressing Reconnect" : "Roblox disconnected the game - pressing Leave");
-            Act(delegate { pressed = dismiss ? game.PressTeleportOk() : game.PressDisconnect(reconnect, S.Rejoin && S.OtherDeviceRejoin != OtherDeviceWait.Off); });
+            Act(delegate { pressed = dismiss ? game.PressTeleportOk() : game.PressDisconnect(reconnect, Reconnects && S.OtherDeviceRejoin != OtherDeviceWait.Off); });
             if (pressed)
             {
                 rejoiner.Took(step, now);
                 robloxUsed = false;
                 stepInput = Native.LastInputTick();
                 Log(dismiss ? "Pressed Ok in Roblox's Teleport Failed window (it only closes it)" : reconnect ? "Pressed Reconnect" : "Pressed Leave - the game is started again once Roblox has closed");
+            }
+            else if (!stop)
+            {
+
+                Log("Couldn't press " + (dismiss ? "Ok" : reconnect ? "Reconnect" : "Leave") + " in Roblox's window - it didn't read on the press");
+                game.Snapshot("disconnect button not pressed", 60);
+                rejoiner.PressFailed(DateTime.UtcNow);
+                RejoinNote();
             }
             WatchRoblox(3000);
             return true;
@@ -6469,6 +10447,9 @@ namespace IdleMafiaBot
         bool disconnectSaid, awayYours;
 
         public bool OutOfGame { get { return offlineSaid || awayOut; } }
+
+        public bool GameLeftToYou { get { return rejoiner.LeftToYou || robloxCheckUp; } }
+        volatile bool robloxCheckUp;
         Counters summaryFrom;
         int summaryLevel = -1, levelSaid = -1, levelSeen = -1, levelSaidXp = -1, rerollsSaid;
 
@@ -6484,15 +10465,16 @@ namespace IdleMafiaBot
 
         string DisconnectPlan(Game.Disconnect d)
         {
-            if (!rejoiner.Active) return "It was up before the bot started (or in another game), so the bot leaves it to you.";
-            if (d.OtherDevice && S.Rejoin && S.OtherDeviceRejoin != OtherDeviceWait.Off)
-                return "Your account joined the game on another device. The bot waits " + (int)S.OtherDeviceRejoin + " minutes, then gets back in (that throws the other device out).";
-            if (d.OtherDevice) return "Your account joined the game on another device, so the bot leaves Roblox alone.";
-            if (d.Kicked) return "Roblox says you were kicked. The bot doesn't rejoin after a kick, so start the game yourself.";
-            if (!S.Rejoin) return "Rejoining is off in the bot's settings, so it waits.";
-            if (d.Foreign) return "Roblox's window isn't in English, so the bot can't rejoin by itself. Set Roblox to English.";
-            if (d.Teleport) return "The bot closes it with its Ok and plays on.";
-            return "The bot gets back in by itself.";
+            if (!rejoiner.Active) return "It was up before the macro started, so it's yours to do.";
+            if (d.OtherDevice && Reconnects && S.OtherDeviceRejoin != OtherDeviceWait.Off)
+                return "Joined on another device. Rejoining in " + (int)S.OtherDeviceRejoin + " minutes.";
+            if (d.OtherDevice) return "Joined on another device. Roblox is left alone.";
+            if (d.Kicked) return "Kicked. Start the game yourself.";
+            if (!Reconnects) return "Rejoining is off, so it waits.";
+            if (turns != null && d.Reconnect == null && !d.Teleport) return "No Reconnect button. Join again with this account yourself.";
+            if (d.Foreign) return "Roblox isn't in English, so it can't rejoin. Set Roblox to English.";
+            if (d.Teleport) return "Closing it and playing on.";
+            return "Rejoining by itself.";
         }
 
         byte[] Shot()
@@ -6517,13 +10499,15 @@ namespace IdleMafiaBot
                 awayLogged = key;
                 string since = awaySince.ToLocalTime().ToString("HH:mm");
                 Log(key == "closed" ? "Roblox isn't open since " + since + " - " + text : "Can't read the game since " + since + ": " + text);
-                if (key != "closed") SnapshotOnce("game unreadable");
+                if (key != "closed") game.Snapshot("game unreadable", 60);
             }
-            if (awaySaid != null || now - awaySince < TimeSpan.FromMinutes(5)) return;
+
+            if (awaySaid != null || now - awaySince < TimeSpan.FromMinutes(robloxCheckUp && key == "unreadable" ? 0 : 5)) return;
             awaySaid = key;
             if (awayYours) return;
             offlineSaid = true;
-            Discord.Problem("away " + key, title, text, key == "closed" ? null : (Func<byte[]>)Shot, false, 60);
+            string said = key == "closed" ? text : robloxCheckUp ? "Roblox wants its own check. Join once on your phone, then restart Roblox here." : "It waits until it can read it again.";
+            Discord.Problem("away " + key, title, said, key == "closed" ? null : (Func<byte[]>)Shot, false, 60);
         }
 
         string awayLogged;
@@ -6533,7 +10517,7 @@ namespace IdleMafiaBot
         {
             if (awayLogged != null && !rejoinBackSaid) Log("The game reads again, after " + Math.Max(1, (int)Math.Round((DateTime.UtcNow - awaySince).TotalMinutes)) + " minutes");
             rejoinBackSaid = false;
-            if (awaySaid != null && offlineSaid) Discord.Problem("back", "✅ The bot can read the game again", "It plays on.", Shot, false, 0, Discord.Green);
+            if (awaySaid != null && offlineSaid) Discord.Problem("back", "✅ Back in the game", "It plays on.", Shot, false, 0, Discord.Green);
             if (awaySaid != null) offlineSaid = false;
             awayOut = false;
             awaySaid = awayLogged = null;
@@ -6590,6 +10574,69 @@ namespace IdleMafiaBot
             return !rerolls || got.Rarity >= best || (crew ?? Enumerable.Empty<Game.CrewRow>()).Any(r => !ReferenceEquals(r, got) && r.Rarity >= 0 && r.Rarity < got.Rarity);
         }
 
+        void DailySummary()
+        {
+            string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            if (S.DayOf != today) NewDay(today);
+
+            if (dailyTitle == null || DateTime.UtcNow < dailyNext) return;
+            if (dailySent || dailyTries >= 12) { dailyTitle = null; return; }
+            dailyTries++;
+            dailyNext = DateTime.UtcNow.AddMinutes(15);
+            if (!Discord.On(Ping.Daily)) return;
+
+            var graph = License.Pro ? dailyGraph : null;
+            Discord.Post(Ping.Daily, dailyTitle, dailyText, graph == null ? null : (Func<byte[]>)(() => DailyGraph.Png(graph, dailyTitle.Substring(dailyTitle.IndexOf(' ') + 1))),
+                Discord.Gold, false, () => dailySent = true);
+        }
+
+        List<DailyGraph.Day> dailyGraph;
+        string dailyTitle, dailyText, foldDay;
+        int dailyTries;
+        DateTime dailyNext;
+        volatile bool dailySent;
+
+        void NewDay(string today)
+        {
+            string day = S.DayOf;
+            double best = S.DayBest;
+            string bestName = S.DayBestName;
+            if (day.Length > 0) { foldDay = day; try { FoldTotals(false); } catch (Exception) { } finally { foldDay = null; } }
+            S.DayOf = today; S.DayBest = 0; S.DayBestName = "";
+            SaveSettings();
+            dailyTitle = null;
+            if (day.Length == 0 || !S.DiscordDaily) return;
+            var parts = DayParts(int.MaxValue);
+            var part = parts.FirstOrDefault(kv => kv.Key.Day == day);
+            if (part.Key == null) return;
+            var c = part.Key.Totals;
+            if (c.Fights == 0 && c.Jobs == 0 && part.Key.Times.Seconds < 60) return;
+            var lines = new List<string>();
+            if (c.Fights > 0) lines.Add("Won " + M(c.FightCash) + " in " + c.Fights.ToString("N0") + (c.Fights == 1 ? " fight" : " fights") + " (" + c.Wins.ToString("N0") + " won)");
+            if (best > 0) lines.Add("Biggest hit " + M(best) + (bestName.Length > 0 ? " on " + bestName : ""));
+            if (part.Value > 0) lines.Add("+" + part.Value + (part.Value == 1 ? " level" : " levels"));
+            if (c.Jobs > 0) lines.Add(c.Jobs.ToString("N0") + (c.Jobs == 1 ? " job" : " jobs"));
+            if (c.Played >= 60) lines.Add("Played " + (c.Played >= 3600 ? (int)(c.Played / 3600) + "h " + ((int)(c.Played / 60) % 60).ToString("00") + "m" : (int)(c.Played / 60) + " min"));
+            DateTime d;
+            string when = DateTime.TryParseExact(day, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out d) ? d.ToString("d MMM", CultureInfo.InvariantCulture) : day;
+            dailyTitle = "\U0001F4C5 " + when;
+            dailyText = string.Join("\n", lines);
+            try { dailyGraph = DailyGraph.From(parts, day); } catch (Exception) { dailyGraph = null; }
+            if (dailyGraph != null && dailyGraph.Count == 0) dailyGraph = null;
+            dailyTries = 0;
+            dailyNext = DateTime.UtcNow;
+            dailySent = false;
+        }
+
+        void NoteDayBest(string name, double took)
+        {
+
+            if (S.DayOf != DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) DailySummary();
+            if (took <= S.DayBest) return;
+            S.DayBest = took;
+            S.DayBestName = name ?? "";
+        }
+
         void DiscordSummary()
         {
             var now = DateTime.UtcNow;
@@ -6619,7 +10666,7 @@ namespace IdleMafiaBot
             add(c.OpsCollected - from.OpsCollected, "operation collected", "operations collected");
             add(c.Rewards - from.Rewards, "reward", "rewards");
             add(c.StaminaGiven - from.StaminaGiven, "stamina given to the family", "stamina given to the family");
-            lines.Add(did.Count > 0 ? "Last 3 hours: " + string.Join(", ", did) + "." : "Nothing done in the last 3 hours.");
+            lines.Add(did.Count > 0 ? "In the last 3 hours it did " + string.Join(", ", did) + "." : "Nothing done in the last 3 hours.");
             Discord.Post(Ping.Summary, "\U0001F4CA 3-hour update", string.Join("\n", lines), Shot, Discord.Gold);
         }
 
@@ -6632,6 +10679,8 @@ namespace IdleMafiaBot
         int takedownHealthCost = 25;
         int takedownNoAttack;
         int takedownNotTaken;
+        DateTime takedownHold = DateTime.MinValue;
+        DateTime takedownAwaySince = DateTime.MinValue;
         int familyFails;
         int familyShots;
         string familyLogDay;
@@ -6724,14 +10773,35 @@ namespace IdleMafiaBot
             return kept > 0 && h.Stamina >= kept && h.StaminaMax > 0 && givenSinceFights >= Math.Max(5, h.StaminaMax - kept);
         }
 
+        bool familyOpened;
+        DateTime familyDoubtAt = DateTime.MinValue;
+
         bool FamilyOpen(string sub, ref DateTime retry)
         {
             var nav = game.OpenFamily(sub);
             if (nav == FamilyNav.Open)
             {
                 familyFails = 0;
+                familyOpened = true;
+                familyDoubtAt = DateTime.MinValue;
                 if (family.NotInFamily) { family.NotInFamily = false; familyMissingSaid = false; FamilyChanged(); }
                 return true;
+            }
+
+            if (nav == FamilyNav.NotInFamily && familyOpened)
+            {
+                if (familyDoubtAt == DateTime.MinValue)
+                {
+                    familyDoubtAt = DateTime.UtcNow;
+                    Log("FAMILY shows no family of yours, but it did before - looking again in 30 minutes");
+                }
+                if (DateTime.UtcNow - familyDoubtAt < TimeSpan.FromMinutes(20))
+                {
+                    retry = DateTime.UtcNow.AddMinutes(30);
+                    return false;
+                }
+                familyOpened = false;
+                familyDoubtAt = DateTime.MinValue;
             }
 
             if (nav == FamilyNav.Failed && game.NotInMenu(Tab.Family)) { retry = DateTime.UtcNow.AddMinutes(30); return false; }
@@ -6777,6 +10847,11 @@ namespace IdleMafiaBot
             FamilyChanged();
         }
 
+        internal static bool TakedownBackMeanwhile(int freeBefore, long damageBefore, TakedownState after)
+        {
+            return after.Page && freeBefore > 0 && after.Free == freeBefore && damageBefore >= 0 && after.Damage > damageBefore;
+        }
+
         static string TakedownBlock(TakedownState t)
         {
             if (t == null || !t.Page) return "The Takedown page isn't showing (or didn't read) - no attacks this time";
@@ -6788,6 +10863,36 @@ namespace IdleMafiaBot
         }
 
         int takedownEvery = 60;
+
+        bool TakedownCrewHome()
+        {
+            var now = DateTime.UtcNow;
+
+            if (!S.TakedownRecall) return true;
+            if (!Can(Tab.Crew) || !game.OpenTab(Tab.Crew)) { SayOnce("takedown crew not checked", "Takedown: the Crew page didn't open - attacking without the check for henchmen at a district"); return true; }
+            int recalled = game.RecallEveryone();
+            int away = recalled > 0 ? 1 : game.CrewAway();
+            if (away > 0)
+            {
+                if (takedownAwaySince == DateTime.MinValue) takedownAwaySince = now;
+                if (now - takedownAwaySince < TimeSpan.FromMinutes(30))
+                {
+                    int wait = recalled > 0 ? 11 : 3;
+                    nextTakedown = now.AddMinutes(wait);
+                    takedownHold = nextTakedown.AddMinutes(10);
+                    if (recalled > 0) SnapshotOnce("takedown crew recalled");
+                    if (recalled > 0) Log("Takedown: recalled " + recalled + " henchm" + (recalled == 1 ? "an" : "en") + " from the districts (their gear adds nothing there) - the attacks wait until they're back");
+                    else SayOnce("takedown crew away", "Takedown: henchmen are still away at a district or on their way back - the attacks wait for them");
+                    return false;
+                }
+                Log("Takedown: henchmen still read as away after 30 minutes - attacking anyway");
+                game.Snapshot("takedown crew still away", 60);
+            }
+            takedownAwaySince = DateTime.MinValue;
+            saidOnce.Remove("takedown crew away");
+            if (S.EquipBest) DoEquip();
+            return true;
+        }
 
         void DoTakedown()
         {
@@ -6815,7 +10920,7 @@ namespace IdleMafiaBot
 
             var start = t;
             int done = 0, hpBefore = -1, toastTries = 0;
-            bool waitShort = false;
+            bool waitShort = false, crewChecked = false, crewWait = false, barAgain = false;
             for (int i = 0; i < 20; i++)
             {
                 string why = TakedownBlock(t);
@@ -6862,14 +10967,27 @@ namespace IdleMafiaBot
 
                     if (bars.Stamina < 0 && toastTries < 2 && game.CloseTerritoryToasts()) { toastTries++; continue; }
 
+                    if (bars.Stamina < 0 && !barAgain) { barAgain = true; game.Wait(2500); continue; }
+
                     if (bars.Stamina < 0) { Log("Couldn't read stamina (" + game.BarLook(1) + ") - " + t.Free + " free Takedown attack(s) wait"); game.Snapshot("stamina unreadable at the takedown", 60); }
                     else SayOnce("takedown waits for stamina", "Takedown: " + t.Free + " free attack(s) wait for stamina above the " + Kept(bars.StaminaMax) + " kept for bosses and fights - they go before the stamina gifts");
                     nextTakedown = DateTime.UtcNow.AddMinutes(20);
                     waitShort = true;
                     break;
                 }
+
+                if (!crewChecked)
+                {
+                    crewChecked = true;
+                    if (!TakedownCrewHome()) { crewWait = waitShort = true; break; }
+                    if (!FamilyOpen("TAKEDOWN", ref nextTakedown)) break;
+                    t = game.ReadTakedownSteady();
+                    NoteTakedown(t);
+                    continue;
+                }
                 hpBefore = hp;
                 int free = t.Free;
+                long damageBefore = t.Damage;
                 if (!game.TakedownAttack(t))
                 {
 
@@ -6884,12 +11002,15 @@ namespace IdleMafiaBot
                 if (done == 1) { game.Wait(600); SnapshotOnce("takedown right after an attack"); }
                 string said;
                 var after = game.WaitTakedownResult(free, text => { Log("A window came up over the Takedown: " + text); SnapshotOnce("takedown window"); }, out said);
-                if (!after.Page || after.Free < 0 || after.Free >= free)
+                if (TakedownBackMeanwhile(free, damageBefore, after))
+                    Log(string.Format(CultureInfo.InvariantCulture, "Takedown: the attack took (weekly damage {0:N0} -> {1:N0}) and a free attack came back meanwhile ({2} before, {3} now)",
+                        damageBefore, after.Damage, free, after.Free));
+                else if (!after.Page || after.Free < 0 || after.Free >= free)
                 {
                     Log(string.Format("The Takedown's free attacks didn't go down after ATTACK ({0} before, {1} now){2} - no more attacks this time",
                         free, !after.Page ? "page not read" : after.Free < 0 ? "unreadable" : after.Free.ToString(), said != null ? " - the game said \"" + Cut(said, 160) + "\"" : ""));
 
-                    if (said != null && Parse.Has(said, "ALREADY FOUGHT FOR"))
+                    if (Game.TakenOut(said))
                     {
                         done--; Count.TakedownAttacks--; family.Attacks--;
                         NoteTakedown(after);
@@ -6932,7 +11053,15 @@ namespace IdleMafiaBot
                 if (start.Stage > 0 && t.Stage > start.Stage) parts.Add("now at stage " + t.Stage + (t.StageName.Length > 0 ? " (" + t.StageName + ")" : ""));
                 if (start.Health >= 0 && t.Health >= 0) parts.Add("health " + start.Health + " -> " + t.Health);
                 Log("Takedown: " + string.Join(", ", parts));
+
+                if (start.Damage >= 0 && t.Damage > start.Damage && t.Damage - start.Damage <= done && !t.Door && !start.Door) game.Snapshot("takedown one damage", 60, failure: false);
                 if (t.Page && t.Free == 0) freeGoneAt = DateTime.UtcNow;
+            }
+
+            if (!crewWait && takedownHold != DateTime.MinValue)
+            {
+                takedownHold = DateTime.MinValue;
+                if (defendName != null && S.DefendTerritory) { Log("Territory: the Takedown is done - back to defending " + defendName); Defend(); }
             }
             if (!t.Page || waitShort) return;
 
@@ -6952,7 +11081,12 @@ namespace IdleMafiaBot
             return t.TotalHours >= 1 ? string.Format("{0}h {1:00}m", (int)t.TotalHours, t.Minutes) : string.Format("{0} min", Math.Max(1, t.Minutes));
         }
 
-        int GiveReserve(int max) { return Kept(max); }
+        int GiveReserve(int max)
+        {
+
+            if (max > 10 && ExpKeepsStamina(DateTime.UtcNow)) return Math.Max(Kept(max), max - 10);
+            return Kept(max);
+        }
 
         internal static int GiveAtLeast(int max, int kept) { return Math.Max(5, Math.Min(15, (max - kept - 5) / 5 * 5)); }
 
@@ -6962,7 +11096,7 @@ namespace IdleMafiaBot
             int kept = GiveReserve(h.StaminaMax);
             int least = GiveAtLeast(h.StaminaMax, kept);
             if (h.Stamina - kept < least) return "gives once stamina is " + least + " above the " + kept + " kept for bosses and fights (" + h.Stamina + " now)";
-            if (S.Takedown && takedownWants > 0 && Can(Tab.Family)) return "the Takedown's free attacks come first";
+            if (S.Takedown && takedownWants > 0 && Can(Tab.Family) && !ExpHoldsHealth(DateTime.UtcNow)) return "the Takedown's free attacks come first";
             return null;
         }
 
@@ -6999,6 +11133,14 @@ namespace IdleMafiaBot
             return r == null || r.Have < 0 ? "?" : string.Format(CultureInfo.InvariantCulture, "{0:N0} of {1:N0}", r.Have, r.Need);
         }
 
+        int StaminaBack(DateTime since)
+        {
+            int period = staminaRegen.Period;
+            if (period <= 0) return 0;
+            double s = (DateTime.UtcNow - since).TotalSeconds;
+            return s <= 0 ? 0 : Math.Min(10, (int)(s / period) + 1);
+        }
+
         void DoGiveStamina()
         {
             try { GiveStaminaHere(); }
@@ -7013,6 +11155,7 @@ namespace IdleMafiaBot
         {
             nextGive = DateTime.UtcNow.AddMinutes(5);
             var h = ReadBarsSettled(3000);
+            var hAt = DateTime.UtcNow;
             bool open = false;
             if (h.Stamina < 0)
             {
@@ -7020,6 +11163,7 @@ namespace IdleMafiaBot
                 if (!FamilyOpen("PERKS", ref nextGive)) return;
                 open = true;
                 h = ReadBarsSettled(6000);
+                hAt = DateTime.UtcNow;
                 if (h.Stamina < 0)
                 {
                     SayOnce("give stamina covered", "Give stamina: the stamina bar stayed covered by notifications - it tries again in 2 minutes");
@@ -7035,6 +11179,8 @@ namespace IdleMafiaBot
             {
 
                 game.Wait(1500);
+
+                using (var f = game.Capture()) game.ClosePlayersOnline(f);
                 if (!FamilyOpen("PERKS", ref nextGive)) return;
                 rows = game.WalkStaminaPerks();
             }
@@ -7048,10 +11194,18 @@ namespace IdleMafiaBot
             var pick = PickPerk(rows);
             if (pick == null) { nextGive = DateTime.UtcNow.AddMinutes(60); return; }
             int reserve = GiveReserve(h.StaminaMax), stamina = h.Stamina, given = 0;
+            var staminaAt = hAt;
             PerkRow row = null;
+            bool perksReopened = false, giveRepeated = false;
             while (stamina - 5 >= reserve && given < 500)
             {
                 row = (row != null ? game.PerkRowInSight(pick.Name) : null) ?? game.FindPerkRow(pick.Name);
+
+                if (row == null && !perksReopened)
+                {
+                    perksReopened = true;
+                    if (FamilyOpen("PERKS", ref nextGive)) row = game.FindPerkRow(pick.Name);
+                }
                 if (row == null)
                 {
                     game.Snapshot("stamina perk button not found", 60);
@@ -7059,11 +11213,20 @@ namespace IdleMafiaBot
                     break;
                 }
                 if (row.Maxed) break;
+
+                using (var f = game.Capture())
+                {
+                    var bar = game.ReadHeader(f);
+                    if (bar.Stamina > stamina && bar.Stamina <= stamina + 5) stamina = bar.Stamina;
+                    if (bar.Stamina >= 0 && bar.Stamina == stamina) staminaAt = DateTime.UtcNow;
+                }
                 long haveBefore = row.Have;
+                var pressedAt = DateTime.UtcNow;
                 game.GiveStamina(row);
 
                 PerkRow seen = null;
-                bool counted = false;
+                bool counted = false, busy = false;
+                string otherToast = null;
                 for (int look = 0; look < 3 && !counted; look++)
                 {
                     if (look > 0) game.Wait(500);
@@ -7077,28 +11240,55 @@ namespace IdleMafiaBot
                 if (!counted)
                 {
 
-                    string toast = game.ReadToast(800, t => Parse.Has(t, "GAVE") && Parse.Has(t, "STAMINA"));
-                    counted = toast != null;
+                    string toast = game.ReadToast(800, t =>
+                    {
+                        if (Parse.Has(t, "SERVICES ARE BUSY")) return true;
+                        if (Parse.Has(t, "GAVE") && Parse.Has(t, "STAMINA")) return true;
+                        otherToast = t;
+                        return false;
+                    });
+                    busy = toast != null && Parse.Has(toast, "SERVICES ARE BUSY");
+                    counted = toast != null && !busy;
                 }
                 int left = stamina - 5;
                 if (!counted)
                 {
 
-                    var after = ReadBarsSettled(6000, x => x.Stamina >= 0 && x.Stamina <= stamina - 4);
+                    int back = StaminaBack(staminaAt);
+                    var after = ReadBarsSettled(6000, x => x.Stamina >= 0 && x.Stamina <= stamina - 4 + back);
                     if (after.Stamina < 0)
                     {
 
                         Log("Gave stamina to " + pick.Name + " but couldn't see the 5 go (the stamina bar was covered) - giving again in 5 minutes");
                         break;
                     }
-                    if (after.Stamina > stamina - 4)
+                    if (after.Stamina > stamina - 4 + StaminaBack(staminaAt))
                     {
+
+                        if (busy || game.ToastClosedSince(pressedAt, "SERVICES ARE BUSY") || game.ReadToast(300, t => Parse.Has(t, "SERVICES ARE BUSY")) != null)
+                        {
+                            Log("Gave stamina to " + pick.Name + ", but the game said its family services are busy - giving again in 5 minutes");
+                            nextGive = DateTime.UtcNow.AddMinutes(5);
+                            break;
+                        }
+
+                        if (!giveRepeated)
+                        {
+                            giveRepeated = true;
+                            Log("GIVE 5 on " + pick.Name + " did nothing - pressing it once more");
+                            stamina = after.Stamina;
+                            staminaAt = DateTime.UtcNow;
+                            continue;
+                        }
                         game.Snapshot("give stamina not counted", 60);
-                        GiveMissed(string.Format("GIVE 5 on {0} didn't take stamina ({1} before, {2} after)", pick.Name, stamina, after.Stamina));
+                        GiveMissed(string.Format("GIVE 5 on {0} didn't take stamina ({1} before, {2} after{3})", pick.Name, stamina, after.Stamina,
+                                                 otherToast != null ? ", the game's notification said \"" + Regex.Replace(otherToast, @"\s+", " ").Trim() + "\"" : ""));
                         break;
                     }
                     left = after.Stamina;
+                    staminaAt = DateTime.UtcNow;
                 }
+                giveRepeated = false;
                 if (seen != null) row = seen;
                 if (given == 0) SnapshotOnce("stamina perk after GIVE 5");
                 giveMissed = 0;
@@ -7247,9 +11437,17 @@ namespace IdleMafiaBot
                     p.SafeLevel = s.Level; p.SafeMax = s.MaxLevel; p.SafeBonus = s.Bonus;
                     p.Respect = s.Respect; p.AttackPower = s.AttackPower; p.DefensePower = s.DefensePower; p.Income = s.Income;
                     p.Hired = s.Hired; p.HireMax = s.HireMax; p.Gear = s.Gear; p.GearMax = s.GearMax; p.Capacity = s.Capacity;
-                    if (s.Family != null) { p.Family = s.Family; p.InFamily = 1; }
+                    if (s.NoFamily) p.InFamily = 0;
+                    else if (s.Family != null) { p.Family = s.Family; p.InFamily = 1; }
                     p.Rank = Profile.NormalRank(s.Rank);
                     if (s.Members >= 0) { p.Members = s.Members; p.MembersMax = s.MembersMax; }
+
+                    if (s.Prestige >= 0 && s.Prestige != S.LastPrestige)
+                    {
+                        S.LastPrestige = s.Prestige;
+                        SaveSettings();
+                        Log("Safehouse: prestige " + s.Prestige);
+                    }
                     var sh = SafehouseRead;
                     if (sh != null) sh(s);
                 });
@@ -7334,7 +11532,11 @@ namespace IdleMafiaBot
             catch (Exception e) { Log("Couldn't save what the check found: " + e.Message); }
             feeNotedFor = null;
             foreach (var row in Setup.Found(p)) Log("Check - " + row[0] + ": " + row[1]);
+#if LINUX
+            Log("--- Check finished (saved in " + System.IO.Path.GetFileName(file) + "). The Tasks page shows what it suggests. Nothing changes until you say so ---");
+#else
             Log("--- Check finished (saved in " + System.IO.Path.GetFileName(file) + "). The window shows what it suggests. Nothing changes until you say so ---");
+#endif
             var ev = ProfileRead;
             if (ev != null) ev(p);
         }
@@ -7380,8 +11582,9 @@ namespace IdleMafiaBot
                 {
                     Log("Heist favors left: " + game.ReadFavors(f));
                     foreach (var r in game.ReadHeists(f))
-                        Log(string.Format("  heist \"{0}\": {1}, +{2} XP per help{3}{4}", r.Name, r.HelpText, r.XpPerHelp, r.YourFamily ? " (your family)" : "",
-                            r.CanHelp && S.WouldHelp(r.YourFamily, r.XpPerHelp, JobXpPerEnergy() * HelpCost(r)) ? "  <- would help" : ""));
+                        Log(string.Format("  heist \"{0}\" of {5}: {1}, +{2} XP per help{3}{4}", r.Name, r.HelpText, r.XpPerHelp, r.YourFamily ? " (your family)" : "",
+                            r.CanHelp && (OnlyHelpOn ? OnlyHelp(S.OnlyHelp, r.Host) != null : S.WouldHelp(r.YourFamily, r.XpPerHelp, JobXpPerEnergy() * HelpCost(r))) ? "  <- would help" : "",
+                            r.Host.Length > 0 ? r.Host : "?"));
                 }
             }
             if (game.OpenTab(Tab.Fight))

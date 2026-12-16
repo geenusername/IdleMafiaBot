@@ -80,7 +80,9 @@ namespace IdleMafiaBot
 
         public static bool IsLink(string link) { return Discord.IsLink(link); }
 
-        string Link { get { return (s.StatsLink ?? "").Trim(); } }
+        string Link { get { string own = (s.StatsLink ?? "").Trim(); return own.Length > 0 ? own : License.SignedStatsLink; } }
+
+        internal string LinkNow { get { return Link; } }
 
         public bool On { get { string l = Link; return IsLink(l) && l != deadLink; } }
 
@@ -168,10 +170,27 @@ namespace IdleMafiaBot
             levelSame = read == levelRead ? levelSame + 1 : 1;
             levelRead = read;
             if (level <= 0 || read == level) { if (levelSame >= 2) level = read; jumpSince = DateTime.MinValue; return; }
+            if (read > level && SevensForOnes(read, level)) return;
+            if (read < level && SevensForOnes(level, read)) { jumpSince = DateTime.MinValue; if (levelSame >= 2) level = read; return; }
             if (read < level) { jumpSince = DateTime.MinValue; if (levelSame >= 3) level = read; return; }
             if (read <= level + 10) { jumpSince = DateTime.MinValue; if (levelSame >= 2) level = read; return; }
             if (jumpSince == DateTime.MinValue) jumpSince = now;
             if (levelSame >= 2 && read <= level + Math.Ceiling(15 * (now - jumpSince).TotalHours)) { level = read; jumpSince = DateTime.MinValue; }
+        }
+
+        internal static bool SevensForOnes(int read, int other)
+        {
+            if (Math.Abs(read - other) <= 10) return false;
+            string digits = read.ToString();
+            var sevens = new List<int>();
+            for (int i = 0; i < digits.Length; i++) if (digits[i] == '7') sevens.Add(i);
+            for (int mask = 1; mask < (1 << sevens.Count); mask++)
+            {
+                char[] chars = digits.ToCharArray();
+                for (int bit = 0; bit < sevens.Count; bit++) if ((mask & (1 << bit)) != 0) chars[sevens[bit]] = '1';
+                if (Math.Abs(int.Parse(new string(chars)) - other) <= 10) return true;
+            }
+            return false;
         }
 
         static void Keep(List<double> reads, double v) { reads.Add(v); if (reads.Count > 3) reads.RemoveAt(0); }
@@ -196,6 +215,18 @@ namespace IdleMafiaBot
                 if (bank >= 0) parts.Add(SafehouseInfo.Money(bank) + " in the bank");
             }
             return string.Join(", ", parts);
+        }
+
+        internal bool BoardNumbers(out int lvl, out string family, out double income)
+        {
+            lock (gate)
+            {
+                lvl = level;
+                var sh = safehouse;
+                family = sh != null && sh.Family != null && !sh.NoFamily ? sh.Family.Trim() : "";
+                income = sh != null ? sh.Income : -1;
+                return level > 0;
+            }
         }
 
         internal string Json(string state, bool session) { return Json(state, session, Fingerprint(s.Account)); }
@@ -289,17 +320,22 @@ namespace IdleMafiaBot
         {
             lock (gate)
             {
-                if (thread != null) return;
+                if (thread != null || ended) return;
                 thread = new Thread(Loop) { IsBackground = true, Name = "stats" };
                 thread.Start();
             }
         }
 
+        volatile bool ended;
+
+        public void End() { ended = true; wake.Set(); }
+
         void Loop()
         {
-            while (true)
+            while (!ended)
             {
                 wake.WaitOne(5000);
+                if (ended) break;
                 try { lock (sendLock) Tick(); }
                 catch (Exception) { }
             }
@@ -365,7 +401,8 @@ namespace IdleMafiaBot
             if (code == 401 || code == 404)
             {
                 deadLink = link;
-                why = "Discord says this link doesn't work any more (deleted with /unlink, or not copied whole). Type /link in our Discord for your link.";
+                License.LinksDead(link);
+                why ="Discord says this link doesn't work any more (deleted with /unlink, or not copied whole). Type /link in our Discord for your link.";
                 log("Stats in our Discord: the link doesn't work any more (/unlink, or a new one from /link?) - nothing more is sent to it");
             }
             else
@@ -375,7 +412,7 @@ namespace IdleMafiaBot
                 nextTry = now.AddMinutes(waitMin);
                 if (code == 429 && after != null && double.TryParse(after, NumberStyles.Float, CultureInfo.InvariantCulture, out sec)) nextTry = now.AddSeconds(Math.Min(600, sec + 1));
                 else if (code == 429) nextTry = now.AddSeconds(30);
-                why = "The last update didn't go out: " + Why(code, answer, link) + ". It tries again shortly.";
+                why = "The last update didn't go out. " + Why(code, answer, link) + ". It tries again shortly.";
                 if (!failing) log("Stats in our Discord: couldn't send (" + Why(code, answer, link) + ")");
                 failing = true;
             }
@@ -429,7 +466,8 @@ namespace IdleMafiaBot
 
         internal static Func<string, string> Rebase = null;
 
-        internal static int Call(string method, string url, string json, int timeoutMs, out string answer, out string retryAfter)
+        internal static int Call(string method, string url, string json, int timeoutMs, out string answer, out string retryAfter, byte[] picture = null,
+                                 string fileName = "game.jpg", string fileType = "image/jpeg")
         {
             answer = ""; retryAfter = null;
             try
@@ -445,6 +483,20 @@ namespace IdleMafiaBot
                 {
                     var body = Encoding.UTF8.GetBytes(json);
                     req.ContentType = "application/json";
+                    if (picture != null)
+                    {
+
+                        string boundary = "----IdleMafiaBot" + DateTime.UtcNow.Ticks.ToString("x", CultureInfo.InvariantCulture);
+                        var parts = new MemoryStream();
+                        Action<string> write = t => { var b = Encoding.UTF8.GetBytes(t); parts.Write(b, 0, b.Length); };
+                        write("--" + boundary + "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n");
+                        parts.Write(body, 0, body.Length);
+                        write("\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"" + fileName + "\"\r\nContent-Type: " + fileType + "\r\n\r\n");
+                        parts.Write(picture, 0, picture.Length);
+                        write("\r\n--" + boundary + "--\r\n");
+                        body = parts.ToArray();
+                        req.ContentType = "multipart/form-data; boundary=" + boundary;
+                    }
                     req.ContentLength = body.Length;
                     using (var rs = req.GetRequestStream()) rs.Write(body, 0, body.Length);
                 }
