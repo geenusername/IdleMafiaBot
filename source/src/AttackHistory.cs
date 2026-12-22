@@ -139,9 +139,11 @@ namespace IdleMafiaBot
                 bool limit = row.Any(l => DailyLimit(l.Text));
                 if (back || (again == null && wait < 0 && !limit)) continue;
 
-                var name = lines.Where(l => l != r && !AgoRx.IsMatch(l.Text) && Math.Abs(l.Box.X - r.Box.X) <= 2 * h
-                                            && l.CenterY < r.Box.Y && r.Box.Y - l.CenterY <= 2 * h)
-                                .OrderByDescending(l => l.Box.Y).FirstOrDefault();
+                var nameRow = lines.Where(l => l != r && !AgoRx.IsMatch(l.Text) && Math.Abs(l.Box.X - r.Box.X) <= 2 * h
+                                               && l.CenterY < r.Box.Y && r.Box.Y - l.CenterY <= 2 * h).ToList();
+                var lowest = nameRow.OrderByDescending(l => l.Box.Y).FirstOrDefault();
+                var name = lowest == null ? null : nameRow.Where(l => Math.Abs(l.CenterY - lowest.CenterY) <= h / 2)
+                                                       .OrderBy(l => l.Text.Count(char.IsLetterOrDigit) >= 2 ? 0 : 1).ThenBy(l => l.Box.X).First();
 
                 if (name != null && nameAt != null)
                 {

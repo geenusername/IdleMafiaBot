@@ -1974,6 +1974,7 @@
                   <CheckBox x:Name="sw_Contracts" Style="{StaticResource OptTile}" Content="Contract tasks" ToolTip="Daily and weekly."/>
                   <CheckBox x:Name="sw_Briefcases" Style="{StaticResource OptTile}" Content="Lucky Briefcases" ToolTip="Free picks only, never keys."/>
                   <CheckBox x:Name="sw_CrackSafe" Style="{StaticResource OptTile}" Content="Crack the Safe" ToolTip="Spends each free guess. A safe opens in 4 guesses at most."/>
+                  <CheckBox x:Name="sw_Presents" Style="{StaticResource OptTile}" Content="Christmas presents" ToolTip="Opens your fully grown presents and steals large ones from other trees. Never Protect tree, Extra steal or coal."/>
                   <CheckBox x:Name="sw_Tournament" Style="{StaticResource OptTile}" Content="Tournament" ToolTip="Enters it while entries are open and claims the prizes. The game plays the matches."/>
                   <CheckBox x:Name="sw_TrickOrTreat" Style="{StaticResource OptTile}" Visibility="Collapsed" Content="Trick or Treat" ToolTip="While the Halloween event runs it spends the free knocks on other families' doors for Candy. A door can trick you instead with a 15-minute curse, like -15% max health."/>
                   <CheckBox x:Name="sw_Crates" Style="{StaticResource OptTile}" Content="Open crates" ToolTip="All of the same crate at once, animal crates too while Animals is on. With Use events on they wait for Crate Luck, 24 hours at most."/>

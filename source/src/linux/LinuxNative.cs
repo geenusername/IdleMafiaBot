@@ -359,6 +359,9 @@ namespace IdleMafiaBot
         }
 
         public bool InSight() { return true; }
+
+        public string CoverNow() { return null; }
+        public static bool WhiteLately { get { return false; } }
         static uint userSeen;
         public static void NoteUser() { userSeen = Native.Now; }
 

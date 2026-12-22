@@ -107,6 +107,7 @@ namespace IdleMafiaBot
 
         public bool Briefcases = true;
         public bool CrackSafe = true;
+        public bool Presents = true;
         public bool Tournament = true;
         public bool WhaleEventsSet = false;
         public bool WhaleHuntSet = false;
@@ -417,7 +418,7 @@ namespace IdleMafiaBot
             Jobs = RerollerJobs;
             GiveStamina = RerollerGifts;
             Fights = WhaleHunt = RespectCycle = Animals = FightItems = AnimalPremium = false;
-            GlobalBoss = Briefcases = CrackSafe = Tournament = Operations = Playtime = Contracts = Crates = EquipBest = SpendPoints = false;
+            GlobalBoss = Briefcases = CrackSafe = Presents = Tournament = Operations = Playtime = Contracts = Crates = EquipBest = SpendPoints = false;
             CrewReroll = CrewFill = Bank = true;
             CrewRollType = CrewRoll.Elite;
             CrewLuckRoll = LuckRoll.Same;

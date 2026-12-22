@@ -183,6 +183,17 @@ namespace IdleMafiaBot
             return !Native.IsWindowVisible(bar);
         }
 
+        public static bool IsNotification(IntPtr h)
+        {
+            var title = new System.Text.StringBuilder(80);
+            Native.GetWindowText(h, title, title.Capacity);
+            if (title.ToString() == "New notification") return true;
+            uint pid;
+            Native.GetWindowThreadProcessId(h, out pid);
+            try { using (var p = Process.GetProcessById((int)pid)) return p.ProcessName.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase) || p.ProcessName.Equals("ShellHost", StringComparison.OrdinalIgnoreCase); }
+            catch (Exception) { return false; }
+        }
+
         public static void StayAside()
         {
             lock (gate) if (hidden.Count > 0) back.Change(1500, Timeout.Infinite);
@@ -330,6 +341,11 @@ namespace IdleMafiaBot
 
         internal static bool TestWhite = false;
 
+        static int whiteAt;
+        static bool whiteSeen;
+
+        public static bool WhiteLately { get { return ScreenFirst && whiteSeen && unchecked(Environment.TickCount - whiteAt) < 600000; } }
+
         int barDrawnAt = Environment.TickCount - 60000;
 
         Frame ScreenFirstCapture()
@@ -357,6 +373,8 @@ namespace IdleMafiaBot
             if (ok && !f.LooksEmpty()) return f;
             EmptyPictures++;
             emptyAt = Environment.TickCount;
+            whiteSeen = f.AllWhite();
+            whiteAt = Environment.TickCount;
             return f;
         }
 
@@ -414,6 +432,25 @@ namespace IdleMafiaBot
         }
 
         static readonly IntPtr NoPlace = new IntPtr(-1);
+
+        bool OverRoblox(IntPtr w)
+        {
+            Native.RECT o;
+            var p = new Native.POINT();
+            if (w == IntPtr.Zero || !Native.IsWindow(w) || Native.IsIconic(w) || !Native.DrawnRect(w, out o) || !Native.ClientToScreen(Handle, ref p)) return false;
+            return o.Left < p.X + Width && o.Right > p.X && o.Top < p.Y + Height && o.Bottom > p.Y;
+        }
+
+        public string CoverNow()
+        {
+            if (Handle == IntPtr.Zero || !Native.IsWindow(Handle) || Native.IsIconic(Handle)) return null;
+            bool overlay;
+            var w = Over(Native.GetAncestor(Handle, 2), false, false, out overlay);
+            if (w == IntPtr.Zero || w == NoPlace) return null;
+            uint pid;
+            Native.GetWindowThreadProcessId(w, out pid);
+            return pid == (uint)Process.GetCurrentProcess().Id ? "The macro's own window" : CoverName(w, false);
+        }
 
         IntPtr Over(IntPtr root, bool strict, bool overlaysOnly, out bool overlay)
         {
@@ -542,6 +579,9 @@ namespace IdleMafiaBot
         {
             bool userMoved = UserInputSinceBot();
             if (park) Park();
+
+            if (giveFocusBack && park && !userMoved && WhiteLately
+                && OverRoblox(returnTo)) giveFocusBack = false;
             if (giveFocusBack && IsForeground && returnTo != IntPtr.Zero && Native.IsWindow(returnTo) && Native.IsWindowVisible(returnTo))
             {
                 Activate(returnTo);
@@ -618,6 +658,12 @@ namespace IdleMafiaBot
                         if (at != IntPtr.Zero && Native.GetAncestor(at, 2) == Native.GetAncestor(Handle, 2)) return;
                     }
                     throw new WindowChangedException("the bottom of the Roblox window is behind the taskbar - maximize Roblox or move it up");
+                }
+
+                if (Taskbar.IsNotification(Native.GetAncestor(at, 2)) && Taskbar.Aside(Native.GetAncestor(at, 2)))
+                {
+                    at = ReadOverlay.Below(Native.WindowFromPoint(p));
+                    if (at != IntPtr.Zero && Native.GetAncestor(at, 2) == Native.GetAncestor(Handle, 2)) return;
                 }
                 title.Clear();
                 Native.GetWindowText(Native.GetAncestor(at, 2), title, title.Capacity);

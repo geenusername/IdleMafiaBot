@@ -31,7 +31,7 @@ namespace IdleMafiaBot
             "Jobs", "Heists", "Bosses", "Fights", "GlobalBoss", "CrewFill", "CrewReroll", "TrainCrew", "EquipBest", "Animals",
             "FamilyWatch", "Takedown", "GiveStamina", "DefendTerritory", "Fortify", "VaultDonate", "GameStats",
             "Properties", "SafehouseUpgrade", "Bank", "SpendPoints", "ShopBuy", "MarketRelist",
-            "Playtime", "Contracts", "Briefcases", "CrackSafe", "Tournament", "Crates", "Operations", "Events", "RespectCycle",
+            "Playtime", "Contracts", "Briefcases", "CrackSafe", "Presents", "Tournament", "Crates", "Operations", "Events", "RespectCycle",
         };
 
         public static readonly List<Rule> Rules = new List<Rule>

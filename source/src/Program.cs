@@ -19,7 +19,7 @@ namespace IdleMafiaBot
     static class Program
     {
 
-        public const string Version = "2.0.8";
+        public const string Version = "2.0.9";
 
         public static bool Whale;
 

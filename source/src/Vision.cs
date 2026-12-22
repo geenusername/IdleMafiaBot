@@ -121,7 +121,11 @@ namespace IdleMafiaBot
             return n == 0 ? 0 : (double)hit / n;
         }
 
-        public bool LooksEmpty()
+        public bool LooksEmpty() { return WhiteShare() >= 0.3; }
+
+        public bool AllWhite() { return WhiteShare() >= 0.97; }
+
+        double WhiteShare()
         {
             int white = 0, n = 0;
             for (int i = 0; i < 48; i++)
@@ -131,7 +135,7 @@ namespace IdleMafiaBot
                     n++;
                     if (px[k] >= 250 && px[k + 1] >= 250 && px[k + 2] >= 250) white++;
                 }
-            return white * 10 >= n * 3;
+            return (double)white / n;
         }
 
         public bool TopBarDrawn()

@@ -128,7 +128,9 @@ namespace IdleMafiaBot
             {
                 var spot = Rectangle.Intersect(Rectangle.FromLTRB(area.Left, area.Top + area.Height * 40 / 100, area.Left + (int)(area.Width * 0.70), area.Top + area.Height * 90 / 100), area);
                 if (spot.Width > 10 && spot.Height > 10)
-                    foreach (var t in new[] { Tuple.Create(s + 1, Prep.None), Tuple.Create(Math.Min(4, s + 2), Prep.None) }.Distinct())
+
+                    foreach (var t in new[] { Tuple.Create(s + 1, Prep.None), Tuple.Create(Math.Min(4, s + 2), Prep.None), Tuple.Create(Math.Max(1, s - 1), Prep.None),
+                                              Tuple.Create(Math.Max(1, s - 1), Prep.DarkText), Tuple.Create(1, Prep.None) }.Distinct())
                     {
                         var again = Ocr.Read(f, spot, t.Item1, t.Item2);
 

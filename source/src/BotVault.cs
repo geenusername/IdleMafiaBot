@@ -142,6 +142,16 @@ namespace IdleMafiaBot
                 nextVault = now.AddHours(1);
                 return false;
             }
+            if (r.NotTaken)
+            {
+
+                S.VaultGiven = before;
+                SaveSettings();
+                Log("Family vault: DONATE pressed for " + what + ", but nothing was taken (" + r.Proof + ") - not counted, again in 30 minutes");
+                game.Snapshot("family vault donate not taken", 60);
+                nextVault = now.AddMinutes(30);
+                return false;
+            }
             long c, g;
             VaultGivenNow(S.VaultGiven, now, S.VaultPer, out c, out g);
             string sofar = (S.VaultPer == VaultEvery.Week ? "this week's " : "today's ") + (gold ? g + " of " + GoldBars(S.VaultGold) : M(c) + " of " + M(S.VaultCash));

@@ -142,6 +142,8 @@ namespace IdleMafiaBot
                 if (w0 == null) break;
                 if (card.Feed == null) { game.Snapshot("animal feed not found", 60); break; }
                 if (card.Hunger >= 80) break;
+
+                if (card.Food == 0) break;
                 int hungerBefore = card.Hunger, foodBefore = card.Food;
                 game.PressFeed(card);
                 if (fed == 0) game.Snapshot("animal fed", 0, true, false);
@@ -210,7 +212,7 @@ namespace IdleMafiaBot
             game.Snapshot("animal trained", 0, true, false);
 
             bool still = true;
-            for (int look = 0; look < 5 && still; look++)
+            for (int look = 0; look < 10 && still; look++)
             {
                 if (look > 0) game.Wait(1000);
                 using (var f = game.Capture())

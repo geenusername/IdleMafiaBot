@@ -17,7 +17,7 @@ namespace IdleMafiaBot
         static readonly string[] Bools = (@"Jobs Heists HeistsFamilyOnly StartHeists Bosses BossWeakestFirst Fights WarTargetsOnly WhaleHunt GlobalBoss GlobalBossConsumables CrewFill CrewSlots
             CrewReroll TrainCrew Animals AnimalFeed AnimalTrain AnimalBuyFood AnimalBuyCrates FamilyWatch Takedown TakedownRecall GiveStamina DefendTerritory DefendHeal Fortify FortifyGold VaultDonate Properties
             SafehouseUpgrade Bank SpendPoints ShopBuy ShopWithdraw
-            EquipBest MarketRelist Playtime Contracts Crates Briefcases CrackSafe Tournament TrickOrTreat Events Operations
+            EquipBest MarketRelist Playtime Contracts Crates Briefcases CrackSafe Presents Tournament TrickOrTreat Events Operations
             ScoutFights RememberPlayers OnlyFightsSpendAll CrewAutoRoll RerollsFirst GameStats ShopPing
             Rejoin KeepAlive PlayHours
             DiscordProblems DiscordRarity DiscordProperty DiscordSummary DiscordLevel DiscordBoss DiscordGlobalBoss DiscordShipment DiscordBigWin DiscordDaily RemoteControl ShareShots DiscordPresence Leaderboard RecruitOn").Split((char[])null, StringSplitOptions.RemoveEmptyEntries);

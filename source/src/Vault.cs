@@ -39,6 +39,7 @@ namespace IdleMafiaBot
         public bool Pressed;
         public bool Confirmed;
         public bool Refused;
+        public bool NotTaken;
         public string Why = "";
         public string Toast;
         public string Proof = "";
@@ -322,6 +323,15 @@ namespace IdleMafiaBot
                     else if (after != null && !gold && totalCash >= 0 && after.TotalCash > totalCash) { r.Confirmed = true; r.Proof = "the total went from " + SafehouseInfo.Money(totalCash) + " to " + SafehouseInfo.Money(after.TotalCash); }
                     else if (!gold && before.Cash >= 0 && now.Cash >= 0 && before.Cash - now.Cash >= amount * 0.5) { r.Confirmed = true; r.Proof = "the cash on hand went from " + SafehouseInfo.Money(before.Cash) + " to " + SafehouseInfo.Money(now.Cash); }
                     else if (VaultRefused(toast) && after != null && (gold ? totalGold >= 0 && after.TotalGold == totalGold : totalCash >= 0 && after.TotalCash == totalCash)) r.Refused = true;
+
+                    else if (!gold && toast == null && before.Cash >= 0 && now.Cash >= 0 && amount >= before.Cash * 0.2 && before.Cash - now.Cash < amount * 0.5)
+                    {
+                        Wait(2500);
+                        Header later;
+                        using (var f = Capture()) later = ReadHeader(f);
+                        if (later.Cash >= 0 && before.Cash - later.Cash >= amount * 0.5) { r.Confirmed = true; r.Proof = "the cash on hand went from " + SafehouseInfo.Money(before.Cash) + " to " + SafehouseInfo.Money(later.Cash); }
+                        else if (later.Cash >= 0 && (after == null || totalCash < 0 || after.TotalCash <= totalCash)) { r.NotTaken = true; r.Proof = "the cash on hand still " + SafehouseInfo.Money(later.Cash); }
+                    }
                 }
                 return r;
             }

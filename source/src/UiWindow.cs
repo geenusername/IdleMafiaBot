@@ -1003,7 +1003,7 @@ namespace IdleMafiaBot
             { "family", new[] { "sw_FamilyWatch" } }, { "game stats", new[] { "sw_GameStats" } }, { "takedown", new[] { "sw_Takedown" } }, { "give stamina", new[] { "sw_GiveStamina" } },
             { "properties", new[] { "sw_Properties" } }, { "bank", new[] { "sw_Bank" } }, { "safehouse upgrade", new[] { "sw_SafehouseUpgrade" } },
             { "skill points", new[] { "sw_SpendPoints" } }, { "playtime rewards", new[] { "sw_Playtime" } }, { "contracts", new[] { "sw_Contracts" } },
-            { "operations", new[] { "sw_Operations" } }, { "briefcases", new[] { "sw_Briefcases" } }, { "crack the safe", new[] { "sw_CrackSafe" } }, { "tournament", new[] { "sw_Tournament" } }, { "trick or treat", new[] { "sw_TrickOrTreat" } }, { "global boss", new[] { "sw_GlobalBoss" } }, { "events", new[] { "sw_Events" } },
+            { "operations", new[] { "sw_Operations" } }, { "briefcases", new[] { "sw_Briefcases" } }, { "crack the safe", new[] { "sw_CrackSafe" } }, { "presents", new[] { "sw_Presents" } }, { "tournament", new[] { "sw_Tournament" } }, { "trick or treat", new[] { "sw_TrickOrTreat" } }, { "global boss", new[] { "sw_GlobalBoss" } }, { "events", new[] { "sw_Events" } },
             { "animals", new[] { "sw_Animals" } }, { "relist", new[] { "sw_MarketRelist" } }, { "fortify", new[] { "sw_Fortify" } }, { "vault", new[] { "sw_VaultDonate" } },
             { "gear", new[] { "sw_EquipBest", "sw_Crates", "sw_ShopBuy" } }, { "gear back", new[] { "sw_EquipBest" } },
         };
@@ -1078,12 +1078,12 @@ namespace IdleMafiaBot
             new KeyValuePair<string, string[]>("Crew", new[] { "sw_CrewFill", "tile_Reroll", "sw_TrainCrew", "sw_EquipBest", "sw_Animals" }),
             new KeyValuePair<string, string[]>("Family", new[] { "sw_FamilyWatch", "sw_Takedown", "sw_GiveStamina", "sw_DefendTerritory", "sw_Fortify", "sw_VaultDonate", "sw_GameStats" }),
             new KeyValuePair<string, string[]>("Cash", new[] { "sw_Properties", "sw_SafehouseUpgrade", "sw_Bank", "sw_SpendPoints", "sw_ShopBuy", "sw_MarketRelist" }),
-            new KeyValuePair<string, string[]>("Rewards", new[] { "sw_Playtime", "sw_Contracts", "sw_Briefcases", "sw_CrackSafe", "sw_Tournament", "sw_Crates", "sw_Operations" }),
+            new KeyValuePair<string, string[]>("Rewards", new[] { "sw_Playtime", "sw_Contracts", "sw_Briefcases", "sw_CrackSafe", "sw_Presents", "sw_Tournament", "sw_Crates", "sw_Operations" }),
         };
 
         static readonly string[] AllTasks = TaskGroups.SelectMany(g => g.Value).Concat(new[] { "sw_Events" }).ToArray();
 
-        static readonly string[] RewardSwitches = { "sw_Playtime", "sw_Contracts", "sw_Briefcases", "sw_CrackSafe", "sw_Tournament", "sw_Crates" };
+        static readonly string[] RewardSwitches = { "sw_Playtime", "sw_Contracts", "sw_Briefcases", "sw_CrackSafe", "sw_Presents", "sw_Tournament", "sw_Crates" };
 
         static readonly Dictionary<string, string> FoldedInto = new Dictionary<string, string>
         {
@@ -1095,7 +1095,7 @@ namespace IdleMafiaBot
         const string CrewTile = "CrewTile";
 
         static readonly string[] Starter = { "sw_Jobs", "sw_Heists", "sw_Bosses", "sw_GlobalBoss", "sw_CrewFill", "sw_FamilyWatch", "sw_Takedown",
-            "sw_GiveStamina", "sw_Properties", "sw_Bank", "sw_SafehouseUpgrade", "sw_SpendPoints", "sw_Playtime", "sw_Contracts", "sw_Briefcases", "sw_CrackSafe", "sw_Tournament",
+            "sw_GiveStamina", "sw_Properties", "sw_Bank", "sw_SafehouseUpgrade", "sw_SpendPoints", "sw_Playtime", "sw_Contracts", "sw_Briefcases", "sw_CrackSafe", "sw_Presents", "sw_Tournament",
             "sw_Crates", "sw_EquipBest", "sw_Events", "sw_Operations", "sw_Animals" };
 
         static readonly Tuple<string, string, string[]>[] QuickStarts =
@@ -4568,7 +4568,7 @@ namespace IdleMafiaBot
             if (u.StartsWith("lucky briefcases: a free pick")) return Collector;
             if (u.StartsWith("discord")) return Don;
             if (u.StartsWith("crack the safe") && Regex.IsMatch(u, @"safe in \d+ guess") && !u.Contains("not crack")) return Collector;
-            if (u.StartsWith("lucky briefcases") || u.StartsWith("crack the safe") || u.StartsWith("tournament") || u.StartsWith("events:") || u.StartsWith("global boss")) return Don;
+            if (u.StartsWith("lucky briefcases") || u.StartsWith("crack the safe") || u.StartsWith("presents") || u.StartsWith("tournament") || u.StartsWith("events:") || u.StartsWith("global boss")) return Don;
             if (u.StartsWith("check") || u.StartsWith("--- check") || u.Contains("game check") || u.StartsWith("set up from") || u.Contains("the game's menu")) return Don;
 
             if (u.StartsWith("properties") || u.StartsWith("safehouse: upgrade") || u.StartsWith("safehouse: saving")) return Landlord;

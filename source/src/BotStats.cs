@@ -260,6 +260,7 @@ namespace IdleMafiaBot
             add(waits && S.Contracts, "Contracts", nextContracts);
             add(waits && S.Briefcases, "Briefcases", nextBriefcases);
             add(waits && S.CrackSafe, "Crack the Safe", nextSafe);
+            add(waits && S.Presents, "Presents", nextPresents);
             add(waits && S.Tournament, "Tournament", nextTourney);
             add(macro && S.Properties, "Properties", nextProperties);
             add(macro && ShopOn(), "Shop", nextShop);

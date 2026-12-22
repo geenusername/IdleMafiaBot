@@ -122,6 +122,21 @@ namespace IdleMafiaBot
                     v.Cash = Label(mid, "CASH ON HAND");
                     if (v.Cash != null) break;
                 }
+
+                if (v.Cash == null)
+                {
+                    var money = new System.Text.RegularExpressions.Regex(@"^\$\s?[0-9OoIlS]{1,3}(?:[.,][0-9OoIlS]{1,3})*\s?[KMBT]?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    foreach (int s in new[] { scale, scale + 1, 1 }.Distinct().Where(s => s >= 1))
+                    {
+                        var amount = Ocr.Read(f, new Rectangle(x0, 0, Math.Max(40, any.Box.X - x0), topH), s, Prep.None)
+                                        .Where(l => money.IsMatch(l.Text.Trim()) && l.Box.Y < topH / 2 && l.Box.Height >= any.Box.Height)
+                                        .OrderBy(l => l.Box.Y).FirstOrDefault();
+                        if (amount == null) continue;
+                        int lh = any.Box.Height, top0 = Math.Max(0, amount.Box.Y - lh - Math.Max(2, lh / 2));
+                        v.Cash = new OcrLine { Text = "CASH ON HAND", Box = new Rectangle(amount.Box.X, top0, Math.Max(amount.Box.Width, lh * 8), Math.Max(1, amount.Box.Y - 2 - top0)) };
+                        break;
+                    }
+                }
             }
 
             if (v.Energy != null && v.Health != null) v.HeaderScale = (v.Health.CenterY - v.Energy.CenterY) / 69.0;

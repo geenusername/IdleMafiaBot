@@ -338,7 +338,7 @@ namespace IdleMafiaBot
             {
 
                 var centre = kind;
-                if (centre == null && level != null)
+                if (level != null)
                 {
                     var end = lines.Where(l => l.Box.X > level.Box.Right && l.Box.X < level.Box.X + 34 * level.Box.Height && Math.Abs(l.CenterY - level.CenterY) <= level.Box.Height / 2
                                                && (Parse.Key(l.Text).EndsWith(Parse.Key("LEVEL")) || Parse.Key(l.Text).EndsWith(Parse.Key("EXP")))).FirstOrDefault();

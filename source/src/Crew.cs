@@ -1634,6 +1634,17 @@ namespace IdleMafiaBot
 
         public CrewRow EmptyRowWithHires()
         {
+
+            for (int i = 0; i < 2; i++)
+            {
+                ScrollPage(0.62, -1);
+                Wait(350);
+                using (var f = Capture())
+                {
+                    var r = ReadCrew(f).Rows.FirstOrDefault(x => x.Empty && x.Hire.Any(b => b != null));
+                    if (r != null) return r;
+                }
+            }
             var p = CrewListEnd(-1);
             return p.Rows.Where(r => r.Empty && r.Hire.Any(b => b != null)).LastOrDefault();
         }
@@ -2236,9 +2247,9 @@ namespace IdleMafiaBot
                 return -1;
             }
 
-            for (int look = 0; look < 3 && offer.Price <= 0; look++)
+            for (int look = 0; look < 6 && offer.Price <= 0; look++)
             {
-                Wait(400);
+                Wait(500);
                 TrainWindow again;
                 using (var f = Capture()) again = ReadTrainWindow(f);
                 if (again != null && again.Train != null && again.Price > 0) offer = again;

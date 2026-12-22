@@ -587,6 +587,16 @@ namespace IdleMafiaBot
             page.Attack = lines.Where(l => Parse.Key(l.Text) == "ATTACK" && l.CenterY > area.Y + area.Height / 2 && l.CenterX < area.X + area.Width / 2)
                                .OrderBy(l => l.Box.Y).FirstOrDefault();
 
+            if (page.Attack == null)
+            {
+                var spot = Rectangle.FromLTRB(area.Left, area.Top + area.Height / 2, area.Left + area.Width / 2, area.Bottom);
+                foreach (var t in new[] { Tuple.Create(2, Prep.None), Tuple.Create(2, Prep.DarkText), Tuple.Create(1, Prep.None) })
+                {
+                    page.Attack = Ocr.Read(f, spot, t.Item1, t.Item2).Where(l => Parse.Key(l.Text) == "ATTACK").OrderBy(l => l.Box.Y).FirstOrDefault();
+                    if (page.Attack != null) break;
+                }
+            }
+
             if ((word != "ENDS" && page.Attack == null) || all.Contains(Parse.Key("RULINGFAMILY")) || all.Contains("CHANGEDHANDS"))
             {
                 page.Page = false;
@@ -624,8 +634,11 @@ namespace IdleMafiaBot
             foreach (var c in lines.Where(l => Parse.Key(l.Text) == claim))
             {
                 int h = Math.Max(10, c.Box.Height);
-                if (ready || lines.Any(d => Parse.Key(d.Text) == drops && d.Box.Y >= c.Box.Y && d.Box.Y - c.Box.Bottom < 2 * h && Math.Abs(d.CenterX - c.CenterX) < 4 * h)) return c;
+                if (lines.Any(d => Parse.Key(d.Text) == drops && d.Box.Y >= c.Box.Y && d.Box.Y - c.Box.Bottom < 2 * h && Math.Abs(d.CenterX - c.CenterX) < 4 * h)) return c;
             }
+
+            var down = lines.FirstOrDefault(l => Parse.Key(l.Text).Contains("TAKENDOWN"));
+            if (ready) return lines.Where(l => Parse.Key(l.Text) == claim && !l.Text.Contains(")") && (down == null || l.Box.Y > down.Box.Bottom)).OrderByDescending(l => l.Box.Y).FirstOrDefault();
             return null;
         }
 
@@ -635,9 +648,18 @@ namespace IdleMafiaBot
         {
             var got = new List<string>();
             var head = lines.FirstOrDefault(l => Parse.Key(l.Text).Contains(Parse.Key("YOU RECEIVED")));
-            if (head == null) return got;
-            int h = Math.Max(10, head.Box.Height);
-            Func<OcrLine, bool> inBox = l => l.Box.Y > head.Box.Bottom + 3 * h && l.Box.Y < head.Box.Bottom + 16 * h && Math.Abs(l.CenterX - head.CenterX) < 12 * h;
+            Rectangle hb = head == null ? Rectangle.Empty : head.Box;
+            if (head == null)
+            {
+
+                var down = lines.FirstOrDefault(l => Parse.Key(l.Text).Contains("TAKENDOWN"));
+                var total = down == null ? null : lines.FirstOrDefault(l => Parse.Key(l.Text).EndsWith(Parse.Key("TOTAL ATTACKS")) && l.Box.Y > down.Box.Bottom
+                                                                            && l.Box.Y - down.Box.Bottom < 8 * Math.Max(10, down.Box.Height) && Math.Abs(l.CenterX - down.CenterX) < down.Box.Width);
+                if (total == null || lines.Any(l => Parse.Key(l.Text).Contains(Parse.Key("CLAIM DROPS")))) return got;
+                hb = new Rectangle(total.Box.X, total.Box.Y + 3 * total.Box.Height, total.Box.Width, total.Box.Height);
+            }
+            int h = Math.Max(10, hb.Height), hx = hb.X + hb.Width / 2;
+            Func<OcrLine, bool> inBox = l => l.Box.Y > hb.Bottom + 3 * h && l.Box.Y < hb.Bottom + 16 * h && Math.Abs(l.CenterX - hx) < 12 * h;
             var counts = lines.Where(l => inBox(l) && BossDropCountRx.IsMatch(l.Text.Trim())).ToList();
             var taken = new HashSet<OcrLine>();
             foreach (var name in lines.Where(l => inBox(l) && !counts.Contains(l)).OrderBy(l => l.Box.Y / (2 * h)).ThenBy(l => l.Box.X))
@@ -689,8 +711,13 @@ namespace IdleMafiaBot
         {
             none = false;
             if (!OpenTab(Tab.Inventory)) return null;
-            OcrLine tab;
-            using (var f = Capture()) tab = FindInventoryTab(f, "MISC");
+            OcrLine tab = null;
+            for (int look = 0; look < 3 && tab == null; look++)
+            {
+
+                if (look > 0 && !CloseTerritoryToasts()) Wait(1200);
+                using (var f = Capture()) tab = FindInventoryTab(f, "MISC");
+            }
             if (tab == null) { log("Consumables: couldn't find the MISC tab in the inventory"); Snapshot("inventory without misc tab", 60); return null; }
             Press(tab, 900);
             var names = stamina ? StaminaItems : HealthItems;
