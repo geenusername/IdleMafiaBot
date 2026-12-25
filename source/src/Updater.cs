@@ -240,7 +240,8 @@ namespace IdleMafiaBot
                 catch (WebException e)
                 {
                     var r = e.Response as HttpWebResponse;
-                    if (r == null) throw new Exception("couldn't reach " + who + ": " + e.Message);
+                    if (r == null) throw new Exception(who == "afkmacro.com" && License.SiteBlocked() ? "something on this PC or its internet (a VPN, ad blocker, antivirus or DNS filter) blocks afkmacro.com"
+                                                                  : "couldn't reach " + who + ": " + e.Message);
                     using (r) throw new Exception(who + " answered " + (int)r.StatusCode + (r.StatusCode == (HttpStatusCode)403 && who == "GitHub" ? " (asked too often, try again in an hour)" : ""));
                 }
                 using (resp)

@@ -26,7 +26,7 @@ namespace IdleMafiaBot
             public OcrLine Back, Visit;
             public List<Present> Presents = new List<Present>();
             public int StealsLeft = -1, StealsMax = -1;
-            public int Silver = -1, Golden = -1;
+            public int Silver = -1, Golden = -1, Gain = -1;
             public string Next = "";
             public string Lines = "";
             public bool Covered;
@@ -38,6 +38,7 @@ namespace IdleMafiaBot
             public string Size = "";
             public bool Grown;
             public bool Robbed;
+            public bool Shut;
             public OcrLine Open, Steal;
             public string Lines = "";
         }
@@ -117,6 +118,9 @@ namespace IdleMafiaBot
             }
             foreach (var l in lines.Where(l => l.Box.Y < topBand))
             {
+
+                var gain = Regex.Match(l.Text, @"^\W*\+\s*([0-9OIl]{1,3})\s*(SI[LI]VER|[GC]O[LI]DEN)\s*BE[LI]", RegexOptions.IgnoreCase);
+                if (gain.Success) { page.Gain = PresentNum(gain.Groups[1].Value); continue; }
                 var m = SilverRx.Match(l.Text);
                 if (m.Success && page.Silver < 0) page.Silver = PresentNum(m.Groups[1].Value);
                 m = GoldenRx.Match(l.Text);
@@ -168,7 +172,9 @@ namespace IdleMafiaBot
             w.Grown = inside.Any(l => Regex.IsMatch(Parse.Key(l.Text), "GROWN$") || Parse.Key(l.Text).Contains("YGROWN"));
             w.Open = inside.FirstOrDefault(l => Parse.Key(l.Text) == "OPEN");
             w.Robbed = inside.Any(l => Parse.Key(l.Text).Contains("AIREADYROBBED") || Parse.Key(l.Text).Contains("ROBBEDTHISPIAYER"));
-            w.Steal = w.Robbed ? null : inside.FirstOrDefault(l => Parse.Key(l.Text) == "STEAI");
+
+            w.Shut = inside.Any(l => { string t = Parse.Key(l.Text); return t.Contains("TREEPROTECTED") || t.Contains("ENOUGHFORTODAY") || t.Contains("STOIENFROM"); });
+            w.Steal = w.Robbed || w.Shut ? null : inside.FirstOrDefault(l => Parse.Key(l.Text) == "STEAI");
             return w;
         }
 

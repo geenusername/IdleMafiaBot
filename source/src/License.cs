@@ -98,7 +98,7 @@ namespace IdleMafiaBot
                 if (o != null) { body = o("/api/key", Json(key, product, pc, nonce)); code = body == null ? 0 : 200; if (body == null) throw new Exception("offline"); }
                 else body = Encoding.UTF8.GetString(Post("/api/key", Json(key, product, pc, nonce), out code, out head));
             }
-            catch (Exception e) { message = "Couldn't reach afkmacro.com (" + e.Message + ")."; return Outcome.Offline; }
+            catch (Exception e) { message = Unreached(e); return Outcome.Offline; }
             if (Regex.IsMatch(body, "\"ok\"\\s*:\\s*true"))
             {
                 string time = Field(body, "time"), sig = Field(body, "sig");
@@ -414,7 +414,7 @@ namespace IdleMafiaBot
             int code;
             string body;
             try { body = AskSite("/api/signin", "{\"do\":\"start\",\"code\":\"" + si.Code + "\",\"poll\":\"" + si.Poll + "\",\"pc\":\"" + PcHash() + "\"}", out code); }
-            catch (Exception e) { message = "Couldn't reach afkmacro.com (" + e.Message.TrimEnd('.') + ")."; return null; }
+            catch (Exception e) { message = Unreached(e); return null; }
             if (Regex.IsMatch(body, "\"ok\"\\s*:\\s*true")) return si;
             message = Field(body, "why") == "busy" ? "Too many sign-ins from here. Try again in an hour." : "afkmacro.com didn't take the sign-in (" + code + "). Try again later.";
             return null;
@@ -426,7 +426,7 @@ namespace IdleMafiaBot
             int code;
             string body;
             try { body = AskSite("/api/signin", "{\"do\":\"poll\",\"code\":\"" + si.Code + "\",\"poll\":\"" + si.Poll + "\"}", out code); }
-            catch (Exception e) { message = "Couldn't reach afkmacro.com (" + e.Message.TrimEnd('.') + ")."; return SignInState.Offline; }
+            catch (Exception e) { message = Unreached(e); return SignInState.Offline; }
             string state = Field(body, "state");
             if (state == "pending") return SignInState.Waiting;
             if (state == "done")
@@ -475,7 +475,7 @@ namespace IdleMafiaBot
             int code;
             string body;
             try { body = AskSite("/api/session", "{\"do\":\"check\",\"session\":\"" + s.Item1 + "\",\"pc\":\"" + pc + "\",\"nonce\":\"" + nonce + "\"}", out code); }
-            catch (Exception e) { message = "Couldn't reach afkmacro.com (" + e.Message.TrimEnd('.') + ")."; return Outcome.Offline; }
+            catch (Exception e) { message = Unreached(e); return Outcome.Offline; }
             if (Regex.IsMatch(body, "\"ok\"\\s*:\\s*true"))
             {
                 string p = Field(body, "products") ?? "", time = Field(body, "time"), sig = Field(body, "sig");
@@ -547,7 +547,7 @@ namespace IdleMafiaBot
             int code;
             string body;
             try { body = AskSite("/api/session", "{\"do\":\"link\",\"session\":\"" + s.Item1 + "\",\"pc\":\"" + PcHash() + "\",\"key\":\"" + CleanKey(key) + "\"}", out code); }
-            catch (Exception e) { return "Couldn't reach afkmacro.com (" + e.Message.TrimEnd('.') + ")."; }
+            catch (Exception e) { return Unreached(e); }
             if (Regex.IsMatch(body, "\"ok\"\\s*:\\s*true"))
             {
                 if (log != null) log("Pro: the key now goes with the Discord account " + s.Item2);
@@ -626,6 +626,41 @@ namespace IdleMafiaBot
         {
             var m = Regex.Match(json ?? "", "\"" + name + "\"\\s*:\\s*\"([^\"]*)\"");
             return m.Success ? m.Groups[1].Value : null;
+        }
+
+        internal static string Unreached(Exception e)
+        {
+
+            for (var x = e; x != null; x = x.InnerException)
+            {
+                var web = x as WebException;
+                if (web != null && (web.Status == WebExceptionStatus.SecureChannelFailure || web.Status == WebExceptionStatus.TrustFailure)) return SiteBlocked() ? BlockedWords : InsecureWords;
+            }
+            return SiteBlocked() ? BlockedWords : "Couldn't reach afkmacro.com (" + e.Message.TrimEnd('.') + ").";
+        }
+
+        internal const string BlockedWords = "Something on this PC or its internet blocks afkmacro.com. Allow it in your VPN, ad blocker or antivirus, "
+            + "or set the DNS server in Windows to 8.8.8.8, then try again.";
+
+        internal const string InsecureWords = "Something on this PC or its internet breaks the secure connection to afkmacro.com. It's often an antivirus, "
+            + "a VPN or the internet provider. Check that the PC's date and time are right, allow afkmacro.com there or try another network, then try again.";
+
+        internal static Func<string, IPAddress[]> LookupOverride;
+
+        internal static bool SiteBlocked()
+        {
+            var a = Lookup("afkmacro.com");
+            if (a != null && a.Length > 0) return a.All(x => x.Equals(IPAddress.Any) || x.Equals(IPAddress.IPv6Any) || IPAddress.IsLoopback(x) || x.ToString() == "94.140.14.33");
+            var other = Lookup("github.com");
+            return other != null && other.Length > 0;
+        }
+
+        static IPAddress[] Lookup(string name)
+        {
+            var o = LookupOverride;
+            if (o != null) return o(name);
+            try { return Dns.GetHostAddresses(name); }
+            catch (Exception) { return null; }
         }
 
         static byte[] Post(string path, string json, out int code, out WebHeaderCollection headers)

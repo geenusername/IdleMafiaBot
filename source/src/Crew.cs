@@ -552,6 +552,13 @@ namespace IdleMafiaBot
             return want > 0 && Math.Abs(price - 10 * want) <= want * 0.01 ? want : price;
         }
 
+        internal static double HireDollarOne(string text, int kind, double cheaper)
+        {
+            var m = Regex.Match(text ?? "", @"^\s*" + (kind == 1 ? "PROFESSIONAL" : "ELITE") + @"\s*5([0-9.,]*\s*[MB])\s*$", RegexOptions.IgnoreCase);
+            double v;
+            return m.Success && cheaper > 0 && Parse.Money("$1" + m.Groups[1].Value, out v) && Math.Abs(v - cheaper * 1000) <= v * 0.001 ? v : -1;
+        }
+
         internal static double EliteB8(string digits, double professional, double street)
         {
             digits = (digits ?? "").Trim();
@@ -629,6 +636,8 @@ namespace IdleMafiaBot
             {
                 int gh = Math.Max(8, l.Box.Height);
                 return (weaponHead != null && l.Box.Right > weaponHead.Box.X)
+
+                       || lines.Any(u => u != l && u.Box.Right < l.Box.X && Math.Abs(u.CenterY - l.CenterY) <= 4 * gh && (Parse.Key(u.Text).EndsWith("ATTACK") || Parse.Key(u.Text).EndsWith(Parse.Key("DEFENSE"))))
                        || lines.Any(u => u != l && Regex.IsMatch(Parse.Key(u.Text), "^(WEAPON|ARMOR|VEHICIE)$") && u.Box.Y >= l.Box.Bottom - 3
                                          && u.Box.Y <= l.Box.Bottom + gh && Math.Abs(u.Box.X - l.Box.X) <= gh)
                        || lines.Any(u => u != l && Math.Abs(u.CenterY - l.CenterY) <= gh / 2 && Math.Abs(u.Box.X - l.Box.X) > 4 * gh
@@ -693,6 +702,17 @@ namespace IdleMafiaBot
                         if (!Parse.Money("$" + m.Groups[2].Value, out price) || price < 1000) { if (t == 2) eliteB8.Add(Tuple.Create(l, m.Groups[2].Value)); continue; }
                         row.Hire[t] = l; row.HirePrice[t] = price; row.HireGold[t] = GoldFace(f, l.Box);
                     }
+
+                    for (int t = 1; t < 3; t++)
+                        if (row.Hire[t] == null && row.Hire[t - 1] != null)
+                            foreach (var l in dark.Concat(lines).Where(l => l.CenterY >= a.CenterY - h && l.CenterY < hiresEnd))
+                            {
+                                double price = HireDollarOne(l.Text, t, row.HirePrice[t - 1]);
+                                if (price <= 0) continue;
+                                row.Hire[t] = new OcrLine { Text = (t == 1 ? "PROFESSIONAL " : "ELITE ") + "$1" + Regex.Match(l.Text, @"5([0-9.,]*\s*[MB])\s*$", RegexOptions.IgnoreCase).Groups[1].Value, Box = l.Box };
+                                row.HirePrice[t] = price; row.HireGold[t] = GoldFace(f, l.Box);
+                                break;
+                            }
 
                     for (int t = 1; t < 3; t++) if (row.Hire[t] != null && row.Hire[t - 1] != null) row.HirePrice[t] = HirePointBack(row.HirePrice[t], row.HirePrice[t - 1]);
 

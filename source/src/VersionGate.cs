@@ -9,6 +9,7 @@ namespace IdleMafiaBot
     sealed partial class Bot
     {
         internal static string MinVersionUrl = "https://afkmacro.com/min-version.json";
+        internal static string MinVersionGitHubUrl = "https://raw.githubusercontent.com/geenusername/IdleMafiaBot/main/min-version.json";
         const int MinVersionGraceDays = 3;
         DateTime nextVersionGate;
 
@@ -30,20 +31,24 @@ namespace IdleMafiaBot
                 return "This version (" + Updater.Short(mine) + ") is too old to play. Update to " + Updater.Short(min) + " or newer with Settings, Check for updates, or from afkmacro.com";
             }
             if (lastOk == DateTime.MinValue || now - lastOk <= TimeSpan.FromDays(MinVersionGraceDays)) return null;
-            return "The macro couldn't reach afkmacro.com for " + MinVersionGraceDays + " days to check its version. Connect to the internet and press Start again";
+            return "The macro couldn't reach afkmacro.com or GitHub for " + MinVersionGraceDays + " days to check its version. Check your internet, or turn off the VPN, ad blocker or DNS filter that blocks them, and press Start again";
+        }
+
+        internal static string MinVersionAnswer(Func<string, string> get)
+        {
+            foreach (string url in new[] { MinVersionUrl, MinVersionGitHubUrl })
+            {
+                try { return get(url) ?? ""; }
+                catch (Exception e) { if (e.Message.Contains("answered 404")) return ""; }
+            }
+            return null;
         }
 
         string VersionGate()
         {
             var now = DateTime.UtcNow;
             nextVersionGate = now.AddHours(6);
-            string answer = null;
-            try { answer = Encoding.UTF8.GetString(Updater.Get(MinVersionUrl, 1 << 16, false)); }
-            catch (Exception e)
-            {
-
-                if (e.Message.Contains("404")) answer = "";
-            }
+            string answer = MinVersionAnswer(u => Encoding.UTF8.GetString(Updater.Get(u, 1 << 16, false)));
             DateTime lastOk;
             if (!DateTime.TryParse(S.VersionOkAt, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out lastOk)) lastOk = DateTime.MinValue;
             if (answer != null) { S.VersionOkAt = now.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture); SaveSettings(); }

@@ -14,7 +14,8 @@ Every part has its own switch.
 It only reads the screen and moves the mouse, like someone at your PC, and only while you leave the PC alone. It never
 changes Roblox, never asks for your password and never presses anything that costs Robux (the full list of buttons it
 never presses is on its Settings page). It only goes online for what you turn on (Discord, the phone remote, Help improve
-the macro, Pro and Whale Hunter's key) and when you press **Check for updates**. Which files go online is shown at
+the macro, Pro and Whale Hunter's key), when you press **Check for updates**, and at Start to see if your version may
+still play (afkmacro.com, or GitHub when that is blocked). Which files go online is shown at
 [afkmacro.com/idlemafia/source](https://afkmacro.com/idlemafia/source/).
 
 ## Download

@@ -52,6 +52,31 @@ namespace IdleMafiaBot
         [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint type);
         [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint thread);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern short VkKeyScanEx(char ch, IntPtr layout);
+        [DllImport("user32.dll")] public static extern short GetKeyState(int vk);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ToUnicodeEx(uint vk, uint scan, byte[] state, [Out] System.Text.StringBuilder text, int size, uint flags, IntPtr layout);
+
+        internal static bool KeyFor(char ch, IntPtr layout, bool caps, out byte vk, out bool shift)
+        {
+            vk = 0; shift = false;
+            short k = VkKeyScanEx(char.ToLowerInvariant(ch), layout);
+
+            if (k == -1 || (k & 0xFF) == 0xFF || ((k >> 8) & 6) != 0) return false;
+            vk = (byte)(k & 0xFF); shift = ((k >> 8) & 1) != 0;
+
+            if (!caps || !char.IsDigit(ch) || Writes(vk, shift, layout) == ch) return true;
+            if (Writes(vk, !shift, layout) == ch) shift = !shift;
+            return true;
+        }
+
+        static char Writes(byte vk, bool shift, IntPtr layout)
+        {
+            var state = new byte[256];
+            state[0x14] = 1;
+            if (shift) state[0x10] = state[0xA0] = 0x80;
+            var text = new System.Text.StringBuilder(8);
+
+            return ToUnicodeEx(vk, MapVirtualKey(vk, 0), state, text, text.Capacity, 4, layout) == 1 && text.Length > 0 ? text[0] : (char)0;
+        }
         [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll")] public static extern bool ClipCursor(IntPtr rect);
         [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
@@ -788,9 +813,8 @@ namespace IdleMafiaBot
                 bool shift = false;
                 if (vk >= 0x30 && vk <= 0x5A)
                 {
-
-                    short k = Native.VkKeyScanEx(char.ToLowerInvariant(ch), layout);
-                    if (k != -1 && (k & 0xFF) != 0xFF && ((k >> 8) & 6) == 0) { vk = (byte)(k & 0xFF); shift = ((k >> 8) & 1) != 0; }
+                    byte key;
+                    if (Native.KeyFor(ch, layout, (Native.GetKeyState(0x14) & 1) != 0, out key, out shift)) vk = key;
                 }
                 byte sc = (byte)Native.MapVirtualKey(vk, 0);
                 byte ssc = (byte)Native.MapVirtualKey(0x10, 0);

@@ -21,10 +21,11 @@ It's a macro, not an injection or exploit.
 
 ## What goes online
 
-Nothing by itself. Only what you switch on yourself, and only from the files marked "Goes online" on
+Only what you switch on yourself and a version check at Start, and only from the files marked "Goes online" on
 afkmacro.com/idlemafia/source/ (`Updater.cs`, `Discord.cs`, `DiscordLinks.cs`, `Stats.cs`, `Remote.cs`, `Phone.cs`,
 `PhoneSignIn.cs`, `License.cs`, `Share.cs`, `Crash.cs`, `Board.cs`, `Presence.cs`, `VersionGate.cs`, `ShopShare.cs`).
 
+- **At Start** it asks afkmacro.com, or GitHub when that is blocked, if your version may still play. It sends nothing about you.
 - **Check for updates** (Settings) only when you press it, only afkmacro.com and GitHub. It installs only an update
   signed with the release key.
 - **Sign in with Discord** sets up your Discord messages and stats card in our Discord. Or paste a webhook link of your own

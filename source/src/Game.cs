@@ -1136,6 +1136,9 @@ namespace IdleMafiaBot
 
             if (LevelFitsXp(h.Level, h.XpNext) == false) h.Level = -1;
 
+            int byXp = h.Xp >= 0 ? LevelByXp(h.XpNext) : -1;
+            if (byXp > 0) h.Level = byXp;
+
             if (h.Level < 0 && h.XpNext > 0 && h.Xp >= 0 && h.Xp < h.XpNext)
             {
                 int lv = Array.IndexOf(XpToNext, h.XpNext) + 1, a, b;
@@ -1385,8 +1388,25 @@ namespace IdleMafiaBot
 
         internal static bool? LevelFitsXp(int lv, int xpNext)
         {
-            if (lv < 1 || lv > XpToNext.Length || xpNext <= 0) return null;
+            if (lv < 1 || xpNext <= 0) return null;
+
+            if (lv >= 40 && xpNext >= 100 && xpNext < 3000) return false;
+            if (lv > XpToNext.Length) return null;
             return xpNext <= XpToNext[lv - 1] * 3;
+        }
+
+        internal static double XpAt(int lv) { return 1.90197 * Math.Pow(lv, 1.8) * Math.Pow(1.02, Math.Min(lv, 150)) * Math.Pow(1.03, Math.Max(0, lv - 150)); }
+
+        internal static int LevelByXp(int xpNext)
+        {
+            if (xpNext < 3200) return -1;
+            for (int lv = 40; lv <= 400; lv++)
+            {
+                double at = XpAt(lv);
+                if (Math.Abs(at - xpNext) <= Math.Max(1.5, at * 0.00006)) return lv;
+                if (at > xpNext * 1.01) break;
+            }
+            return -1;
         }
 
         static Func<int, int, bool> BadgeGold(Frame f)
@@ -1549,6 +1569,22 @@ namespace IdleMafiaBot
             return false;
         }
 
+        internal static bool LastDigitHidden(int known, int max) { return known >= 100 && max >= 10 && max == known / 10; }
+
+        internal void MaxFromUpgrades(int energy, int stamina, int health)
+        {
+            var up = new[] { energy, stamina, health };
+            for (int i = 0; i < 3; i++)
+            {
+                if (up[i] <= 0 || barMax[i] <= 0) continue;
+                bool hidden = up[i] >= 100 && barMax[i] >= 10 && barMax[i] < 100 && up[i] / 10 <= barMax[i] && up[i] / 10 >= barMax[i] * 6 / 10;
+                bool timer = barMax[i] == up[i] * 10 + 1 || barMax[i] == up[i] * 100 + 11;
+                if (!hidden && !timer) continue;
+                log("Bars: the " + new[] { "energy", "stamina", "health" }[i] + " bar's max read " + barMax[i] + ", your upgrades say " + up[i] + " - that one counts");
+                barMax[i] = up[i]; barShort[i] = 0;
+            }
+        }
+
         internal static bool MaxJumped(int known, int max) { return known > 0 && max > known * 3 / 2 + 5; }
 
         internal static bool TimerInMax(int known, int cur, int max, double fill, out int c, out int m)
@@ -1598,12 +1634,14 @@ namespace IdleMafiaBot
                     SlashLost(text, minMax, fill, knownMax, refuseLost, split);
 
                     var only = Regex.Match(text, @"[/|]\s*([0-9OoIlSB]{1,7})(?![0-9])");
-                    if (maxRead < 0 && only.Success && int.TryParse(Parse.Digits(only.Groups[1].Value), out m) && m >= minMax && !(refuseLost && (DigitLost(knownMax, m) || MaxJumped(knownMax, m) || MaxDropped(knownMax, m)))) { maxRead = m; maxRaw = text; }
+                    if (maxRead < 0 && only.Success && int.TryParse(Parse.Digits(only.Groups[1].Value), out m) && LastDigitHidden(knownMax, m)) { maxRead = knownMax; maxRaw = text; }
+                    else if (maxRead < 0 && only.Success && int.TryParse(Parse.Digits(only.Groups[1].Value), out m) && m >= minMax && !(refuseLost && (DigitLost(knownMax, m) || MaxJumped(knownMax, m) || MaxDropped(knownMax, m)))) { maxRead = m; maxRaw = text; }
                     continue;
                 }
 
                 int tc, tm;
                 if (TimerInMax(knownMax, c, m, fill, out tc, out tm)) { c = tc; m = tm; }
+                if (LastDigitHidden(knownMax, m)) m = knownMax;
                 if (refuseLost && (DigitLost(knownMax, m) || MaxJumped(knownMax, m) || MaxDropped(knownMax, m))) { lost = true; continue; }
                 if (maxRead < 0) { maxRead = m; maxRaw = text; }
                 if (fill >= 0 && !FitsFill(c, m, fill))
@@ -1649,6 +1687,7 @@ namespace IdleMafiaBot
             foreach (var p in picks)
             {
                 int c = p.Item1, m = p.Item2;
+                if (LastDigitHidden(knownMax, m)) m = knownMax;
                 if (m < minMax || c > m || !FitsFill(c, m, fill)) continue;
                 if (refuseLost && (DigitLost(knownMax, m) || MaxJumped(knownMax, m) || MaxDropped(knownMax, m))) continue;
                 split.Add(Tuple.Create(c, m, text));
@@ -2798,6 +2837,13 @@ namespace IdleMafiaBot
 
         public List<CityHeader> ReadCityHeaders(Frame f, List<OcrLine> lines = null)
         {
+
+            Func<Frame, int, int, bool> gold = (g, px, py) =>
+            {
+                if (GoldIsh(g, px, py)) return true;
+                var c = g.Pixel(px, py);
+                return c.R >= 170 && c.G >= 130 && c.B <= 135 && c.R - c.B >= 60 && c.R - c.G <= 70;
+            };
             var area = JobsArea(f);
             var result = new List<CityHeader>();
             foreach (var l in lines ?? Ocr.Read(f, area, 2, Prep.None))
@@ -2812,7 +2858,7 @@ namespace IdleMafiaBot
                 int y = l.CenterY, bestStart = -1, bestLen = 0, runStart = -1;
                 for (int x = area.Right - 2; x > l.Box.Right + 40; x--)
                 {
-                    if (GoldIsh(f, x, y)) { if (runStart < 0) runStart = x; }
+                    if (gold(f, x, y)) { if (runStart < 0) runStart = x; }
                     else if (runStart >= 0)
                     {
                         int len = runStart - x;
@@ -2827,8 +2873,8 @@ namespace IdleMafiaBot
                 for (int dx = -1; dx <= 1; dx++)
                 {
                     int up = 0, down = 0;
-                    while (up < 3 * bestLen && GoldIsh(f, cx + dx, y - up - 1)) up++;
-                    while (down < 3 * bestLen && GoldIsh(f, cx + dx, y + down + 1)) down++;
+                    while (up < 3 * bestLen && gold(f, cx + dx, y - up - 1)) up++;
+                    while (down < 3 * bestLen && gold(f, cx + dx, y + down + 1)) down++;
                     tall = Math.Max(tall, up + down + 1);
                 }
                 bool plus = tall >= Math.Max(6, bestLen * 0.6);
@@ -2845,13 +2891,26 @@ namespace IdleMafiaBot
         {
             var close = new HashSet<int>(fold);
             var want = new HashSet<int>(open.Where(c => !close.Contains(c)));
+            var seen = WalkCities(want, close, false);
+
+            var left = want.Where(c => !seen.Contains(c)).ToList();
+            if (left.Count == 0 || DateTime.UtcNow < citiesCloser) return seen;
+            citiesCloser = DateTime.UtcNow.AddHours(1);
+            seen.UnionWith(WalkCities(new HashSet<int>(left), new HashSet<int>(), true));
+            return seen;
+        }
+
+        DateTime citiesCloser = DateTime.MinValue;
+
+        HashSet<int> WalkCities(HashSet<int> want, HashSet<int> close, bool closer)
+        {
             var seen = new HashSet<int>();
             if (want.Count + close.Count == 0) return seen;
             int lastWanted = want.Concat(close).Max();
             JobsTop();
             MeasureNotch(new List<JobInfo>());
             string lastSeen = null;
-            int notches = ListNotches(6), clicks = 0;
+            int notches = closer ? Math.Max(1, ListNotches(6) / 2) : ListNotches(6), clicks = 0;
             for (int page = 0, pages = 150 / notches + 1; page < pages; page++)
             {
                 List<CityHeader> heads;
@@ -2862,6 +2921,7 @@ namespace IdleMafiaBot
                     area = JobsArea(f);
                     var lines = Ocr.Read(f, area, 2, Prep.None);
                     heads = ReadCityHeaders(f, lines);
+                    if (closer && !heads.Any(h => want.Contains(h.Index) && !seen.Contains(h.Index))) heads.AddRange(ReadCityHeaders(f, Ocr.Read(f, area, 3, Prep.Contrast)));
                     sig = string.Join(",", lines.Select(x => x.Text + "@" + x.Box.Y));
                 }
                 bool clicked = false;
@@ -5408,6 +5468,51 @@ namespace IdleMafiaBot
                     if (t.Length > 0) reads.Add(t);
                 }
             if (!reads.Any(t => AmountNumber(t) >= 0)) reads.AddRange(AmountLoneReads(f, box));
+
+            else if (reads.Count(t => { long n = AmountNumber(t); return n >= 10 && n % 10 == 1; }) >= 2)
+            {
+
+                var clean = AmountCursorless(f, box);
+                if (clean.Count >= 3 && AmountNumber(clean[0]) >= 0 && clean.All(t => AmountNumber(t) == AmountNumber(clean[0]))) return clean;
+                reads.AddRange(clean);
+            }
+            return reads;
+        }
+
+        internal static List<string> AmountCursorless(Frame f, Rectangle box)
+        {
+            var reads = new List<string>();
+            var r = Rectangle.Intersect(box, new Rectangle(0, 0, f.Width, f.Height));
+            if (r.Width <= 0 || r.Height <= 0) return reads;
+            var cols = new List<int[]>();
+            for (int x = r.Left; x < r.Right; x++)
+            {
+                int top = -1, bottom = -1;
+                for (int y = r.Top; y < r.Bottom; y++) { var c = f.Pixel(x, y); if ((c.R + c.G + c.B) / 3 >= 120) { if (top < 0) top = y; bottom = y; } }
+                if (top >= 0) cols.Add(new[] { x, top, bottom });
+            }
+            for (int w = 1; w <= 3 && cols.Count > w + 5; w++)
+            {
+                var cur = cols.Skip(cols.Count - w).ToList();
+                var rest = cols.Take(cols.Count - w).ToList();
+                int over = rest.Min(o => o[1]), under = rest.Max(o => o[2]);
+                if (!cur.All(c => c[1] < over && c[2] > under && c[2] - c[1] >= under - over + 3)) continue;
+                int keep = rest[rest.Count - 1][0] + 2 - r.Left;
+                var bmp = new Bitmap(r.Width, r.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(f.Pixel(r.Left + 1, r.Top + 1));
+                    g.DrawImage(f.Bitmap, new Rectangle(0, 0, keep, r.Height), new Rectangle(r.Left, r.Top, keep, r.Height), GraphicsUnit.Pixel);
+                }
+                using (var clean = new Frame(bmp))
+                    foreach (int s in new[] { 2, 3 })
+                        foreach (var prep in new[] { Prep.None, Prep.DarkText, Prep.WhiteText, Prep.Contrast })
+                        {
+                            string t = string.Join(" ", Ocr.Read(clean, new Rectangle(0, 0, r.Width, r.Height), s, prep).Select(l => l.Text)).Trim();
+                            if (t.Length > 0) reads.Add(t);
+                        }
+                break;
+            }
             return reads;
         }
 
@@ -8100,6 +8205,12 @@ namespace IdleMafiaBot
 
         static double ShortGreenPrice(Frame f, Rectangle g, out string text)
         {
+            double v = ShortGreenPrice(f, g, 24, out text);
+            return v > 0 ? v : ShortGreenPrice(f, g, 32, out text);
+        }
+
+        static double ShortGreenPrice(Frame f, Rectangle g, int tall, out string text)
+        {
             text = null;
             Func<Color, int> ink = c => Math.Max(0, Math.Min(255, (c.G - Math.Max(c.R, c.B)) * 3));
             int x0 = int.MaxValue, y0 = int.MaxValue, x1 = -1, y1 = -1;
@@ -8109,7 +8220,7 @@ namespace IdleMafiaBot
             if (x1 < 0 || y1 - y0 < 6) return -1;
             int pad = Math.Max(2, (y1 - y0) / 6);
             g = Rectangle.Intersect(Rectangle.FromLTRB(x0 - pad, y0 - pad, x1 + pad + 1, y1 + pad + 1), new Rectangle(0, 0, f.Width, f.Height));
-            double by = Math.Min(1.0, 24.0 / Math.Max(1, g.Height));
+            double by = Math.Min(1.0, (double)tall / Math.Max(1, g.Height));
             int w = Math.Max(1, (int)(g.Width * by)), h = Math.Max(1, (int)(g.Height * by)), gap = Math.Max(4, h), m = h / 2 + 4;
             using (var small = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
             {
@@ -8131,10 +8242,15 @@ namespace IdleMafiaBot
                     gr.Clear(Color.White);
                     for (int k = 0; k < 4; k++) gr.DrawImage(small, new Rectangle(m + k * (w + gap), m, w, h), new Rectangle(0, 0, w, h), GraphicsUnit.Pixel);
                 }
+                bool fiveB = false;
                 using (var copies = new Frame(bmp))
                     foreach (var t in new[] { Tuple.Create(1, Prep.None), Tuple.Create(2, Prep.None), Tuple.Create(1, Prep.Contrast) })
                     {
-                        var same = Regex.Matches(Ocr.ReadText(copies, new Rectangle(0, 0, copies.Width, copies.Height), t.Item1, t.Item2), @"\$[1-9][0-9]?[KMBT](?![A-Za-z0-9])")
+                        string read = Ocr.ReadText(copies, new Rectangle(0, 0, copies.Width, copies.Height), t.Item1, t.Item2);
+
+                        if (Regex.Matches(read, @"(?<![$0-9A-Za-z.,])5B(?![A-Za-z0-9])").Count >= 3) fiveB = true;
+                        if (fiveB && Regex.Matches(read, @"\$18(?![A-Za-z0-9.,])").Count >= 3) { text = "$1B"; return 1e9; }
+                        var same = Regex.Matches(read, @"\$[1-9][0-9]?[KMBT](?![A-Za-z0-9])")
                                         .Cast<Match>().GroupBy(x => x.Value).OrderByDescending(x => x.Count()).FirstOrDefault();
                         double v;
                         if (same == null || same.Count() < 3 || !Parse.Money(same.Key, out v)) continue;

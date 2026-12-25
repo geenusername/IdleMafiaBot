@@ -66,6 +66,8 @@ namespace IdleMafiaBot
 
                         var dw = ReadDistrictWindow(f);
                         if (dw != null) { CloseDistrict(dw); continue; }
+
+                        if (ReadAnimalsWindow(f) != null) { CloseAnimals(); continue; }
                         CloseTerritoryToasts(); Wait(1500); continue;
                     }
 

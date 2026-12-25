@@ -1166,6 +1166,8 @@ namespace IdleMafiaBot
                 GuessBar(staminaRegen, DateTime.UtcNow, ref h.Stamina, ref h.StaminaMax);
 
                 GuessBar(energyRegen, DateTime.UtcNow, ref h.Energy, ref h.EnergyMax);
+
+                GuessHealth(h, DateTime.UtcNow);
                 NoteFullBars(h);
                 if (h.Energy < 0 && before != null) { h.Energy = before.Energy; h.EnergyMax = before.EnergyMax; }
             }
@@ -7572,6 +7574,14 @@ namespace IdleMafiaBot
             return (int)Math.Min(max, HealthRate * Math.Max(0, (now - healthSpentAt).TotalSeconds));
         }
 
+        void GuessHealth(Header h, DateTime now)
+        {
+            if (h.Health >= 0 || healthSeen < 0 || healthSeenMax <= 0 || healthSeenAt < healthSpentAt || now - healthSeenAt > TimeSpan.FromMinutes(10)) return;
+            int hp = HealthNow(now);
+            if (hp < 0) return;
+            h.Health = hp; h.HealthMax = healthSeenMax;
+        }
+
         bool ExpBarsReady(DateTime now, Header h, out string why)
         {
             why = null;
@@ -8150,6 +8160,7 @@ namespace IdleMafiaBot
                 game.PressPresent(next);
                 Game.PresentWindow w;
                 using (var f = game.Capture()) w = game.ReadPresentWindow(f);
+                if (!w.Up) w = PresentWindowLate(next);
                 if (!w.Up) { Log("Presents: the large present's window didn't come up"); game.Snapshot("present window not up", 60); break; }
                 if (!w.Grown || w.Open == null)
                 {
@@ -8162,7 +8173,9 @@ namespace IdleMafiaBot
                 game.PressPresentOpen(w, p);
                 var after = ReadPresentsPage();
                 if (after == null) break;
-                if (after.Presents.Count < p.Presents.Count || (after.Silver > before && before >= 0))
+
+                Func<Game.PresentsPage, int> grown = x => x.Presents.Count(y => y.Size == "large" && !y.Growing);
+                if (after.Presents.Count < p.Presents.Count || (after.Silver > before && before >= 0) || (opened == 0 && p.Gain < 0 && after.Gain > 0) || grown(after) < grown(p))
                 {
                     opened++;
 
@@ -8181,12 +8194,26 @@ namespace IdleMafiaBot
             else if (p != null && p.Own) SayPresents("growing " + growing, growing > 0 ? growing + " present" + (growing == 1 ? "" : "s") + " still growing - opened once fully grown" : "no presents on your tree yet - the next comes in " + (p.Next.Length > 0 ? p.Next : "a while"));
         }
 
+        Game.PresentWindow PresentWindowLate(Game.Present again)
+        {
+            var w = new Game.PresentWindow();
+            for (int look = 0; look < 3 && !w.Up; look++)
+            {
+                if (look == 2) { if (again == null) break; game.PressPresent(again); }
+                else Sleep(800);
+                using (var f = game.Capture()) w = game.ReadPresentWindow(f);
+            }
+            return w;
+        }
+
         void StealPresents(Game.PresentsPage p)
         {
             if (p.Visit == null) return;
             game.PressLine(p.Visit, 1500);
             Game.TreeList list;
             using (var f = game.Capture()) list = game.ReadTrees(f);
+
+            for (int look = 0; look < 2 && !list.Up; look++) { Sleep(1000); using (var f = game.Capture()) list = game.ReadTrees(f); }
             if (!list.Up) { Log("Presents: the VISIT TREES window didn't come up"); game.Snapshot("presents trees not read", 60); return; }
             SnapshotOnce("presents trees");
             var picks = list.Rows.Where(r => !r.Protected && r.Count > 0 && r.Name.Length > 0 && Parse.Key(r.Name) != Parse.Key(S.Account)
@@ -8226,6 +8253,8 @@ namespace IdleMafiaBot
                     game.PressPresent(target);
                     Game.PresentWindow w;
                     using (var f = game.Capture()) w = game.ReadPresentWindow(f);
+                    if (!w.Up) w = PresentWindowLate(null);
+                    if (w.Up && w.Shut) { game.PressPresent(target); break; }
                     if (w.Up && w.Robbed)
                     {
 
@@ -9027,6 +9056,8 @@ namespace IdleMafiaBot
                 Log("Safehouse: prestige " + info.Prestige);
             }
             foreach (var line in info.Lines()) Log(line);
+            game.MaxFromUpgrades(info.Energy, info.Stamina, info.Health);
+            S.BarMax = game.KnownMax;
             if (info.Hired >= 0) { hiredRead = info.Hired; hiredReadAt = DateTime.UtcNow; }
             if (info.Level > 0 && info.MaxLevel > 0 && info.Level >= info.MaxLevel) upgradePrice = 0;
             else if (info.UpgradeCost > 0) upgradePrice = info.UpgradeCost;
@@ -9937,11 +9968,13 @@ namespace IdleMafiaBot
 
         static string Cut(string s, int n) { return s.Length <= n ? s : s.Substring(0, n) + "..."; }
 
+        bool healthUnread;
         DateTime barsUnreadSince = DateTime.MinValue, nextBarsClear = DateTime.MinValue;
         int barsClearFails;
 
         void NoteBarsUnread(Header h, DateTime now)
         {
+            healthUnread = h != null && h.Health < 0;
             if (h == null || (h.Stamina >= 0 && h.Health >= 0)) barsUnreadSince = DateTime.MinValue;
             else if (barsUnreadSince == DateTime.MinValue) barsUnreadSince = now;
         }
@@ -9949,7 +9982,7 @@ namespace IdleMafiaBot
         bool BarsClearDue(Header h, DateTime now)
         {
             if (h == null || barsUnreadSince == DateTime.MinValue || now - barsUnreadSince < TimeSpan.FromMinutes(1) || now < nextBarsClear) return false;
-            return h.Stamina < 0 || h.Health < 0;
+            return h.Stamina < 0 || h.Health < 0 || healthUnread;
         }
 
         void ClearBars()

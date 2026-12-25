@@ -203,19 +203,22 @@ namespace IdleMafiaBot
             Func<Color, bool> gold = c => IsToastGold(c) || EventOrange(c) || c.R >= 150 && c.G >= 120 && c.B <= 130 && c.R - c.B >= 60 && c.R - c.G <= 60;
 
             int y = title.CenterY, right = -1, half = (int)(row / 2);
-            for (int x = title.Box.Right; x < f.Width - 1 && x - title.Box.Right < 20 * row; x++)
+            for (int x = title.Box.Right; x < f.Width - 1 && x - title.Box.Right < Math.Max(20 * row, f.Width / 2); x++)
                 if (y - half >= 0 && y + half < f.Height && gold(f.Pixel(x, y)) && gold(f.Pixel(x, y - half)) && gold(f.Pixel(x, y + half))) { right = x; break; }
             if (right < 0) return Point.Empty;
 
+            double upRows = f.Width < 1000 ? 4 : 3;
             int inX = right - (int)row, top = y;
-            while (top > 0 && y - top < 3 * row && !gold(f.Pixel(inX, top))) top--;
-            if (y - top >= 3 * row) return Point.Empty;
+            while (top > 0 && y - top < upRows * row && !gold(f.Pixel(inX, top))) top--;
+            if (y - top >= upRows * row) return Point.Empty;
             int bottom = y;
             while (bottom < f.Height - 1 && bottom - y < 4 * row && !gold(f.Pixel(inX, bottom))) bottom++;
 
+            double cornerRows = f.Width < 1000 ? 1.65 : 1.2;
             int x0 = int.MaxValue, x1 = -1, y0 = int.MaxValue, y1 = -1;
-            for (int yy = top + 3; yy < Math.Min(f.Height, top + (int)(1.2 * row)); yy++)
-                for (int x = right - (int)(1.2 * row); x < right - 2; x++)
+
+            for (int yy = top + 3; yy < Math.Min(f.Height, top + (int)(cornerRows * row)); yy++)
+                for (int x = right - (int)(cornerRows * row); x < right - 2; x++)
                 {
                     var c = f.Pixel(x, yy);
                     if (Math.Min(c.R, Math.Min(c.G, c.B)) < 130 || Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B)) > 40) continue;
@@ -318,7 +321,9 @@ namespace IdleMafiaBot
 
         List<OcrLine> DecreesLines(Frame f)
         {
-            var area = Rectangle.Intersect(new Rectangle(f.Width / 5, 0, f.Width * 3 / 5, f.Height * 2 / 3), new Rectangle(0, 0, f.Width, f.Height));
+
+            int left = f.Width < 1000 ? f.Width / 20 : f.Width / 5;
+            var area = Rectangle.Intersect(new Rectangle(left, 0, f.Width - 2 * left, f.Height * 2 / 3), new Rectangle(0, 0, f.Width, f.Height));
             return Ocr.Read(f, area, PopupScale(f), Prep.None);
         }
 

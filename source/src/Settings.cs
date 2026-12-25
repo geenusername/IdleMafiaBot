@@ -528,8 +528,15 @@ namespace IdleMafiaBot
                     w.Flush();
                     fs.Flush(true);
                 }
-                if (File.Exists(file)) File.Replace(tmp, file, null);
-                else File.Move(tmp, file);
+
+                for (int go = 0; ; go++)
+                    try
+                    {
+                        if (File.Exists(file)) File.Replace(tmp, file, null);
+                        else File.Move(tmp, file);
+                        break;
+                    }
+                    catch (IOException) { if (go >= 4 || !File.Exists(tmp)) throw; System.Threading.Thread.Sleep(100); }
             }
         }
     }
